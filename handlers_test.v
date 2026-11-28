@@ -880,7 +880,6 @@ fn test_diagnostics_fingerprint_memo_invalidation() {
 		size:  3
 		mtime: 1
 	}
-	scheduler.diag_disk_roots['/root'] = true
 	epoch := scheduler.memo_epoch
 
 	warm_files := scheduler.file_list_cache.clone()
@@ -891,7 +890,6 @@ fn test_diagnostics_fingerprint_memo_invalidation() {
 	assert scheduler.memo_epoch == epoch + 1
 	assert scheduler.file_list_cache.len == 0
 	assert scheduler.content_memo.len == 0
-	assert scheduler.diag_disk_roots.len == 0
 	// A worker that started before the change keeps its private copies; the
 	// epoch guard in run_diagnostics_job discards them at write-back.
 	assert '/root' in warm_files
@@ -2446,6 +2444,115 @@ fn test_resolve_indexed_definition_defers_multiline_compile_time_condition() {
 		char: condition_col + 2
 	})
 	assert location == none
+}
+
+fn test_semantic_fast_defers_multiline_parameter_binding() {
+	// The binding scanner records a multiline parameter on the `fn` line, while
+	// its own declaration has no `fn` on its line. The lexical fast path cannot
+	// prove identity between the two occurrences, so both must defer.
+	mut app := create_test_app()
+	defer {
+		cleanup_test_app(app)
+	}
+	app.capture_output = true
+	content := 'module main\n\nfn show(\n\tvalue int,\n) {\n\tprintln(value)\n}\n'
+	test_dir := os.join_path(app.temp_dir, 'fast_multiline_param')
+	must_mkdir_all(test_dir)
+	test_file := os.join_path(test_dir, 'main.v')
+	must_write_file(test_file, content)
+	uri := path_to_uri(test_file)
+	app.open_files[uri] = content
+	lines := content.split_into_lines()
+	decl_line := 3
+	use_line := 5
+	decl_col := lines[decl_line].index('value') or {
+		assert false, 'missing parameter declaration'
+		return
+	}
+	use_col := lines[use_line].index('value') or {
+		assert false, 'missing body use'
+		return
+	}
+	decl_anchor := Location{
+		uri:   uri
+		range: LSPRange{
+			start: Position{ line: decl_line, char: decl_col }
+			end:   Position{ line: decl_line, char: decl_col + 5 }
+		}
+	}
+	use_anchor := Location{
+		uri:   uri
+		range: LSPRange{
+			start: Position{ line: use_line, char: use_col }
+			end:   Position{ line: use_line, char: use_col + 5 }
+		}
+	}
+	anchor_keys := app.visible_binding_keys(lines, decl_anchor.range.start, 'value')
+	use_keys := app.visible_binding_keys(lines, use_anchor.range.start, 'value')
+	assert anchor_keys.len == 0, 'the declaration truncates its own header parse'
+	assert use_keys.len == 1, 'the body use sees the parameter on the fn line'
+	assert !is_fn_parameter_highlight(lines[decl_line], decl_col, decl_col + 5)
+	assert source_occurrence_has_type_suffix(lines, decl_line, decl_col + 5)
+	// Selecting the declaration defers every candidate in the caller.
+	assert semantic_anchor_is_unresolved(mut app, uri, lines, decl_line, decl_col, decl_col + 5), 'the multiline parameter anchor must defer'
+	mut snaps := map[string]SemanticFileSnapshot{}
+	decl_cand := Location{
+		uri:   uri
+		range: LSPRange{ start: decl_anchor.range.start, end: decl_anchor.range.end }
+	}
+	assert app.semantic_candidate_fast('value', use_anchor, use_keys, false, false,
+		use_col, decl_cand, mut snaps, false) == none, 'the multiline declaration must defer'
+}
+
+fn test_semantic_fast_defers_compile_time_condition() {
+	// `$if linux` names the target platform, not the same-named local. The
+	// compiler-free index path already excludes it; the local fast path must
+	// defer too instead of accepting it as a local reference.
+	mut app := create_test_app()
+	defer {
+		cleanup_test_app(app)
+	}
+	app.capture_output = true
+	content := 'module main\n\nfn main() {\n\tlinux := 1\n\t\$if linux {\n\t\tprintln(linux)\n\t}\n}\n'
+	test_dir := os.join_path(app.temp_dir, 'fast_compile_time_condition')
+	must_mkdir_all(test_dir)
+	test_file := os.join_path(test_dir, 'main.v')
+	must_write_file(test_file, content)
+	uri := path_to_uri(test_file)
+	app.open_files[uri] = content
+	lines := content.split_into_lines()
+	decl_line := 3
+	cond_line := 4
+	decl_col := lines[decl_line].index('linux') or {
+		assert false, 'missing local declaration'
+		return
+	}
+	cond_col := lines[cond_line].index('linux') or {
+		assert false, 'missing compile-time condition'
+		return
+	}
+	if_occurrences := app.occurrences_for(uri)['if'] or { []TokenOccurrence{} }
+	assert if_occurrences.len == 1
+	assert source_occurrence_is_compile_time_condition(lines, cond_line, cond_col, if_occurrences,
+		app.position_encoding)
+	anchor := Location{
+		uri:   uri
+		range: LSPRange{
+			start: Position{ line: decl_line, char: decl_col }
+			end:   Position{ line: decl_line, char: decl_col + 5 }
+		}
+	}
+	cond_cand := Location{
+		uri:   uri
+		range: LSPRange{
+			start: Position{ line: cond_line, char: cond_col }
+			end:   Position{ line: cond_line, char: cond_col + 5 }
+		}
+	}
+	mut snaps := map[string]SemanticFileSnapshot{}
+	assert app.semantic_candidate_fast('linux', anchor,
+		app.visible_binding_keys(lines, anchor.range.start, 'linux'), false, false, decl_col,
+		cond_cand, mut snaps, false) == none, 'the $if condition must defer to the compiler'
 }
 
 fn test_resolve_indexed_definition_defers_multiline_parameter_shadow() {

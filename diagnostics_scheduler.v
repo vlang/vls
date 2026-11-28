@@ -102,11 +102,12 @@ mut:
 	// and hands its warm copy back when it finishes; a watcher event clears the
 	// memo and bumps the epoch, so a job that started before the change cannot
 	// put its stale listing back. Both maps are advisory: content entries are
-	// gated by size/inode/mtime and listings have a TTL.
+	// gated by size/inode/mtime and listings have a TTL. The "disk already
+	// loaded" marker is not carried: it belongs to the worker's result cache,
+	// which is empty at the start of every job.
 	memo_epoch      u64
 	file_list_cache map[string]FileListEntry
 	content_memo    map[string]ContentMemo
-	diag_disk_roots map[string]bool
 }
 
 // forget_diagnostics_memo invalidates the fingerprint memo after a disk
@@ -115,7 +116,6 @@ fn (mut scheduler DiagnosticsScheduler) forget_diagnostics_memo() {
 	scheduler.memo_epoch++
 	scheduler.file_list_cache = map[string]FileListEntry{}
 	scheduler.content_memo = map[string]ContentMemo{}
-	scheduler.diag_disk_roots = map[string]bool{}
 }
 
 fn new_diagnostics_scheduler() &DiagnosticsScheduler {
@@ -727,7 +727,6 @@ fn run_diagnostics_job(mut scheduler DiagnosticsScheduler, job DiagnosticsJob) {
 	memo_epoch := scheduler.memo_epoch
 	warm_files := scheduler.file_list_cache.clone()
 	warm_content := scheduler.content_memo.clone()
-	warm_disk_roots := scheduler.diag_disk_roots.clone()
 	scheduler.mutex.unlock()
 	mut worker := App{
 		text:                  job.content
@@ -745,7 +744,6 @@ fn run_diagnostics_job(mut scheduler DiagnosticsScheduler, job DiagnosticsJob) {
 		v3_query_servers:      scheduler.servers
 		file_list_cache:       warm_files
 		content_memo:          warm_content
-		diag_disk_roots:       warm_disk_roots
 		// A change that arrives while this check runs stops it: its answer would
 		// be stale, and the newer check can start at once.
 		diagnostics_cancelled: fn [mut scheduler, job] () bool {
@@ -762,7 +760,6 @@ fn run_diagnostics_job(mut scheduler DiagnosticsScheduler, job DiagnosticsJob) {
 		if scheduler.memo_epoch == memo_epoch {
 			scheduler.file_list_cache = worker.file_list_cache.move()
 			scheduler.content_memo = worker.content_memo.move()
-			scheduler.diag_disk_roots = worker.diag_disk_roots.move()
 		}
 		scheduler.mutex.unlock()
 	}

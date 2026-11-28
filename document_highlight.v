@@ -253,6 +253,11 @@ fn (mut app App) handle_document_highlight(request Request) Response {
 	// Such a label is not a local reference even when its visible locals match,
 	// so leave every candidate to compiler verification.
 	cursor_is_field_label := occurrence_is_field_label(line_text, cursor_end_byte)
+	if_occurrences := app.occurrences_for(uri)['if'] or { []TokenOccurrence{} }
+	cursor_is_compile_time_condition := source_occurrence_is_compile_time_condition(lines,
+		params.position.line, cursor_start_byte, if_occurrences, app.position_encoding)
+	cursor_has_unresolved_type_suffix := source_occurrence_has_unresolved_type_suffix(lines,
+		params.position.line, cursor_start_byte, cursor_end_byte)
 	mut anchor_cache := map[string]?Location{}
 	if a := anchor {
 		// The initial lookup already resolved the selected occurrence.
@@ -266,7 +271,8 @@ fn (mut app App) handle_document_highlight(request Request) Response {
 		line := lines[candidate.line_idx]
 		start_char := byte_to_encoded_col(line, candidate.start_byte, app.position_encoding)
 		end_char := byte_to_encoded_col(line, candidate.end_byte, app.position_encoding)
-		if cursor_is_field_label {
+		if cursor_is_field_label || cursor_is_compile_time_condition
+			|| cursor_has_unresolved_type_suffix {
 			ambiguous << Location{
 				uri:   uri
 				range: LSPRange{
@@ -282,7 +288,7 @@ fn (mut app App) handle_document_highlight(request Request) Response {
 			}
 			continue
 		}
-		if accept := app.highlight_candidate_fast(content, lines, symbol, params.position.line, cursor_start_byte, cursor_keys, cursor_has_member, cursor_is_decl, had_index_anchor, candidate.line_idx, start_char, end_char, line, candidate.start_byte, candidate.end_byte, cursor_scope_unknown) {
+		if accept := app.highlight_candidate_fast(content, lines, symbol, params.position.line, cursor_start_byte, cursor_keys, cursor_has_member, cursor_is_decl, had_index_anchor, candidate.line_idx, start_char, end_char, line, candidate.start_byte, candidate.end_byte, cursor_scope_unknown, if_occurrences) {
 			fast_decisions[anchor_cache_key(uri, candidate.line_idx, start_char)] = accept
 		} else {
 			ambiguous << Location{
@@ -439,7 +445,7 @@ fn highlight_candidate_is_top_level(lines []string, line_text string, line_idx i
 // identity instead: a line alone cannot tell same-line shadowing declarations
 // apart. Bare top-level uses additionally require an index anchor and a
 // top-level-safe position.
-fn (app &App) highlight_candidate_fast(content string, lines []string, symbol string, cursor_line int, cursor_start_byte int, cursor_keys map[string]int, cursor_member bool, cursor_is_decl bool, index_anchor bool, cand_line int, start_char int, end_char int, line_text string, start_byte int, end_byte int, cursor_scope_unknown bool) ?bool {
+fn (app &App) highlight_candidate_fast(content string, lines []string, symbol string, cursor_line int, cursor_start_byte int, cursor_keys map[string]int, cursor_member bool, cursor_is_decl bool, index_anchor bool, cand_line int, start_char int, end_char int, line_text string, start_byte int, end_byte int, cursor_scope_unknown bool, if_occurrences []TokenOccurrence) ?bool {
 	if symbol == 'it' || symbol == 'err' || cursor_scope_unknown
 		|| is_loop_binding_occurrence(lines, cand_line, start_byte, end_byte) {
 		return none
@@ -455,6 +461,14 @@ fn (app &App) highlight_candidate_fast(content string, lines []string, symbol st
 	// same-named local but references the field. Leave it to compiler
 	// verification instead of highlighting it as a local use.
 	if occurrence_is_field_label(line_text, end_byte) {
+		return none
+	}
+	// A multiline parameter's declaration is not recorded at its own line, and
+	// a `$if` condition names the platform, not a local. Leave both to the
+	// compiler instead of deciding them from binding identity.
+	if source_occurrence_has_unresolved_type_suffix(lines, cand_line, start_byte, end_byte)
+		|| source_occurrence_is_compile_time_condition(lines, cand_line, start_byte,
+			if_occurrences, app.position_encoding) {
 		return none
 	}
 	cand_pos := Position{

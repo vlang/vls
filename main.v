@@ -1445,7 +1445,10 @@ fn (mut app App) handle_requests[T](mut reader T) {
 			.exit {
 				log('Received exit notification. Terminating.')
 				// A client that exits without shutting down first would otherwise
-				// leave the persistent compilers running.
+				// leave the persistent compilers running. Join the line-info
+				// workers first: they share these pools, and stopping a pool
+				// waits for operations only their cancellation can release.
+				app.cancel_and_join_line_info_workers()
 				app.stop_diagnostics_servers()
 				app.stop_v3_queries()
 				app.stop_index_refresh()
@@ -2013,6 +2016,10 @@ fn (mut app App) write_notification(notification Notification) {
 
 fn (mut app App) accept_shutdown(id int) {
 	log('Received shutdown request.')
+	// Line-info workers share the compiler pools stopped below. A worker that
+	// already registered a pool operation can hold the program-copy lock while
+	// pool teardown waits on it, and only this loop can set the flag it polls.
+	app.cancel_and_join_line_info_workers()
 	app.cancel_all_scheduled_diagnostics()
 	app.stop_run_commands()
 	app.stop_diagnostics_servers()

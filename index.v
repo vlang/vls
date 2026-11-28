@@ -916,22 +916,31 @@ fn (mut app App) ensure_dir_shallow_indexed(dir string) {
 		mut uri := ''
 		if lex in open_lexical {
 			uri = open_lexical[lex]
-		} else if os.is_link(full) {
-			// Resolve link candidates so a directly contained link cannot
-			// pull an external source into this loose-module scope, and so
-			// a link aliasing an open buffer maps to the client's URI.
-			// Existence and readability are enforced later by reindex_uri,
-			// which already validates every file it indexes.
-			if !path_is_within(lexical_index_path(os.real_path(full)), canonical_dir) {
-				continue
-			}
-			if !open_uris_loaded {
-				open_uris_by_path = app.open_index_uris_cached()
-				open_uris_loaded = true
-			}
-			uri = index_uri_for_path(full, open_uris_by_path)
 		} else {
-			uri = path_to_uri(full)
+			// The parent directory may itself be an alias: the walk then sees
+			// the file under a different spelling than the open buffer. The
+			// walk resolved canonical_dir once, so joining the entry onto it
+			// finds the buffer without a per-file real_path.
+			canonical_candidate := lexical_index_path(os.join_path(canonical_dir, entry))
+			if canonical_candidate in open_lexical {
+				uri = open_lexical[canonical_candidate]
+			} else if os.is_link(full) {
+				// Resolve link candidates so a directly contained link cannot
+				// pull an external source into this loose-module scope, and so
+				// a link aliasing an open buffer maps to the client's URI.
+				// Existence and readability are enforced later by reindex_uri,
+				// which already validates every file it indexes.
+				if !path_is_within(lexical_index_path(os.real_path(full)), canonical_dir) {
+					continue
+				}
+				if !open_uris_loaded {
+					open_uris_by_path = app.open_index_uris_cached()
+					open_uris_loaded = true
+				}
+				uri = index_uri_for_path(full, open_uris_by_path)
+			} else {
+				uri = path_to_uri(full)
+			}
 		}
 		present[uri] = true
 		if uri in app.open_files {

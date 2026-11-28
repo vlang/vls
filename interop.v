@@ -2149,10 +2149,14 @@ fn (mut app App) prepare_cached_overlay(mut store &OverlayCacheStore, source_pat
 			store.mutex.unlock()
 		}
 
-		staging := overlay_staging_root(source_root)
+		mut staging := overlay_staging_root(source_root)
 		os.mkdir_all(staging) or {
 			return error('Failed to create compilation overlay directory ${staging}: ${err}')
 		}
+		// The compiler reports canonical absolute paths for imported modules.
+		// Keep the cached root in that same form so reported locations map back
+		// to the original source instead of leaking a temp-tree path.
+		staging = normalize_overlay_path(os.real_path(staging))
 		hashes := materialize_overlay_buffers(staging, source_root, open_snapshot, map[string]int{}) or {
 			os.rmdir_all(staging) or {}
 			return err

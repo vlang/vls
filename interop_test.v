@@ -1464,6 +1464,83 @@ fn test_run_v_check_returns_cached_result_without_compiler() {
 	os.rmdir_all(root) or {}
 }
 
+fn test_two_slow_jobs_reuse_seeded_disk_diagnostics() {
+	// Every worker starts with an empty result cache. A "disk already loaded"
+	// marker carried from a previous worker makes the second job skip merging
+	// the persisted results, so it invokes the compiler again.
+	previous_cache := with_temp_diag_cache_dir('two_slow_jobs')
+	previous_command := os.getenv('VLS_V_COMMAND')
+	defer {
+		restore_diag_cache_dir(previous_cache)
+		restore_v_command(previous_command)
+	}
+	root := os.join_path(os.temp_dir(), 'vls_2jobs_${os.getpid()}_${time.now().unix_nano()}')
+	work := os.join_path(root, 'work')
+	interop_test_must_mkdir_all(work)
+	defer {
+		os.rmdir_all(root) or {}
+	}
+	// With no compiler, a memory/disk miss can only answer an empty report.
+	os.setenv('VLS_V_COMMAND', os.join_path(root, 'no-such-compiler'), true)
+	source := os.join_path(root, 'main.v')
+	content := 'module main\n\nfn main() {}\n'
+	interop_test_must_write_file(source, content)
+	uri := path_to_uri(source)
+	seed_app := &App{
+		open_files: {
+			uri: content
+		}
+		temp_dir:   work
+	}
+	real_path := uri_to_path(uri)
+	program_dir := seed_app.program_root(real_path)
+	fingerprint := compiler_fingerprint() + '\n' +
+		seed_app.program_content_fingerprint(program_overlay_root(real_path, program_dir))
+	save_diag_disk_entry(program_dir, uri, DiagCacheEntry{
+		fingerprint: fingerprint
+		errors:      [
+			JsonError{
+				path:    real_path
+				message: 'persisted diagnostic'
+				line_nr: 1
+				col:     1
+				level:   'error'
+			},
+		]
+	})
+
+	mut scheduler := new_diagnostics_scheduler()
+	project_key := 'two-slow-jobs'
+	helper := &App{}
+	for i in 0 .. 2 {
+		tickets := scheduler.begin_project_schedule(uri, project_key)
+		slow := tickets.filter(it.kind == .slow)[0]
+		job := DiagnosticsJob{
+			uri:                uri
+			content:            content
+			open_files:         {
+				uri: content
+			}
+			project_key:        project_key
+			project_generation: slow.project_generation
+			global_generation:  slow.global_generation
+			generation:         slow.generation
+			write_mutex:        helper.write_mutex
+		}
+		run_diagnostics_job(mut scheduler, job)
+		scheduler.finish(job)
+		entry := scheduler.diag_cache_entry(uri) or {
+			assert false, 'job ${i} published nothing'
+			return
+		}
+		items := entry.published_items or {
+			assert false, 'job ${i} published no items'
+			return
+		}
+		assert items.len == 1 && items[0].message == 'persisted diagnostic', 'job ${i} re-ran the compiler instead of reusing persisted diagnostics'
+	}
+}
+
 fn test_run_v_check_nested_program_subdir_is_clean() {
 	// Issue vlang/vls#474: a project whose main module sits in a subdirectory
 	// reported false errors while v-analyzer stayed clean. The file must be
@@ -5283,6 +5360,25 @@ fn test_cancel_and_join_line_info_workers_cancels_in_flight() {
 	assert flag.is_cancelled(), 'shutdown cancels the in-flight worker flag'
 }
 
+fn test_accept_shutdown_cancels_line_info_workers_before_pool_teardown() {
+	// A dispatched worker's flag lives in line_info_cancels until its request
+	// loop can clean it up. Shutdown must cancel it itself: waiting on the
+	// shared compiler pools first blocks the only thread that can set the flag
+	// the worker polls, while queued workers register pool operations.
+	mut app := &App{
+		open_files:        map[string]string{}
+		line_info_cancels: map[string]&CancelFlag{}
+		capture_output:    true
+	}
+	flag := &CancelFlag{}
+	app.line_info_cancels['17'] = flag
+	app.accept_shutdown(17)
+	assert flag.is_cancelled(), 'shutdown cancels in-flight line-info workers'
+	assert app.is_shutdown
+	assert app.captured_output.len == 1
+	assert app.captured_output[0].contains('"id":17')
+}
+
 fn cached_overlay_test_app(base string, proj string, sub string, main_content string) (&App, string, string) {
 	interop_test_must_mkdir_all(sub)
 	work := os.join_path(base, 'work')
@@ -5300,6 +5396,41 @@ fn cached_overlay_test_app(base string, proj string, sub string, main_content st
 		overlay_cache_store: new_overlay_cache_store()
 	}
 	return app, main_file, importer
+}
+
+fn test_cached_overlay_publishes_canonical_temp_root() {
+	// A lexically aliased temp root used to be stored as-is; the compiler
+	// reports canonical paths, which then fail the lexical containment test in
+	// source_path_from_overlay and leak temp-tree locations to the client.
+	base := os.join_path(os.temp_dir(),
+		'vls_ov_canonical_${os.getpid()}_${time.now().unix_nano()}')
+	proj := os.join_path(base, 'proj')
+	sub := os.join_path(proj, 'sub')
+	stub := os.join_path(base, 'stub')
+	interop_test_must_mkdir_all(stub)
+	mut app, main_file, _ := cached_overlay_test_app(base, proj, sub,
+		'module main\n\nfn main() {\n\tprintln(helper())\n}\n')
+	previous_tmp := os.getenv('TMPDIR')
+	os.setenv('TMPDIR', os.join_path(stub, '..'), true)
+	defer {
+		if previous_tmp == '' {
+			os.unsetenv('TMPDIR')
+		} else {
+			os.setenv('TMPDIR', previous_tmp, true)
+		}
+		app.drop_all_overlays()
+		os.rmdir_all(base) or {}
+	}
+	overlay := app.prepare_line_info_overlay(main_file, proj) or {
+		assert false, 'cached overlay must succeed: ${err}'
+		return
+	}
+	canonical_root := normalize_overlay_path(os.real_path(overlay.temp_root))
+	assert overlay.temp_root == canonical_root, 'the staging root must be canonical before it is cached'
+	canonical_helper := os.join_path(canonical_root, 'helper.v')
+	mapped := source_path_from_overlay(canonical_helper, overlay, '')
+	assert normalize_overlay_path(mapped) ==
+		normalize_overlay_path(os.join_path(overlay.source_display_root, 'helper.v')), 'a canonical compiler path must map back to the original source'
 }
 
 fn test_prepare_cached_overlay_keeps_line_info_importers() {

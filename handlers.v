@@ -6767,6 +6767,19 @@ fn source_occurrence_has_type_suffix(lines []string, line_idx int, end_byte int)
 	return false
 }
 
+// source_occurrence_has_unresolved_type_suffix reports a type-suffixed name
+// the single-line parameter classifier cannot identify. A multiline parameter
+// is recorded by the binding scanner at the `fn` line, so neither the visible
+// binding set nor its position proves which occurrence it is. Callers must
+// defer to compiler verification; single-line parameters still classify.
+fn source_occurrence_has_unresolved_type_suffix(lines []string, line_idx int, start_byte int, end_byte int) bool {
+	if line_idx < 0 || line_idx >= lines.len || start_byte < 0 || end_byte <= start_byte {
+		return false
+	}
+	return source_occurrence_has_type_suffix(lines, line_idx, end_byte)
+		&& !is_fn_parameter_highlight(lines[line_idx], start_byte, end_byte)
+}
+
 // source_occurrences_have_potential_local_binding conservatively recognizes
 // local declarations that can shadow a top-level or imported symbol. False
 // positives only defer to compiler-backed lookup; false negatives could return
@@ -8630,8 +8643,9 @@ fn (mut app App) collect_semantic_candidates(symbol string, scope IndexScope) []
 
 // SemanticFileSnapshot caches one candidate file's content for a scan.
 struct SemanticFileSnapshot {
-	content string
-	lines   []string
+	content        string
+	lines          []string
+	if_occurrences []TokenOccurrence
 }
 
 // is_loop_binding_occurrence reports whether the occurrence at
@@ -8690,8 +8704,9 @@ fn (mut app App) semantic_candidate_fast(symbol string, anchor Location, anchor_
 	snap := file_snaps[cand.uri] or {
 		content := app.index_source_for(cand.uri) or { return none }
 		fresh := SemanticFileSnapshot{
-			content: content
-			lines:   content.split_into_lines()
+			content:        content
+			lines:          content.split_into_lines()
+			if_occurrences: app.occurrences_for(cand.uri)['if'] or { []TokenOccurrence{} }
 		}
 		file_snaps[cand.uri] = fresh
 		fresh
@@ -8719,6 +8734,14 @@ fn (mut app App) semantic_candidate_fast(symbol string, anchor Location, anchor_
 	// field. Leave it to compiler verification instead of accepting it as a
 	// local use.
 	if occurrence_is_field_label(line_text, end_byte) {
+		return none
+	}
+	// A multiline parameter's declaration is not recorded at its own line, and
+	// a `$if` condition names the platform, not a local. Neither can be decided
+	// by binding identity, so keep the compiler check for both.
+	if source_occurrence_has_unresolved_type_suffix(snap.lines, cand_pos.line, start_byte, end_byte)
+		|| source_occurrence_is_compile_time_condition(snap.lines, cand_pos.line, start_byte,
+			snap.if_occurrences, app.position_encoding) {
 		return none
 	}
 	if cand.uri == anchor.uri {
@@ -8808,6 +8831,19 @@ fn (mut app App) semantic_candidate_fast(symbol string, anchor Location, anchor_
 	return none
 }
 
+// semantic_anchor_is_unresolved reports an anchor whose identity the binding
+// fast path cannot establish: a multiline parameter, or a `$if` condition that
+// names the platform. Every candidate must then keep the compiler check.
+fn semantic_anchor_is_unresolved(mut app App, uri string, lines []string, line int, start_byte int, end_byte int) bool {
+	if line < 0 || line >= lines.len || start_byte < 0 || end_byte <= start_byte {
+		return false
+	}
+	if_occurrences := app.occurrences_for(uri)['if'] or { []TokenOccurrence{} }
+	return source_occurrence_has_unresolved_type_suffix(lines, line, start_byte, end_byte)
+		|| source_occurrence_is_compile_time_condition(lines, line, start_byte, if_occurrences,
+			app.position_encoding)
+}
+
 // search_symbol_in_dirs_semantic reads scoped candidate occurrences of `symbol`
 // from the reference index and keeps only those whose compiler definition lookup
 // resolves to the same declaration anchor. Compiler work is capped after scope
@@ -8875,6 +8911,9 @@ fn (mut app App) search_symbol_in_dirs_semantic(symbol string, anchor Location, 
 	// leave every candidate to compiler verification.
 	anchor_is_field_label := anchor_end_byte >= 0
 		&& occurrence_is_field_label(anchor_line_text, anchor_end_byte)
+	anchor_is_unresolved := anchor_start_byte >= 0 && anchor_end_byte >= 0
+		&& semantic_anchor_is_unresolved(mut app, anchor.uri, anchor_lines,
+			anchor.range.start.line, anchor_start_byte, anchor_end_byte)
 	mut file_snaps := map[string]SemanticFileSnapshot{}
 	mut fast_decisions := map[string]?bool{}
 	mut ambiguous := []Location{}
@@ -8891,7 +8930,7 @@ fn (mut app App) search_symbol_in_dirs_semantic(symbol string, anchor Location, 
 		if same_anchor_location(cand, anchor) {
 			continue
 		}
-		if anchor_is_field_label {
+		if anchor_is_field_label || anchor_is_unresolved {
 			ambiguous << cand
 			continue
 		}
