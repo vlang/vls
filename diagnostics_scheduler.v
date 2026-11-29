@@ -118,6 +118,18 @@ fn (mut scheduler DiagnosticsScheduler) forget_diagnostics_memo() {
 	scheduler.content_memo = map[string]ContentMemo{}
 }
 
+// forget_content_memo_for drops one file's cached content hash after an
+// in-place edit. The stat gate (size, inode, mtime) cannot see an equal-length
+// rewrite inside one mtime tick, so the watcher notification is the only signal
+// that the bytes changed. The epoch moves too: a worker that cloned the memo
+// before the edit must not hand the stale entry back when it finishes. The
+// cached listing stays, since a content-only change does not add or remove
+// files. Caller must hold scheduler.mutex.
+fn (mut scheduler DiagnosticsScheduler) forget_content_memo_for(path string) {
+	scheduler.memo_epoch++
+	scheduler.content_memo.delete(normalize_overlay_path(path))
+}
+
 fn new_diagnostics_scheduler() &DiagnosticsScheduler {
 	return &DiagnosticsScheduler{
 		generations:         map[string]u64{}

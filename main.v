@@ -42,9 +42,19 @@ fn json_response_result(result ResponseResult) string {
 	return content
 }
 
-fn (mut app App) stop_standalone_session() {
-	app.cancel_and_join_line_info_workers()
+// cancel_session_work signals diagnostics first, then joins the line-info
+// workers. A line-info query waits on the ProgramCopy mutex that a diagnostics
+// check holds across its compiler run, and polls its own cancel flag only after
+// acquiring that mutex; the check in turn stops only when its scheduler job goes
+// stale. Setting the flag first therefore cannot release the query, and the
+// join waits out the compiler timeout. Every teardown uses this one order.
+fn (mut app App) cancel_session_work() {
 	app.cancel_all_scheduled_diagnostics()
+	app.cancel_and_join_line_info_workers()
+}
+
+fn (mut app App) stop_standalone_session() {
+	app.cancel_session_work()
 	app.stop_run_commands()
 	app.stop_diagnostics_servers()
 	app.stop_v3_queries()
@@ -1032,9 +1042,10 @@ fn (mut app App) handle_requests[T](mut reader T) {
 		// An async line-info worker compiles against a cached overlay and
 		// answers through this session's transport, so both outlive the
 		// request that scheduled them and are joined before the session
-		// stops them.
-		app.cancel_and_join_line_info_workers()
-		app.cancel_all_scheduled_diagnostics()
+		// stops them. Diagnostics is signalled first so a check holding the
+		// shared program lock releases it before the join (see
+		// cancel_session_work).
+		app.cancel_session_work()
 		app.stop_run_commands()
 		// A deferred answer asks through the pooled compilers and writes on the
 		// transport, so both outlive the request that scheduled it and are joined
@@ -1445,10 +1456,11 @@ fn (mut app App) handle_requests[T](mut reader T) {
 			.exit {
 				log('Received exit notification. Terminating.')
 				// A client that exits without shutting down first would otherwise
-				// leave the persistent compilers running. Join the line-info
-				// workers first: they share these pools, and stopping a pool
-				// waits for operations only their cancellation can release.
-				app.cancel_and_join_line_info_workers()
+				// leave the persistent compilers running. Cancel the checks and
+				// join the line-info workers in the same order as every other
+				// teardown: a worker waiting on the shared program lock cannot
+				// poll its flag until the check holding that lock stops.
+				app.cancel_session_work()
 				app.stop_diagnostics_servers()
 				app.stop_v3_queries()
 				app.stop_index_refresh()
@@ -2019,8 +2031,9 @@ fn (mut app App) accept_shutdown(id int) {
 	// Line-info workers share the compiler pools stopped below. A worker that
 	// already registered a pool operation can hold the program-copy lock while
 	// pool teardown waits on it, and only this loop can set the flag it polls.
-	app.cancel_and_join_line_info_workers()
-	app.cancel_all_scheduled_diagnostics()
+	// Cancel diagnostics before joining so the check holding that lock stops
+	// first (see cancel_session_work).
+	app.cancel_session_work()
 	app.stop_run_commands()
 	app.stop_diagnostics_servers()
 	app.stop_v3_queries()

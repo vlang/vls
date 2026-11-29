@@ -895,6 +895,133 @@ fn test_diagnostics_fingerprint_memo_invalidation() {
 	assert '/root' in warm_files
 }
 
+fn test_diagnostics_content_memo_invalidation_keeps_listing() {
+	mut scheduler := new_diagnostics_scheduler()
+	scheduler.file_list_cache['/root'] = FileListEntry{
+		files:    ['/root/a.v', '/root/b.v']
+		at_ms:    1
+		complete: true
+		valid:    true
+	}
+	scheduler.content_memo['/root/a.v'] = ContentMemo{
+		valid: true
+		hash:  7
+		len:   3
+		inode: 1
+		size:  3
+		mtime: 1
+	}
+	scheduler.content_memo['/root/b.v'] = ContentMemo{
+		valid: true
+		hash:  9
+		len:   3
+		inode: 2
+		size:  3
+		mtime: 1
+	}
+	epoch := scheduler.memo_epoch
+	warm_files := scheduler.file_list_cache.clone()
+	warm_content := scheduler.content_memo.clone()
+
+	scheduler.forget_content_memo_for('/root/a.v')
+	assert scheduler.memo_epoch == epoch + 1, 'the epoch must move so an older worker cannot write back'
+	assert '/root/a.v' !in scheduler.content_memo, 'the changed file loses its hash'
+	assert '/root/b.v' in scheduler.content_memo, 'an unchanged file keeps its hash'
+	assert scheduler.file_list_cache.len == 1 && '/root' in scheduler.file_list_cache, 'a content-only change keeps the listing'
+	assert '/root/a.v' in warm_content && '/root' in warm_files, 'a worker that started earlier keeps its private copies'
+}
+
+fn test_watcher_change_invalidates_content_memo_but_keeps_listing() {
+	mut app := create_test_app()
+	defer {
+		app.cancel_all_scheduled_diagnostics()
+		cleanup_test_app(app)
+	}
+	mut scheduler := new_diagnostics_scheduler()
+	scheduler.paused = true
+	app.diagnostics_scheduler = scheduler
+
+	project_dir := os.join_path(app.temp_dir, 'watched_content_memo')
+	must_mkdir_all(project_dir)
+	main_path := os.join_path(project_dir, 'main.v')
+	sibling_path := os.join_path(project_dir, 'sibling.v')
+	old_text := 'module main\n\nfn answer() {}\n'
+	new_text := 'module main\n\nfn broken() {}\n'
+	assert old_text.len == new_text.len, 'the rename must be length preserving'
+	must_write_file(main_path, 'module main\n\nfn main() { answer() }\n')
+	must_write_file(sibling_path, old_text)
+	mut old_info := os.stat(sibling_path)!
+	os.utime(sibling_path, old_info.atime, old_info.mtime)!
+	old_info = os.stat(sibling_path)!
+	sibling_key := normalize_overlay_path(sibling_path)
+	stale_memo := ContentMemo{
+		valid: true
+		hash:  diag_content_hash(old_text)
+		len:   old_text.len
+		inode: old_info.inode
+		size:  old_info.size
+		mtime: old_info.mtime
+	}
+	listing := FileListEntry{
+		files:    [main_path, sibling_path]
+		at_ms:    time.now().unix_milli()
+		complete: true
+		valid:    true
+	}
+	app.content_memo[sibling_key] = stale_memo
+	app.file_list_cache[project_dir] = listing
+	// The scheduler keeps the warm memo between jobs; each worker clones it.
+	scheduler.file_list_cache[project_dir] = listing
+	scheduler.content_memo[sibling_key] = stale_memo
+	mut warm_worker := App{
+		open_files:      map[string]string{}
+		content_memo:    map[string]ContentMemo{}
+		file_list_cache: map[string]FileListEntry{}
+	}
+	warm_worker.content_memo[sibling_key] = stale_memo
+	warm_worker.file_list_cache[project_dir] = listing
+	stale_fingerprint := warm_worker.program_content_fingerprint(project_dir)
+
+	must_write_file(sibling_path, new_text)
+	// Pin the whole-second mtime and keep the length identical: only the
+	// watcher notification can tell the memo that these bytes changed.
+	os.utime(sibling_path, old_info.atime, old_info.mtime)!
+	new_info := os.stat(sibling_path)!
+	assert new_info.size == old_info.size && new_info.mtime == old_info.mtime
+		&& new_info.inode == old_info.inode, 'the stat gate must stay green'
+
+	app.on_did_change_watched_files(Request{
+		params: json2.encode(DidChangeWatchedFilesParams{
+			changes: [FileEvent{
+				uri:        path_to_uri(sibling_path)
+				event_type: 2
+			}]
+		})
+	})
+
+	mut fresh_worker := App{
+		open_files: map[string]string{}
+	}
+	scheduler.mutex.lock()
+	fresh_worker.content_memo = scheduler.content_memo.clone()
+	fresh_worker.file_list_cache = scheduler.file_list_cache.clone()
+	epoch_after := scheduler.memo_epoch
+	scheduler.mutex.unlock()
+
+	assert sibling_key !in fresh_worker.content_memo, 'the changed file must lose its cached hash'
+	assert project_dir in fresh_worker.file_list_cache, 'a content-only change keeps the cached listing'
+	assert epoch_after > 0, 'the epoch must advance so an older worker cannot write back'
+	fresh_fingerprint := fresh_worker.program_content_fingerprint(project_dir)
+	assert fresh_fingerprint != stale_fingerprint, 'the fingerprint must follow the new bytes'
+	mut reference := App{
+		open_files:      map[string]string{}
+		content_memo:    map[string]ContentMemo{}
+		file_list_cache: map[string]FileListEntry{}
+	}
+	reference.file_list_cache[project_dir] = listing
+	assert fresh_fingerprint == reference.program_content_fingerprint(project_dir), 'the worker must hash the current file contents'
+}
+
 fn test_watcher_change_only_fast_checks_the_changed_document() {
 	mut app := create_test_app()
 	defer {

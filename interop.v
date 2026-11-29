@@ -3220,18 +3220,23 @@ fn (mut app App) on_did_change_watched_files(request Request) {
 		// change of it is a change of the configuration (see vls_config.v).
 		app.forget_config_file(uri_to_path(change.uri))
 		// A file appearing or disappearing changes the listing a fingerprint
-		// walks; a file only changing does not, because the content memo gates
-		// on its size, inode and mtime.
+		// walks; a file only changing leaves the listing intact.
 		if change.event_type == 1 || change.event_type == 3 {
 			app.forget_project_files_in(uri_to_path(change.uri))
-			// The worker fingerprint memo holds a listing and per-file hashes;
-			// both can go stale when a file appears or disappears. A content
-			// change needs no clear: the per-file stat gate detects it.
-			if mut scheduler := app.diagnostics_scheduler {
-				scheduler.mutex.lock()
+		}
+		if mut scheduler := app.diagnostics_scheduler {
+			scheduler.mutex.lock()
+			if change.event_type == 1 || change.event_type == 3 {
+				// The worker fingerprint memo holds a listing and per-file
+				// hashes; both can go stale when a file appears or disappears.
 				scheduler.forget_diagnostics_memo()
-				scheduler.mutex.unlock()
+			} else if change.event_type == 2 {
+				// The stat gate misses an equal-length rewrite inside one mtime
+				// tick, so the watcher is the only signal that the bytes changed.
+				// Drop this file's hash and move the epoch; the listing stays.
+				scheduler.forget_content_memo_for(uri_to_path(change.uri))
 			}
+			scheduler.mutex.unlock()
 		}
 	}
 	open_uris_by_path := app.open_index_uris_by_path()

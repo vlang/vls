@@ -5379,6 +5379,68 @@ fn test_accept_shutdown_cancels_line_info_workers_before_pool_teardown() {
 	assert app.captured_output[0].contains('"id":17')
 }
 
+fn test_shutdown_cancels_diagnostics_before_joining_line_info_waiters() {
+	// A diagnostics check holds the shared program-copy lock across its
+	// compiler run and only stops when its scheduler job goes stale. An async
+	// line-info query waits on that same lock and polls its own cancel flag
+	// only after acquiring it, so setting the flag alone cannot let the join
+	// return while diagnostics still holds the lock.
+	mut app := &App{
+		open_files:        map[string]string{}
+		line_info_cancels: map[string]&CancelFlag{}
+		capture_output:    true
+	}
+	mut scheduler := new_diagnostics_scheduler()
+	scheduler.paused = true
+	app.diagnostics_scheduler = scheduler
+	job := DiagnosticsJob{
+		uri:               'file:///tmp/shutdown_lock.v'
+		global_generation: scheduler.global_generation
+		write_mutex:       app.write_mutex
+	}
+	mut pool := new_shared_diagnostics_server_pool()
+	mut program := pool.program_copy('/tmp/shutdown_lock')
+	check_started := chan bool{cap: 1}
+	mut check_thread := spawn fn [mut scheduler, job, mut program, check_started] () {
+		program.mutex.lock()
+		check_started <- true
+		// A compiler run would hold the copy until its job goes stale. The
+		// deadline keeps a wrongly ordered teardown from hanging the suite.
+		deadline := time.now().unix_milli() + 1500
+		for scheduler.is_job_current(job) && time.now().unix_milli() < deadline {
+			time.sleep(time.millisecond)
+		}
+		program.mutex.unlock()
+	}()
+	_ = <-check_started
+	mut flag := &CancelFlag{}
+	flag.cancel()
+	app.line_info_cancels['21'] = flag
+	mut wg := app.line_info_workers
+	app.line_info_workers.add(1)
+	query_done := chan bool{cap: 1}
+	mut query_thread := spawn fn [mut program, mut flag, query_done, mut wg] () {
+		defer {
+			wg.done()
+		}
+		program.mutex.lock()
+		was_cancelled := flag.is_cancelled()
+		program.mutex.unlock()
+		query_done <- was_cancelled
+	}()
+	// Let the query reach the lock before teardown starts.
+	time.sleep(5 * time.millisecond)
+	started_ms := time.now().unix_milli()
+	app.accept_shutdown(21)
+	elapsed_ms := time.now().unix_milli() - started_ms
+	was_cancelled := <-query_done
+	check_thread.wait()
+	query_thread.wait()
+	assert elapsed_ms < 800, 'joining before cancelling diagnostics waited ${elapsed_ms}ms'
+	assert was_cancelled, 'the query saw the cancellation after it got the lock'
+	assert app.is_shutdown
+}
+
 fn cached_overlay_test_app(base string, proj string, sub string, main_content string) (&App, string, string) {
 	interop_test_must_mkdir_all(sub)
 	work := os.join_path(base, 'work')
