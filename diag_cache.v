@@ -179,6 +179,18 @@ fn diag_code_sketch(content string) string {
 			i += 2
 			continue
 		}
+		// A lifetime's apostrophe is not a string quote; treating it as one
+		// would hide a trailing comment from the fingerprint sketch.
+		if c == `'` {
+			_, life_end := lifetime_at(content, i, previous_nonspace_byte(content, i))
+			if life_end > i {
+				for k in i..life_end {
+					out << content[k]
+				}
+				i = life_end
+				continue
+			}
+		}
 		if c == `"` || c == `'` || c == 96 {
 			quote = c
 			raw_string = c == 96

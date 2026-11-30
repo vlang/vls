@@ -23,6 +23,12 @@
     "coverageDirectory": {
       "type": "string",
       "description": "A coverage directory a test run recorded with `v -coverage`. It is what the generate-test code actions read to tell which functions are untested."
+    },
+    "ownership": {
+      "type": "boolean",
+      "default": false,
+      "description": "Run compiler checks with `-ownership` for this project. Ownership checking is opt-in; normal projects leave it off.",
+      "markdownDescription": "Run compiler checks with `-ownership` for this project. Ownership checking is opt-in; normal projects leave it off."
     }
   }
 }

@@ -38,6 +38,7 @@ mut:
 	inlay_hints        ?bool
 	diagnostics        ?bool
 	coverage_directory ?string
+	ownership          ?bool
 }
 
 // EditorDefinesParams is the shape an editor's configuration payload has: the
@@ -65,6 +66,7 @@ mut:
 	inlay_hints        ?bool @[json: 'inlayHints']
 	diagnostics        ?bool
 	coverage_directory ?string @[json: 'coverageDirectory']
+	ownership          ?bool
 }
 
 // VlsProjectConfig is the merged result for one project root: the argument pairs
@@ -75,6 +77,7 @@ mut:
 	inlay_hints        ?bool
 	diagnostics        ?bool
 	coverage_directory ?string
+	ownership          ?bool
 }
 
 // VlsConfigCacheEntry is one project root's configuration and when it was read.
@@ -116,6 +119,9 @@ fn (mut app App) apply_editor_configuration(params_json string) {
 	if directory := resolved.coverage_directory {
 		editor.coverage_directory = directory
 	}
+	if enabled := resolved.ownership {
+		editor.ownership = enabled
+	}
 	// The editor's payload is a complete settings snapshot: a key that is no
 	// longer sent returns to the server default rather than inheriting an old
 	// override from some other project or an earlier configuration change.
@@ -123,8 +129,9 @@ fn (mut app App) apply_editor_configuration(params_json string) {
 	app.inlay_hints_enabled = editor.inlay_hints or { true }
 	app.diagnostics_enabled = editor.diagnostics or { true }
 	defines_changed := editor.defines != previous.defines
+	ownership_changed := editor.ownership != previous.ownership
 	checks_toggled := app.diagnostics_enabled != old_diagnostics_enabled
-	if defines_changed || checks_toggled {
+	if defines_changed || ownership_changed || checks_toggled {
 		app.diag_cache = map[string]DiagCacheEntry{}
 		// A worker still running with the old settings must not publish; its
 		// old cache is invalid even if it happened to find the same source.
@@ -145,6 +152,9 @@ fn (mut app App) apply_editor_configuration(params_json string) {
 	}
 	if defines_changed {
 		log('VLS: defines=${editor.defines}')
+	}
+	if ownership_changed {
+		log('VLS: ownership=${editor.ownership}')
 	}
 }
 
@@ -174,6 +184,22 @@ fn (mut app App) project_config_for_root(root string) VlsProjectConfig {
 // check cannot rewrite the session-wide feature switches for other projects.
 fn (mut app App) check_defines(path string) []string {
 	return app.project_config_for_path(path).defines.clone()
+}
+
+// check_ownership reports whether the compiler should run with `-ownership`
+// for this source. It is opt-in, resolved through the same tiers as defines:
+// editor settings, then the project's `vls.json`, then the environment.
+fn (mut app App) check_ownership(path string) bool {
+	if enabled := app.project_config_for_path(path).ownership {
+		return enabled
+	}
+	return false
+}
+
+// ownership_enabled returns the resolved ownership switch of an already merged
+// configuration, used by the check path to salt its fingerprint.
+fn ownership_enabled(config VlsProjectConfig) bool {
+	return config.ownership or { false }
 }
 
 // Feature flags are project-scoped: the top-tier editor setting is already
@@ -249,6 +275,18 @@ fn check_args_with_defines(args []string, defines []string) []string {
 	}
 	mut out := args.clone()
 	out << defines
+	return out
+}
+
+// check_args_with_ownership appends the real `-ownership` compiler flag when
+// ownership checking is enabled for a check. It is deliberately not routed
+// through `defines`, which only accepts `-d` pairs and would silently drop it.
+fn check_args_with_ownership(args []string, ownership bool) []string {
+	if !ownership {
+		return args
+	}
+	mut out := args.clone()
+	out << '-ownership'
 	return out
 }
 
@@ -387,7 +425,31 @@ fn merge_config_tiers(editor EditorSettings, file VlsProjectFile, env []string) 
 			config.coverage_directory = directory.trim_space()
 		}
 	}
+	// Ownership checking is opt-in. The first tier that explicitly sets it
+	// wins, so a project can turn it on for an editor that has no such setting.
+	if enabled := editor.ownership {
+		config.ownership = enabled
+	} else if enabled := file.ownership {
+		config.ownership = enabled
+	} else if enabled := env_ownership() {
+		config.ownership = enabled
+	}
 	return config
+}
+
+// env_ownership is the lowest tier, VLS_OWNERSHIP. It accepts the spellings
+// `1`, `true`, `yes` and `on`, case-insensitively; anything else leaves
+// ownership off. A project or editor setting overrides it.
+fn env_ownership() ?bool {
+	raw := os.getenv_opt('VLS_OWNERSHIP') or { return none }
+	value := raw.trim_space().to_lower()
+	if value in ['1', 'true', 'yes', 'on'] {
+		return true
+	}
+	if value in ['0', 'false', 'no', 'off'] {
+		return false
+	}
+	return none
 }
 
 // config_signature identifies a merged configuration, so a re-read can tell
@@ -402,6 +464,9 @@ fn config_signature(config VlsProjectConfig) string {
 	}
 	if directory := config.coverage_directory {
 		parts << 'coverageDirectory:${directory}'
+	}
+	if enabled := config.ownership {
+		parts << 'ownership:${enabled}'
 	}
 	return parts.join('|')
 }

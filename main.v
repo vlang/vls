@@ -133,6 +133,7 @@ mut:
 	index_walk_budget                           int // Test seam: file ceiling for one project walk, 0 = index_max_files
 	index_walk_byte_budget                      u64 // Test seam: total disk bytes indexed per walk, 0 = platform budget
 	vlib_fn_cache                               map[string]map[string]string // Per-vlib-module fn→return-type index (immutable during a session)
+	vlib_doc_cache                              map[string]map[string]string // Per-vlib-dir symbol→doc index, built once per directory
 	expression_type_depth                       int                         // Nesting of expression_type, which a binding's declaration re-enters
 	line_info_mode                              LineInfoMode                // How the configured `v` reaches the `-line-info` checker (see interop.v)
 	line_info_probe_done                        bool                        // A line-info request completed, so later misses may run async

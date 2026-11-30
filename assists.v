@@ -656,6 +656,17 @@ fn masked_v_code(content string) string {
 			i += 2
 			continue
 		}
+		// Lifetime annotations are type syntax; do not mask them as strings.
+		if c == `'` {
+			_, life_end := lifetime_at(content, i, previous_nonspace_byte(content, i))
+			if life_end > i {
+				for k in i..life_end {
+					out << content[k]
+				}
+				i = life_end
+				continue
+			}
+		}
 		if c == `"` || c == `'` || c == 96 {
 			quote = c
 			raw_string = c == 96

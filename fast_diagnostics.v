@@ -282,6 +282,14 @@ fn fast_scan_code(line_text string, line_idx int, start int, path string, mut st
 			col = fast_scan_literal(line_text, line_idx, col + 1, path, mut state, mut errors)
 			continue
 		}
+		// Lifetime annotations are type syntax, not string literals.
+		if c == `'` {
+			_, life_end := lifetime_at(line_text, col, previous_nonspace_byte(line_text, col))
+			if life_end > col {
+				col = life_end
+				continue
+			}
+		}
 		if c == `"` || c == `'` || c == 96 {
 			col = fast_scan_literal(line_text, line_idx, col, path, mut state, mut errors)
 			continue

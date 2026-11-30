@@ -213,7 +213,7 @@ fn extract_inferred_type(rhs string) string {
 // is_type_text reports whether `text` reads as a type expression: words,
 // brackets and dots, with no call or operator in it.
 fn is_type_text(text string) bool {
-	t := text.trim_space()
+	t := strip_lifetime_prefix(text.trim_space())
 	if t == '' {
 		return false
 	}

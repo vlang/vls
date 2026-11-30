@@ -1,0 +1,169 @@
+// Regression tests for lifetime syntax and opt-in ownership mode.
+module main
+
+import os
+
+// test_lifetime_at_recognises_both_spellings covers the compiler's current
+// `^a` form and the newer `'a` form VLS accepts for forward compatibility.
+fn test_lifetime_at_recognises_both_spellings() {
+	name, end := lifetime_at('^a MultiBuffer', 0, 0)
+	assert name == 'a'
+	assert end == 2
+
+	name2, end2 := lifetime_at("&'a MultiBuffer", 1, int(`&`))
+	assert name2 == 'a'
+	assert end2 == 3
+
+	// Multiple lifetimes and lifetime-qualified generic applications.
+	name3, end3 := lifetime_at("['a, 'b]", 1, int(`[`))
+	assert name3 == 'a'
+	assert end3 == 3
+	name4, end4 := lifetime_at("['a, 'b]", 5, int(`,`))
+	assert name4 == 'b'
+	assert end4 == 7
+	name5, end5 := lifetime_at("Container['a]", 10, int(`[`))
+	assert name5 == 'a'
+	assert end5 == 12
+}
+
+// test_lifetime_at_leaves_strings_alone is the safety property: single quotes
+// are strings in every position that is not a type position.
+fn test_lifetime_at_leaves_strings_alone() {
+	for source in ["message := 'hello'", "value := 'a'.len", "escaped := '\\n'",
+		"text := 'some string'", "arr := ['x', 'y']"] {
+		for i, c in source {
+			if c == `'` {
+				name, end := lifetime_at(source, i, previous_nonspace_byte(source, i))
+				assert name == '' && end == i, 'string quote misread as lifetime: ${source}'
+			}
+		}
+	}
+	// Even after `[`, a quote followed by a closing quote is a string.
+	name, end := lifetime_at("['a']", 1, int(`[`))
+	assert name == '' && end == 1
+}
+
+// test_lifetime_at_preserves_xor keeps `^` as XOR outside type positions.
+fn test_lifetime_at_preserves_xor() {
+	source := 'value = left ^ right'
+	for i, c in source {
+		if c == `^` {
+			name, end := lifetime_at(source, i, previous_nonspace_byte(source, i))
+			assert name == '' && end == i
+		}
+	}
+	// A bare caret with no name is never a lifetime either.
+	name, end := lifetime_at('^ ', 0, 0)
+	assert name == '' && end == 0
+}
+
+// test_type_at_keeps_lifetime_in_rendered_type checks the type parser does not
+// silently drop the annotation when rendering hover and signature text.
+fn test_type_at_keeps_lifetime_in_rendered_type() {
+	typ, end := type_at("&'a MultiBuffer", 0)
+	assert typ == "&'a MultiBuffer"
+	assert end == 15
+
+	old, _ := type_at('^a MultiBuffer', 0)
+	assert old == '^a MultiBuffer'
+}
+
+// test_receiver_types_ignore_lifetimes checks that both receiver normalisers
+// reach the base type, so member lookup still works on borrowed receivers.
+fn test_receiver_types_ignore_lifetimes() {
+	assert member_receiver_type("&'a MultiBuffer") == 'MultiBuffer'
+	assert member_receiver_type('^a MultiBuffer') == 'MultiBuffer'
+	assert normalize_receiver_type("&'a Box[int]") == 'Box'
+	assert normalize_receiver_type('^a Pair[int, string]') == 'Pair'
+}
+
+// test_generics_include_lifetime_parameters makes a lifetime rename able to
+// find its declaration and references without touching string literals.
+fn test_generics_include_lifetime_parameters() {
+	names := generic_list_names("fn read['a, 'b, T](a T) T")
+	assert names == ['a', 'b', 'T']
+	assert source_occurrence_is_generic_parameter(["fn read['a]() {}"], 0, 9, 10)
+}
+
+// test_mask_keeps_lifetimes_but_hides_strings verifies the shared scanners used
+// for indexing, completion and fast diagnostics agree about lifetimes.
+fn test_mask_keeps_lifetimes_but_hides_strings() {
+	content := "module main\nfn (b &'a Box) read['a]() {\n\ts := 'hello'\n}\n"
+	masked := v_source_code_mask(content).bytestr()
+	assert masked.contains("&'a Box")
+	assert masked.contains("read['a]")
+	assert !masked.contains('hello')
+
+	lines := source_code_lines(content)
+	assert lines[1].contains("&'a Box")
+	assert !lines[2].contains('hello')
+}
+
+// test_ownership_is_opt_in checks the config tiers and the cache signature.
+fn test_ownership_is_opt_in() {
+	plain := merge_config_tiers(EditorSettings{}, VlsProjectFile{}, [])
+	assert ownership_enabled(plain) == false
+	assert !config_signature(plain).contains('ownership')
+
+	project := merge_config_tiers(EditorSettings{}, VlsProjectFile{ ownership: true }, [])
+	assert ownership_enabled(project) == true
+	assert config_signature(project).contains('ownership:true')
+
+	editor := merge_config_tiers(EditorSettings{ ownership: false }, VlsProjectFile{
+		ownership: true
+	}, [])
+	assert ownership_enabled(editor) == false, 'editor must override the project'
+	assert config_signature(editor).contains('ownership:false')
+}
+
+// test_check_args_appends_real_ownership_flag keeps `-ownership` distinct from
+// a `-d` define, which `define_args` deliberately drops.
+fn test_check_args_appends_real_ownership_flag() {
+	base := ['-check', '-nocolor', '.']
+	plain := check_args_with_ownership(base, false)
+	assert plain == base
+	enabled := check_args_with_ownership(base, true)
+	assert enabled == ['-check', '-nocolor', '.', '-ownership']
+	assert define_args(['-ownership']).len == 0, 'a define list cannot carry -ownership'
+}
+
+// test_editor_ownership_payload reads the switch from the settings shape.
+fn test_editor_ownership_payload() {
+	enabled := resolve_editor_ownership('{"settings":{"vls":{"ownership":true}}}')
+	assert enabled or { false }
+	disabled := resolve_editor_ownership('{"settings":{"ownership":false}}')
+	assert !(disabled or { true })
+	absent := resolve_editor_ownership('{"settings":{"vls":{"diagnostics":true}}}')
+	assert absent == none
+}
+
+// test_lifetime_helpers_agree_on_marker_spelling ties the display helper to the
+// scanner so a future spelling change cannot leave them inconsistent.
+fn test_lifetime_helpers_agree_on_marker_spelling() {
+	assert lifetime_is_apostrophe("&'a T", 1)
+	assert !lifetime_is_apostrophe('^a T', 0)
+	assert strip_lifetime_prefix("&'a MultiBuffer") == 'MultiBuffer'
+}
+
+// test_vlib_doc_cache_is_reused proves the hover doc lookup walks a vlib
+// directory once: after the source disappears, the cached answer is still
+// returned without another filesystem scan.
+fn test_vlib_doc_cache_is_reused() {
+	dir := make_unique_temp_path('vls_vlib_docs', '/')
+	os.mkdir_all(dir) or { panic(err) }
+	defer {
+		os.rmdir_all(dir) or {}
+	}
+	os.write_file(os.join_path(dir, 'docs.v'), 'module docs\n\n// documented helper\nfn example_fn() {}\n') or {
+		panic(err)
+	}
+	mut app := &App{ vlib_doc_cache: map[string]map[string]string{} }
+	first := app.search_doc_in_vlib_dir_cached(dir, 'example_fn')
+	assert first.contains('documented helper')
+	assert dir in app.vlib_doc_cache, 'the directory index must be cached'
+
+	os.rm(os.join_path(dir, 'docs.v')) or {}
+	second := app.search_doc_in_vlib_dir_cached(dir, 'example_fn')
+	assert second == first && second.contains('documented helper'), 'a warm hover must not walk the directory again'
+	assert app.search_doc_in_vlib_dir_cached(dir, 'absent_symbol') == ''
+}

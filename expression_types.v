@@ -318,6 +318,14 @@ fn member_receiver_type(typ string) string {
 			t = t[7..].trim_space()
 		} else if t.len > 0 && t[0] in [`&`, `?`, `!`] {
 			t = t[1..].trim_space()
+		} else if t.len > 0 && (t[0] == `'` || t[0] == `^`) {
+			// A lifetime annotation does not change the receiver's members.
+			_, life_end := leading_lifetime(t)
+			if life_end > 0 {
+				t = t[life_end..].trim_space()
+				continue
+			}
+			return t
 		} else {
 			return t
 		}
@@ -986,6 +994,16 @@ fn type_at(text string, start int) (string, int) {
 	begin := i
 	for i < text.len && text[i] in [`&`, `?`, `!`] {
 		i++
+	}
+	// A lifetime annotation qualifies the type that follows. Keep it verbatim
+	// in the rendered type so hover and signature help can display it.
+	_, life_end := lifetime_at(text, i, previous_nonspace_byte(text, i))
+	if life_end > i {
+		base, after := type_at(text, life_end)
+		if base != '' {
+			return text[begin..after], after
+		}
+		return text[begin..life_end], life_end
 	}
 	if i + 3 <= text.len && text[i..i + 3] == '...' {
 		i += 3

@@ -481,6 +481,7 @@ struct WorkspaceVlsSettings {
 	inlay_hints        ?bool @[json: 'inlayHints'] // enable / disable inlay type hints
 	diagnostics        ?bool // enable / disable live diagnostics
 	coverage_directory ?string @[json: 'coverageDirectory'] // where a coverage run recorded
+	ownership          ?bool // opt in to the compiler's ownership checking
 }
 
 // WorkspaceInlayHintsSettings supports client payloads that send
@@ -508,6 +509,7 @@ struct WorkspaceVlsSettingsCompat {
 	inlay_hints        WorkspaceInlayHintsSettings @[json: 'inlayHints']
 	diagnostics        ?bool
 	coverage_directory ?string @[json: 'coverageDirectory']
+	ownership          ?bool
 }
 
 // WorkspaceVlsSettingsNestedDiagnosticsCompat supports flat inlay hints with
@@ -516,6 +518,7 @@ struct WorkspaceVlsSettingsNestedDiagnosticsCompat {
 	inlay_hints        ?bool @[json: 'inlayHints']
 	diagnostics        WorkspaceDiagnosticsSettings
 	coverage_directory ?string @[json: 'coverageDirectory']
+	ownership          ?bool
 }
 
 // WorkspaceVlsSettingsNestedFeaturesCompat supports both feature settings as
@@ -524,6 +527,7 @@ struct WorkspaceVlsSettingsNestedFeaturesCompat {
 	inlay_hints        WorkspaceInlayHintsSettings @[json: 'inlayHints']
 	diagnostics        WorkspaceDiagnosticsSettings
 	coverage_directory ?string @[json: 'coverageDirectory']
+	ownership          ?bool
 }
 
 // WorkspaceSettings is the top-level object inside DidChangeConfigurationParams.

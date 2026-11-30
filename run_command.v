@@ -184,6 +184,18 @@ fn v_source_code_mask(source string) []u8 {
 			pos++
 			continue
 		}
+		// A lifetime such as `&'a T` or `Box['a]` is not a string. Keep its
+		// bytes visible so type syntax survives masking intact.
+		if source[pos] == `'` {
+			_, life_end := lifetime_at(source, pos, previous_nonspace_byte(source, pos))
+			if life_end > pos {
+				for k in pos..life_end {
+					mask[k] = source[k]
+				}
+				pos = life_end
+				continue
+			}
+		}
 		if source[pos] == `r` && pos + 1 < source.len
 			&& source[pos + 1] in [`'`, `"`] {
 			state.quote = source[pos + 1]

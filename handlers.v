@@ -3139,8 +3139,19 @@ fn receiver_declaration_on_line(code string, receiver string, active_columns []i
 
 fn normalize_receiver_type(source_type string) string {
 	mut result := source_type.trim_space()
-	for result.len > 0 && result[0] in [`&`, `?`, `!`] {
-		result = result[1..].trim_space()
+	for {
+		if result.len > 0 && result[0] in [`&`, `?`, `!`] {
+			result = result[1..].trim_space()
+			continue
+		}
+		// A lifetime annotation (`^a` or `'a`) qualifies the receiver but is
+		// not part of its base type name.
+		_, life_end := leading_lifetime(result)
+		if life_end > 0 {
+			result = result[life_end..].trim_space()
+			continue
+		}
+		break
 	}
 	if generic_start := result.index('[') {
 		result = result[..generic_start]
@@ -4560,6 +4571,17 @@ fn source_line_import_code(line string, mut state ImportScanState) string {
 			}
 			col++
 			continue
+		}
+		// Keep lifetime annotations visible; they are type syntax, not strings.
+		if line[col] == `'` {
+			_, life_end := lifetime_at(line, col, previous_nonspace_byte(line, col))
+			if life_end > col {
+				for k in col..life_end {
+					code << line[k]
+				}
+				col = life_end
+				continue
+			}
 		}
 		if line[col] == `r` && col + 1 < line.len
 			&& (line[col + 1] == `"` || line[col + 1] == `'`) {
@@ -6653,7 +6675,13 @@ fn source_occurrence_is_generic_parameter(lines []string, line_idx int, start_by
 		parameter_lines << lines[close_line][..close_byte]
 	}
 	for parameter in parameter_lines.join('\n').split(',') {
-		name := parameter.trim_space()
+		mut name := parameter.trim_space()
+		// A lifetime parameter is written with a marker; validate its name.
+		_, life_end := leading_lifetime(name)
+		if life_end > 0 {
+			// Drop only the marker; the name after it is the parameter.
+			name = name[1..].trim_space()
+		}
 		if name == '' || (name[0] >= `0` && name[0] <= `9`) {
 			return false
 		}
@@ -7329,7 +7357,7 @@ fn (mut app App) find_doc_comment_for_symbol(symbol string, current_lines []stri
 		// module. Do not fall through to builtin or another imported module.
 		module_dir := os.join_path(find_v_dir(), 'vlib', rel)
 		if os.is_dir(module_dir) {
-			return search_doc_in_vlib_dir(module_dir, symbol)
+			return app.search_doc_in_vlib_dir_cached(module_dir, symbol)
 		}
 		return ''
 	} else {
@@ -7342,7 +7370,7 @@ fn (mut app App) find_doc_comment_for_symbol(symbol string, current_lines []stri
 	// 4. vlib/builtin/ — always search for built-in symbols
 	builtin_dir := os.join_path(find_v_dir(), 'vlib', 'builtin')
 	if os.is_dir(builtin_dir) {
-		doc := search_doc_in_vlib_dir(builtin_dir, symbol)
+		doc := app.search_doc_in_vlib_dir_cached(builtin_dir, symbol)
 		if doc != '' {
 			return doc
 		}
@@ -7357,7 +7385,7 @@ fn (mut app App) find_doc_comment_for_symbol(symbol string, current_lines []stri
 		if !os.is_dir(module_dir) {
 			continue
 		}
-		doc := search_doc_in_vlib_dir(module_dir, symbol)
+		doc := app.search_doc_in_vlib_dir_cached(module_dir, symbol)
 		if doc != '' {
 			return doc
 		}
@@ -7413,9 +7441,64 @@ fn static_method_doc_symbol_at(line string, col int, symbol string) string {
 
 // search_doc_in_vlib_dir searches all non-test .v files in `dir` for a
 // declaration of `symbol` and returns its vdoc comment, or '' if not found.
-fn search_doc_in_vlib_dir(dir string, symbol string) string {
+// vlib_doc_index builds, once per directory, the map of documented top-level
+// declarations a hover may ask about. vlib is immutable during a session, so
+// the walk and the read of every file happen on the first hover only. Without
+// it, every hover re-walked and re-read all of vlib/builtin on the request
+// thread, which dominated warm hover latency.
+fn (mut app App) vlib_doc_index(dir string) map[string]string {
+	if dir in app.vlib_doc_cache {
+		return app.vlib_doc_cache[dir]
+	}
+	mut docs := map[string]string{}
 	for v_file in os.walk_ext(dir, '.v') {
 		// Skip test files to avoid false positives and improve performance
+		if v_file.ends_with('_test.v') {
+			continue
+		}
+		content := os.read_file(v_file) or { continue }
+		lines := content.split_into_lines()
+		for i, raw_line in lines {
+			line := raw_line.trim_space()
+			stripped := if line.starts_with('pub ') { line[4..] } else { line }
+			if stripped.starts_with('fn (') {
+				continue
+			}
+			mut name := ''
+			for prefix in ['fn ', 'struct ', 'enum ', 'interface ', 'type ', 'const '] {
+				if !stripped.starts_with(prefix) {
+					continue
+				}
+				mut rest := stripped[prefix.len..]
+				if rest.starts_with('(') {
+					close_idx := rest.index(')') or { break }
+					rest = rest[close_idx + 1..].trim_space()
+				}
+				name = first_word_paren(rest).all_before('[')
+				break
+			}
+			if name == '' || name in docs {
+				continue
+			}
+			doc := extract_doc_comment(lines, i)
+			if doc != '' {
+				docs[name] = doc
+			}
+		}
+	}
+	app.vlib_doc_cache[dir] = docs
+	return docs
+}
+
+// search_doc_in_vlib_dir answers from the cached per-directory index.
+fn (mut app App) search_doc_in_vlib_dir_cached(dir string, symbol string) string {
+	return app.vlib_doc_index(dir)[symbol]
+}
+
+// search_doc_in_vlib_dir is the uncached form kept for callers that have no
+// session state (tests and one-off helpers). Request paths use the cached form.
+fn search_doc_in_vlib_dir(dir string, symbol string) string {
+	for v_file in os.walk_ext(dir, '.v') {
 		if v_file.ends_with('_test.v') {
 			continue
 		}
@@ -9677,6 +9760,7 @@ mut:
 	variable_types         ?bool
 	parameter_names        ?bool
 	coverage_directory     ?string
+	ownership              ?bool
 	has_inlay_hints        bool
 	has_diagnostics        bool
 	has_variable_types     bool
@@ -9684,8 +9768,57 @@ mut:
 	has_coverage_directory bool
 }
 
+// resolve_editor_ownership reads the opt-in ownership switch from any of the
+// settings shapes the editor may send. Keeping it separate from the feature
+// switches avoids changing every merge call while still honouring the same
+// payload variants.
+fn resolve_editor_ownership(params_json string) ?bool {
+	if decoded := json2.decode[DidChangeConfigurationParams](params_json) {
+		if enabled := decoded.settings.vls.ownership {
+			return enabled
+		}
+	}
+	if decoded := json2.decode[DidChangeConfigurationParamsCompat](params_json) {
+		if enabled := decoded.settings.vls.ownership {
+			return enabled
+		}
+	}
+	if decoded := json2.decode[DidChangeConfigurationParamsNestedDiagnosticsCompat](params_json) {
+		if enabled := decoded.settings.vls.ownership {
+			return enabled
+		}
+	}
+	if decoded := json2.decode[DidChangeConfigurationParamsNestedFeaturesCompat](params_json) {
+		if enabled := decoded.settings.vls.ownership {
+			return enabled
+		}
+	}
+	if decoded := json2.decode[DidChangeConfigurationDirectParams](params_json) {
+		if enabled := decoded.settings.ownership {
+			return enabled
+		}
+	}
+	if decoded := json2.decode[DidChangeConfigurationDirectParamsCompat](params_json) {
+		if enabled := decoded.settings.ownership {
+			return enabled
+		}
+	}
+	if decoded := json2.decode[DidChangeConfigurationDirectParamsNestedDiagnosticsCompat](params_json) {
+		if enabled := decoded.settings.ownership {
+			return enabled
+		}
+	}
+	if decoded := json2.decode[DidChangeConfigurationDirectParamsNestedFeaturesCompat](params_json) {
+		if enabled := decoded.settings.ownership {
+			return enabled
+		}
+	}
+	return none
+}
+
 fn resolve_workspace_settings(params_json string) ResolvedWorkspaceSettings {
 	mut resolved := ResolvedWorkspaceSettings{}
+	resolved.ownership = resolve_editor_ownership(params_json)
 
 	sectioned_flat := json2.decode[DidChangeConfigurationParams](params_json) or {
 		DidChangeConfigurationParams{}

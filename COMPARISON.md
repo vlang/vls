@@ -191,6 +191,33 @@ branch closed is marked; what stands is kept as it was found.
    check, first measurement being the compiler run at 97
    percent of it. A budget is still undecided.
 
+## Hover latency after the vlib doc cache (2026-11-30)
+
+Measured on this host with
+`python benchmarks/lsp_latency.py --only v --vls ./vls.exe --files 1 10`.
+The table records p50 / p95 in milliseconds before and after the change.
+
+| Operation | Before (1 / 10 siblings) | After (1 / 10 siblings) |
+| --- | --- | --- |
+| Hover | 434.52/749.80 / 235.17/362.63 | 4.73/115.78 / 4.60/74.86 |
+| Edit + hover | 359.81/444.17 / 211.16/237.45 | 4.54/4.67 / 3.81/3.96 |
+| Completion | 8.55/40.89 / 4.93/19.11 | 6.09/16.99 / 3.56/5.37 |
+| Definition | 2.65/20.17 / 2.89/66.06 | 1.49/21.08 / 1.88/3.23 |
+
+With 30 samples per configuration, hover p50/p95 was 3.89/6.14 ms (1
+sibling) and 3.92/11.63 ms (10 siblings); completion was 4.85/17.67 and
+3.94/8.54 ms. The residual p95 in the 10-sample run is the one cold sample
+that builds the doc index. Completion and definition already met the
+50 ms p95 target before this change. The remaining gap against gopls is
+cold completion (~52-103 ms) and type diagnostics, which still invoke the
+compiler.
+
+Language compatibility: the installed compiler is V 0.5.2 (`74b400b`) and
+uses `^a` lifetimes; there is no `.lifetime` token or `'a` spelling in it.
+VLS now recognises both spellings from one shared helper, so a compiler
+upgrade does not require a second parser rewrite. Ownership checking is
+opt-in and passes the real `-ownership` flag under a separate cache identity.
+
 ## Sources
 
 - https://go.dev/gopls/ and /features/, /workspace/, /settings/

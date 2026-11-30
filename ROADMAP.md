@@ -201,3 +201,60 @@ matching — replaced with the occurrence set a rename would edit,
 across files, and advertised. On-type formatting stays
 unadvertised by design (would run `v fmt` per keystroke);
 file-operation hooks and willSave remain unadvertised no-ops.
+
+## Phase 6 — lifetime syntax and ownership mode (2026-11-30)
+
+Compiler audit: both installed compilers report V 0.5.2 (`74b400b`).
+Their parser consumes `^a` lifetime annotations (`consume_lifetime_type_param`
+in `vlib/v/parser/parser.v`); a `.lifetime` token and `'a` spelling are not
+in either checkout. The fixture from the brief (`read['a]()`) does not
+compile on them. VLS therefore accepts **both** `^a` and `'a` so it keeps
+working across versions instead of locking to one revision.
+
+One shared helper (`vsyntax.v`) decides where an apostrophe is a lifetime
+and where it is a string. It is used by every scanner that masks source:
+index, completion, fast diagnostics, assists and the fingerprint sketch.
+`^` stays XOR outside type positions. New tests: `lifetime_test.v`
+
+Ownership is opt-in via editor settings, `vls.json`, or `VLS_OWNERSHIP`.
+The check passes the real `-ownership` flag and salts the fingerprint, so
+ownership results never share a cache entry with normal checks.
+
+## Phase 7 — hover latency: measured fix (2026-11-30)
+
+Baseline (`python benchmarks/lsp_latency.py --only v --vls ./vls.exe --files
+1 10 --samples 8 --edits 2 --runs 1`, this host):
+
+- hover p50/p95: 434.52/749.80 ms (1 sibling), 235.17/362.63 ms (10)
+- edit + hover p50/p95: 359.81/444.17 ms, 211.16/237.45 ms
+
+Root cause: `find_doc_comment_for_symbol` called
+`search_doc_in_vlib_dir`, which walks and re-reads **every** `.v` file in
+`vlib/builtin` on every hover, on the request thread. The answer was
+usually empty. A per-directory symbol/doc index (`vlib_doc_cache`) is now
+built once and reused; the uncached form remains for tests.
+
+After (same harness, samples 10):
+
+- hover p50/p95: 4.73/115.78 ms (1), 4.60/74.86 ms (10). The cold sample
+  that builds the index is the p95; warm hover is ~4.6 ms.
+- edit + hover p50/p95: 4.54/4.67 ms, 3.81/3.96 ms
+- completion p50/p95: 6.09/16.99 ms, 3.56/5.37 ms
+- definition p50/p95: 1.49/21.08 ms, 1.88/3.23 ms
+
+With 30 samples (so the single cold build is not the p95):
+
+- hover p50/p95: 3.89/6.14 ms (1 sibling), 3.92/11.63 ms (10)
+- completion p50/p95: 4.85/17.67 ms, 3.94/8.54 ms
+- definition p50/p95: 1.21/2.09 ms, 1.67/2.72 ms
+
+Every interactive target is now met except cold completion (~52-103 ms),
+which does an index scan and compiler query on an uninitialized server.
+
+A focused probe measured warm hover 95-131 ms before and 5.3-5.5 ms after.
+No compiler work was moved onto the request loop; the win is pure avoidance.
+
+Still open: export-summary cache with importer-only re-check (Phase 1).
+Warming the vlib doc index in a background worker would also remove the
+single cold hover, but adds startup work; not done because warm p50 already
+meets the 50 ms target.

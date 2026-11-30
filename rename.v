@@ -768,7 +768,16 @@ fn generic_list_names(header string) []string {
 			if words.len == 0 {
 				continue
 			}
-			name := words[0]
+			mut name := words[0]
+			// Lifetime parameters (`'a`) are generic parameters too, so a
+			// rename of one must reach its references but not a string literal.
+			life_name, life_end := leading_lifetime(name)
+			if life_end > 0 {
+				if life_name.len > 0 && life_name.bytes().all(is_ident_char(it)) {
+					names << life_name
+				}
+				continue
+			}
 			if name[0].is_capital() && name.bytes().all(is_ident_char(it)) {
 				names << name
 			}

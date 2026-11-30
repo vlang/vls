@@ -259,6 +259,16 @@ fn scan_code_identifier_occurrences(line_text string, line_idx int, start int, e
 			col = scan_literal_identifier_occurrences(line_text, line_idx, col + 1, enc, mut state, mut occ)
 			continue
 		}
+		// A lifetime name is an identifier occurrence: rename and references
+		// must see it, while the marker itself is not a string quote.
+		if c == `'` {
+			_, life_end := lifetime_at(line_text, col, previous_nonspace_byte(line_text, col))
+			if life_end > col {
+				add_identifier_occurrence(line_text, line_idx, col + 1, life_end, enc, mut occ)
+				col = life_end
+				continue
+			}
+		}
 		if c == `"` || c == `'` || c == 96 {
 			col =
 				scan_literal_identifier_occurrences(line_text, line_idx, col, enc, mut state, mut occ)

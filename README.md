@@ -103,6 +103,27 @@ The keys the file accepts are listed in [`vls.schema.json`](vls.schema.json). Th
 the checks only: `v fmt`, hover, go-to-definition and completion run without them. The code inside
 `$if !flag ? { ... }` is then the one left unchecked.
 
+### Ownership checking
+
+VLS accepts both lifetime spellings when reading V source: the compiler's
+current `^a` form and the newer `'a` form. Single-quoted strings, string
+interpolation and the `^` XOR operator keep their usual meaning; lifetimes are
+recognised only where a type can begin.
+
+Ownership checking is opt-in. Set `ownership` to `true` in `vls.json`, send
+`vls.ownership` from the editor, or set `VLS_OWNERSHIP=1`. Editor settings win
+over the project file, which wins over the environment. When enabled, compiler
+checks receive the real `-ownership` flag. Its diagnostics use a separate cache
+identity, so they never mix with normal compilation results.
+
+```json
+{ "ownership": true }
+```
+
+VLS reports the detected compiler version and whether ownership is enabled in
+its log (`VLS_PERF_LOG=1`). A compiler without ownership support still answers
+normal requests; the flag has no effect on such a compiler.
+
 ### Generating tests for untested functions
 
 A coverage recording is what tells VLS which functions a test run never entered. Record one, then
