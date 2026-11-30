@@ -1211,7 +1211,11 @@ fn (mut app App) handle_requests[T](mut reader T) {
 			log('\n\nRECV (pretty): ${content}')
 		}
 		method := Method.from_string(lsp_request.method)
-		log('method="${method}" request.method="${lsp_request.method}" ${method == .completion}')
+		// log() returns early when logging is off, but the interpolation above
+		// would still run on every request. Skip building the string at all.
+		if logging_is_enabled() {
+			log('method="${method}" request.method="${lsp_request.method}" ${method == .completion}')
+		}
 		// Enforce request/notification direction (P0-03): a message with an id
 		// sent to a notification-only method is an InvalidRequest; a message
 		// without an id sent to a request-only method is dropped rather than
