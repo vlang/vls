@@ -310,4 +310,19 @@ Both caches introduced here and in Phase 9 are keyed by scopes rather than
 requests, so they stay bounded by the number of directories/modules and are
 atomically replaced when the index generation changes.
 
+## Phase 11 — skip redundant completion walks (2026-11-30)
+
+`collect_module_completions` re-listed the directory and re-indexed open
+buffers before checking its merged-list cache. Watcher events and the
+background refresh both call `reindex_uri`, which bumps the generation, so
+a valid cache means none of that work is needed. The cache check now runs
+first. A/B on the 100-file fixture: completion p50/p95 9.31/16.54 ms ->
+3.50/7.18 ms (confirming round), 9.38/13.75 -> 3.86/7.26 ms (first round).
+Hover and definition are unchanged. Full suite: 27 passed, 1 skipped.
+
+Attempted and reverted: caching `find_indexed_doc_in_scope` per generation.
+Two A/B rounds showed no consistent gain (hover p95 13.27 vs 15.41 ms in
+one round, 20.14 vs 15.54 ms in the next), so the extra cache and its
+invalidation were removed rather than shipped without evidence.
+
 Still open: export-summary cache with importer-only re-check (Phase 1).
