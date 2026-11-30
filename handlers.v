@@ -4576,7 +4576,7 @@ fn source_line_import_code(line string, mut state ImportScanState) string {
 		if line[col] == `'` {
 			_, life_end := lifetime_at(line, col, previous_nonspace_byte(line, col))
 			if life_end > col {
-				for k in col..life_end {
+				for k in col .. life_end {
 					code << line[k]
 				}
 				col = life_end

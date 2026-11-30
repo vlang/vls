@@ -29,8 +29,8 @@ fn test_lifetime_at_recognises_both_spellings() {
 // test_lifetime_at_leaves_strings_alone is the safety property: single quotes
 // are strings in every position that is not a type position.
 fn test_lifetime_at_leaves_strings_alone() {
-	for source in ["message := 'hello'", "value := 'a'.len", "escaped := '\\n'",
-		"text := 'some string'", "arr := ['x', 'y']"] {
+	for source in ["message := 'hello'", "value := 'a'.len", "escaped := '\\n'", "text := 'some string'",
+		"arr := ['x', 'y']"] {
 		for i, c in source {
 			if c == `'` {
 				name, end := lifetime_at(source, i, previous_nonspace_byte(source, i))
@@ -157,8 +157,8 @@ fn test_definition_cache_invalidates_on_index_change() {
 	os.write_file(file_path, 'module probe\n\nfn helper() {}\n') or { panic(err) }
 	uri := path_to_uri(file_path)
 	mut app := &App{
-		open_files:      map[string]string{}
-		symbol_index:    map[string]IndexEntry{}
+		open_files:       map[string]string{}
+		symbol_index:     map[string]IndexEntry{}
 		definition_cache: map[string]DefinitionCache{}
 	}
 	app.reindex_uri(uri)
@@ -214,9 +214,11 @@ fn test_vlib_doc_index_takes_warm_result() {
 	}
 	// No source file exists: a synchronous walk would find nothing.
 	result := chan VlibDocMap{cap: 1}
-	result <- { 'warmed_fn': 'prepared off thread' }
+	result <- {
+		'warmed_fn': 'prepared off thread'
+	}
 	mut app := &App{
-		vlib_doc_cache:      map[string]map[string]string{}
+		vlib_doc_cache:       map[string]map[string]string{}
 		vlib_doc_warm_result: result
 		vlib_doc_warm_dir:    dir
 	}

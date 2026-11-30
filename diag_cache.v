@@ -184,7 +184,7 @@ fn diag_code_sketch(content string) string {
 		if c == `'` {
 			_, life_end := lifetime_at(content, i, previous_nonspace_byte(content, i))
 			if life_end > i {
-				for k in i..life_end {
+				for k in i .. life_end {
 					out << content[k]
 				}
 				i = life_end

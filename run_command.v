@@ -189,7 +189,7 @@ fn v_source_code_mask(source string) []u8 {
 		if source[pos] == `'` {
 			_, life_end := lifetime_at(source, pos, previous_nonspace_byte(source, pos))
 			if life_end > pos {
-				for k in pos..life_end {
+				for k in pos .. life_end {
 					mask[k] = source[k]
 				}
 				pos = life_end

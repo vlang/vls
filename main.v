@@ -134,8 +134,8 @@ mut:
 	index_walk_byte_budget                      u64 // Test seam: total disk bytes indexed per walk, 0 = platform budget
 	vlib_fn_cache                               map[string]map[string]string // Per-vlib-module fn→return-type index (immutable during a session)
 	vlib_doc_cache                              map[string]map[string]string // Per-vlib-dir symbol→doc index, built once per directory
-	vlib_doc_warm_result                        ?chan VlibDocMap // Builtin doc index prepared during initialize
-	vlib_doc_warm_dir                           string                  // Directory the warm result belongs to
+	vlib_doc_warm_result                        ?chan VlibDocMap             // Builtin doc index prepared during initialize
+	vlib_doc_warm_dir                           string                       // Directory the warm result belongs to
 	expression_type_depth                       int                         // Nesting of expression_type, which a binding's declaration re-enters
 	line_info_mode                              LineInfoMode                // How the configured `v` reaches the `-line-info` checker (see interop.v)
 	line_info_probe_done                        bool                        // A line-info request completed, so later misses may run async
@@ -182,9 +182,9 @@ mut:
 	vlib_modules_cache            map[string]ImportableModulesCache // The modules of vlib, per vlib folder
 	module_imports_cache          map[string]ModuleImports          // The modules each module imports (see module_imports.v)
 	builtin_calls_cache           map[string]map[string]Detail      // V's builtin functions as completion items, per vlib/builtin folder
-	index_generation              u64                               // bumps when any indexed file changes
+	index_generation              u64 // bumps when any indexed file changes
 	module_completions_cache      map[string]ModuleCompletionsCache // merged per-directory module completions
-	definition_cache              map[string]DefinitionCache         // symbol -> declarations, per scope
+	definition_cache              map[string]DefinitionCache        // symbol -> declarations, per scope
 }
 
 // DefinitionCandidate is one declaration a definition lookup may select.
