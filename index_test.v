@@ -137,6 +137,38 @@ fn test_index_walk_reuses_equivalent_open_document_uri() {
 	assert open_symbols[0].location.uri == open_uri
 }
 
+fn test_shallow_index_maps_parent_alias_to_open_buffer() {
+	// A shallow walk reaching the file through a parent-directory alias must
+	// still use the open buffer's URI. Constructing a second disk URI would
+	// expose both the stale disk declaration and the unsaved buffer.
+	root := index_test_tmpdir('parent_alias')
+	defer {
+		os.rmdir_all(root) or {}
+	}
+	sub := os.join_path(root, 'sub')
+	os.mkdir_all(sub) or {
+		assert false, 'mkdir failed: ${err}'
+		return
+	}
+	util_path := os.join_path(root, 'util.v')
+	os.write_file(util_path, 'module main\n\nfn old_disk_symbol() {}\n') or {
+		assert false, 'write failed: ${err}'
+		return
+	}
+	open_uri := path_to_uri(util_path)
+	mut app := index_test_app()
+	app.open_files[open_uri] = 'module main\n\nfn new_buffer_symbol() {}\n'
+	app.reindex_uri(open_uri)
+	app.ensure_dir_shallow_indexed(os.join_path(sub, '..'))
+
+	assert open_uri in app.symbol_index
+	assert path_to_uri(os.join_path(os.join_path(sub, '..'), 'util.v')) !in app.symbol_index
+	assert app.query_workspace_symbols('old_disk_symbol').len == 0
+	new_symbols := app.query_workspace_symbols('new_buffer_symbol')
+	assert new_symbols.len == 1
+	assert new_symbols[0].location.uri == open_uri
+}
+
 fn test_index_incremental_reindex_reflects_change() {
 	mut app := index_test_app()
 	uri := 'file:///tmp/inc.v'
