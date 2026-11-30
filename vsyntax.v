@@ -8,6 +8,11 @@
 // contextual rule instead of applying a global apostrophe replacement.
 module main
 
+// VlibDocMap is the per-directory symbol→documentation map shared between the
+// background warm worker and the session. The alias keeps the channel's type
+// readable and avoids an explicit map literal in the spawn expression.
+type VlibDocMap = map[string]string
+
 // lifetime_at reports a lifetime annotation starting at `i` and returns the
 // index just after it. It recognises both the compiler's current `^a` form and
 // the newer `'a` form, which VLS accepts so it stays usable across versions.

@@ -209,8 +209,8 @@ sibling) and 3.92/11.63 ms (10 siblings); completion was 4.85/17.67 and
 3.94/8.54 ms. The residual p95 in the 10-sample run is the one cold sample
 that builds the doc index. Completion and definition already met the
 50 ms p95 target before this change. The remaining gap against gopls is
-cold completion (~52-103 ms) and type diagnostics, which still invoke the
-compiler.
+cold completion (~27-47 ms after the background vlib warm-up) and type
+diagnostics, which still invoke the compiler.
 
 Language compatibility: the installed compiler is V 0.5.2 (`74b400b`) and
 uses `^a` lifetimes; there is no `.lifetime` token or `'a` spelling in it.

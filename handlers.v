@@ -7447,6 +7447,16 @@ fn static_method_doc_symbol_at(line string, col int, symbol string) string {
 // it, every hover re-walked and re-read all of vlib/builtin on the request
 // thread, which dominated warm hover latency.
 fn (mut app App) vlib_doc_index(dir string) map[string]string {
+	// Take the result the initialize worker prepared, if it has finished.
+	if warm := app.vlib_doc_warm_result {
+		mut prepared := map[string]string{}
+		if warm.try_pop(mut prepared) == .success {
+			app.vlib_doc_warm_result = none
+			if app.vlib_doc_warm_dir != '' {
+				app.vlib_doc_cache[app.vlib_doc_warm_dir] = prepared
+			}
+		}
+	}
 	if dir in app.vlib_doc_cache {
 		return app.vlib_doc_cache[dir]
 	}
@@ -9945,7 +9955,29 @@ fn (mut app App) on_initialize(request Request) ?string {
 	// UTF-32 (code points) is chosen only if it is the client's sole option.
 	app.position_encoding = negotiate_position_encoding(params)
 	log('VLS: negotiated positionEncoding=${position_encoding_string(app.position_encoding)}')
+	app.start_vlib_doc_warm()
 	return none
+}
+
+// start_vlib_doc_warm prepares the builtin doc index on a worker. vlib docs
+// are immutable for a session, so starting this before the first hover keeps
+// that request off the request thread's critical path.
+fn (mut app App) start_vlib_doc_warm() {
+	builtin_dir := os.join_path(find_v_dir(), 'vlib', 'builtin')
+	if builtin_dir == '' || !os.is_dir(builtin_dir) || app.vlib_doc_warm_result != none {
+		return
+	}
+	result := chan VlibDocMap{cap: 1}
+	app.vlib_doc_warm_result = result
+	app.vlib_doc_warm_dir = builtin_dir
+	spawn warm_vlib_docs(builtin_dir, result)
+}
+
+// warm_vlib_docs prepares a directory's doc index off the request loop. The
+// worker owns its own App; only the finished map crosses to the session.
+fn warm_vlib_docs(dir string, result chan VlibDocMap) {
+	mut worker := &App{}
+	result <- worker.vlib_doc_index(dir)
 }
 
 // negotiate_position_encoding selects the server's position encoding from the

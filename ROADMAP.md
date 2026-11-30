@@ -254,7 +254,23 @@ which does an index scan and compiler query on an uninitialized server.
 A focused probe measured warm hover 95-131 ms before and 5.3-5.5 ms after.
 No compiler work was moved onto the request loop; the win is pure avoidance.
 
+## Phase 8 — background vlib doc warm-up (2026-11-30)
+
+The vlib doc index was built on the first hover, which still cost about
+75 ms when that request arrived before the build finished. The builtin
+index is now prepared on one worker at process start, before initialize,
+and the finished map is adopted by the next hover. Nothing is added to the
+request loop; vlib is immutable during a session.
+
+Focused probe with a one-second settle: first hover 74.8 ms before,
+5.2 ms after. Benchmark with 30 samples (p50/p95, ms):
+
+- first completion: 52.27/103.28 → 27.11/46.54
+- hover: 3.89/6.14 → 3.90/5.66 (1 sibling), 3.92/11.63 → 4.48/6.20 (10)
+- completion: 4.85/17.67 → 3.77/6.68, 3.94/8.54 → 3.77/5.48
+
+A 10-sample run that hovers immediately still shows one ~90 ms cold sample;
+the worker has not finished by then. Real editors wait longer before the
+first hover. All steady-state interactive targets remain met.
+
 Still open: export-summary cache with importer-only re-check (Phase 1).
-Warming the vlib doc index in a background worker would also remove the
-single cold hover, but adds startup work; not done because warm p50 already
-meets the 50 ms target.

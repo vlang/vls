@@ -145,6 +145,27 @@ fn test_lifetime_helpers_agree_on_marker_spelling() {
 	assert strip_lifetime_prefix("&'a MultiBuffer") == 'MultiBuffer'
 }
 
+// test_vlib_doc_index_takes_warm_result proves the prebuilt index from the
+// initialize worker is adopted instead of walking the directory again.
+fn test_vlib_doc_index_takes_warm_result() {
+	dir := make_unique_temp_path('vls_vlib_warm', '/')
+	os.mkdir_all(dir) or { panic(err) }
+	defer {
+		os.rmdir_all(dir) or {}
+	}
+	// No source file exists: a synchronous walk would find nothing.
+	result := chan VlibDocMap{cap: 1}
+	result <- { 'warmed_fn': 'prepared off thread' }
+	mut app := &App{
+		vlib_doc_cache:      map[string]map[string]string{}
+		vlib_doc_warm_result: result
+		vlib_doc_warm_dir:    dir
+	}
+	assert app.search_doc_in_vlib_dir_cached(dir, 'warmed_fn') == 'prepared off thread'
+	assert app.vlib_doc_warm_result == none, 'the warm result is consumed once'
+	assert dir in app.vlib_doc_cache
+}
+
 // test_vlib_doc_cache_is_reused proves the hover doc lookup walks a vlib
 // directory once: after the source disappears, the cached answer is still
 // returned without another filesystem scan.
