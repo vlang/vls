@@ -9377,7 +9377,23 @@ fn (mut app App) collect_module_completions(current_file_uri string, working_dir
 		os.read_file(uri_to_path(current_file_uri)) or { '' }
 	}
 	current_module := get_module_name(current_content)
+	requesting_path := uri_to_path(current_file_uri)
+	active_test_name := if requesting_path.ends_with('_test.v') {
+		os.file_name(requesting_path)
+	} else {
+		''
+	}
+	// A valid merged list means no indexed file changed since it was built.
+	// Watcher events and the background refresh both call reindex_uri, which
+	// bumps the generation, so skipping the directory walk here is safe and
+	// removes two os.ls calls per keystroke on large projects.
 	normalized_working_dir := normalized_index_path(working_dir)
+	cache_key := '${normalized_working_dir}\x00${current_module}\x00${active_test_name}'
+	if cached := app.module_completions_cache[cache_key] {
+		if cached.generation == app.index_generation {
+			return cached.result
+		}
+	}
 	working_prefix := if normalized_working_dir.ends_with('/') {
 		normalized_working_dir
 	} else {
@@ -9395,21 +9411,6 @@ fn (mut app App) collect_module_completions(current_file_uri string, working_dir
 		app.reindex_uri(open_uri)
 	}
 	app.ensure_dir_shallow_indexed(working_dir)
-	requesting_path := uri_to_path(current_file_uri)
-	active_test_name := if requesting_path.ends_with('_test.v') {
-		os.file_name(requesting_path)
-	} else {
-		''
-	}
-	// The merged list depends on the module and on which source file is the
-	// active test variant, as well as on the index itself. Key the cache on all
-	// three so a test file never reuses a regular file's completion set.
-	cache_key := '${normalized_index_path(working_dir)}\x00${current_module}\x00${active_test_name}'
-	if cached := app.module_completions_cache[cache_key] {
-		if cached.generation == app.index_generation {
-			return cached.result
-		}
-	}
 	active_names := app.active_indexed_source_file_names(working_dir, active_test_name)
 	normalized_dir := normalized_index_path(working_dir)
 	lex_dir := lexical_index_path(working_dir)
