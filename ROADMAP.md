@@ -294,4 +294,20 @@ Two changes, each A/B measured against the previous binary on this host:
 A regression test edits an indexed file and checks that stale completion
 items do not survive. Full suite: 27 passed, 1 skipped, 28 total.
 
+## Phase 10 — definition symbol lookup (2026-11-30)
+
+`find_indexed_source_definition` walked every symbol of every file in the
+scope for each definition and hover request. A per-scope symbol -> candidate
+map, keyed by directory, module, test variant and index generation, now
+answers in constant time after the first build.
+
+A/B on the 100-file fixture (25 samples): definition p50/p95 15.57/34.15 ms
+-> 7.09/10.73 ms; hover p50 24.63 -> 10.31 ms in the same round. Earlier
+rounds measured definition p95 14.04 -> 8.32 ms. A test moves a declaration
+and verifies the cached location is not served.
+
+Both caches introduced here and in Phase 9 are keyed by scopes rather than
+requests, so they stay bounded by the number of directories/modules and are
+atomically replaced when the index generation changes.
+
 Still open: export-summary cache with importer-only re-check (Phase 1).

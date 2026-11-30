@@ -184,6 +184,19 @@ mut:
 	builtin_calls_cache           map[string]map[string]Detail      // V's builtin functions as completion items, per vlib/builtin folder
 	index_generation              u64                               // bumps when any indexed file changes
 	module_completions_cache      map[string]ModuleCompletionsCache // merged per-directory module completions
+	definition_cache              map[string]DefinitionCache         // symbol -> declarations, per scope
+}
+
+// DefinitionCandidate is one declaration a definition lookup may select.
+struct DefinitionCandidate {
+	uri string
+	sym DocumentSymbol
+}
+
+// DefinitionCache is a per-scope symbol lookup, rebuilt when the index changes.
+struct DefinitionCache {
+	generation u64
+	by_symbol  map[string][]DefinitionCandidate
 }
 
 // ModuleCompletionsCache is one directory's merged completion list, valid

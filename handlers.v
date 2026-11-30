@@ -6942,7 +6942,47 @@ fn (mut app App) find_indexed_source_definition(dir string, symbol string, activ
 		}
 	}
 	active_file_names := app.active_indexed_source_file_names(dir, active_test_file_name)
+	// Building the symbol lookup walks every declaration in the scope. Keep it
+	// keyed by the index generation so repeated definition and hover requests
+	// pay for that walk only after a source actually changes.
+	key := '${normalized_index_path(dir)}\x00${expected_module}\x00${active_test_file_name}\x00${require_public}'
+	by_symbol := app.cached_definition_symbols(key, dir, expected_module, active_file_names)
 	mut found := ?Location(none)
+	for candidate in by_symbol[symbol] or { []DefinitionCandidate{} } {
+		entry := app.symbol_index[candidate.uri] or { continue }
+		sym := candidate.sym
+		if sym.range.start.line >= 0 && sym.range.start.line < entry.conditional_lines.len
+			&& entry.conditional_lines[sym.range.start.line] {
+			continue
+		}
+		declaration_occurrences := app.occurrences_for(candidate.uri)[symbol] or { continue }
+		if !source_declaration_occurrence_is_code(sym, declaration_occurrences) {
+			continue
+		}
+		if require_public && !source_declaration_is_public(candidate.uri, sym, app) {
+			continue
+		}
+		if found != none {
+			return none
+		}
+		found = Location{
+			uri:   candidate.uri
+			range: sym.selection_range
+		}
+	}
+	return found
+}
+
+// cached_definition_symbols returns the symbol -> declarations lookup for one
+// scope, rebuilding it when the index generation changes.
+fn (mut app App) cached_definition_symbols(key string, dir string, expected_module string,
+	active_file_names map[string]bool) map[string][]DefinitionCandidate {
+	if cached := app.definition_cache[key] {
+		if cached.generation == app.index_generation {
+			return cached.by_symbol
+		}
+	}
+	mut by_symbol := map[string][]DefinitionCandidate{}
 	for uri in app.indexed_uris_in_dir(dir) {
 		if os.file_name(uri_to_path(uri)) !in active_file_names {
 			continue
@@ -6952,31 +6992,24 @@ fn (mut app App) find_indexed_source_definition(dir string, symbol string, activ
 			continue
 		}
 		for sym in entry.doc_symbols {
-			if !source_definition_kind_is_supported(sym.kind)
-				|| extract_simple_fn_name(sym.name) != symbol {
+			if !source_definition_kind_is_supported(sym.kind) {
 				continue
 			}
-			if sym.range.start.line >= 0 && sym.range.start.line < entry.conditional_lines.len
-				&& entry.conditional_lines[sym.range.start.line] {
+			name := extract_simple_fn_name(sym.name)
+			if name == '' {
 				continue
 			}
-			declaration_occurrences := app.occurrences_for(uri)[symbol] or { continue }
-			if !source_declaration_occurrence_is_code(sym, declaration_occurrences) {
-				continue
-			}
-			if require_public && !source_declaration_is_public(uri, sym, app) {
-				continue
-			}
-			if found != none {
-				return none
-			}
-			found = Location{
-				uri:   uri
-				range: sym.selection_range
+			by_symbol[name] << DefinitionCandidate{
+				uri: uri
+				sym: sym
 			}
 		}
 	}
-	return found
+	app.definition_cache[key] = DefinitionCache{
+		generation: app.index_generation
+		by_symbol:  by_symbol
+	}
+	return by_symbol
 }
 
 // resolve_indexed_definition handles declaration lookup that does not need

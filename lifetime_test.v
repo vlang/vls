@@ -145,6 +145,36 @@ fn test_lifetime_helpers_agree_on_marker_spelling() {
 	assert strip_lifetime_prefix("&'a MultiBuffer") == 'MultiBuffer'
 }
 
+// test_definition_cache_invalidates_on_index_change checks that a decorated
+// definition lookup follows a moved declaration rather than a cached location.
+fn test_definition_cache_invalidates_on_index_change() {
+	dir := make_unique_temp_path('vls_defcache', '/')
+	os.mkdir_all(dir) or { panic(err) }
+	defer {
+		os.rmdir_all(dir) or {}
+	}
+	file_path := os.join_path(dir, 'decl.v')
+	os.write_file(file_path, 'module probe\n\nfn helper() {}\n') or { panic(err) }
+	uri := path_to_uri(file_path)
+	mut app := &App{
+		open_files:      map[string]string{}
+		symbol_index:    map[string]IndexEntry{}
+		definition_cache: map[string]DefinitionCache{}
+	}
+	app.reindex_uri(uri)
+	first := app.find_indexed_source_definition(dir, 'helper', '', false, 'probe') or {
+		panic('declaration was not found')
+	}
+	assert first.range.start.line == 2
+
+	os.write_file(file_path, 'module probe\n\n\n\nfn helper() {}\n') or { panic(err) }
+	app.reindex_uri(uri)
+	second := app.find_indexed_source_definition(dir, 'helper', '', false, 'probe') or {
+		panic('declaration was not found after edit')
+	}
+	assert second.range.start.line == 4, 'a stale definition location was returned'
+}
+
 // test_module_completions_cache_invalidates_on_index_change checks that a
 // project edit drops the merged completion list instead of serving stale items.
 fn test_module_completions_cache_invalidates_on_index_change() {

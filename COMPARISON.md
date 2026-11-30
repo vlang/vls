@@ -214,9 +214,10 @@ diagnostics, which still invoke the compiler.
 
 Large-project indexing (100 sibling files, 3000 declarations, A/B on this
 host): caching the merged module completion list keyed by an index generation
-reduced completion p50/p95 from 13.54/29.63 ms to 11.97/19.31 ms. Deriving
-`$if` guard lines from already-masked source removed a second split-and-mask
-pass per file and cut first completion from ~150 ms to ~141 ms.
+reduced completion p50/p95 from 13.54/29.63 ms to 11.97/19.31 ms; a per-scope
+symbol lookup reduced definition p50/p95 from 15.57/34.15 ms to 7.09/10.73 ms.
+Deriving `$if` guard lines from already-masked source removed a second
+split-and-mask pass per file and cut first completion from ~150 ms to ~141 ms.
 
 Language compatibility: the installed compiler is V 0.5.2 (`74b400b`) and
 uses `^a` lifetimes; there is no `.lifetime` token or `'a` spelling in it.
