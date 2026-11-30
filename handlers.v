@@ -4840,7 +4840,13 @@ fn update_expression_delimiter_depth(line string, initial_depth int) int {
 }
 
 fn compile_time_conditional_lines(content string) []bool {
-	lines := content.split_into_lines()
+	return conditional_lines_from_masked(source_code_lines(content))
+}
+
+// conditional_lines_from_masked derives `$if` guards from already-masked code
+// lines. Index building masks a file once for symbols and completions; passing
+// those lines here avoids a second split and a second full mask pass per file.
+fn conditional_lines_from_masked(lines []string) []bool {
 	mut result := []bool{len: lines.len}
 	mut brace_depth := 0
 	mut conditional_depths := []int{}
@@ -4848,9 +4854,7 @@ fn compile_time_conditional_lines(content string) []bool {
 	mut pending_conditional_attribute := false
 	mut attribute_depth := 0
 	mut attribute_content := []u8{}
-	mut scan_state := ImportScanState{}
-	for line_idx, raw_line in lines {
-		line := source_line_import_code(raw_line, mut scan_state)
+	for line_idx, line in lines {
 		result[line_idx] = conditional_depths.len > 0 || pending_conditional_attribute
 		mut col := 0
 		for col < line.len {
@@ -9364,6 +9368,15 @@ fn (mut app App) collect_module_completions(current_file_uri string, working_dir
 	} else {
 		''
 	}
+	// The merged list depends on the module and on which source file is the
+	// active test variant, as well as on the index itself. Key the cache on all
+	// three so a test file never reuses a regular file's completion set.
+	cache_key := '${normalized_index_path(working_dir)}\x00${current_module}\x00${active_test_name}'
+	if cached := app.module_completions_cache[cache_key] {
+		if cached.generation == app.index_generation {
+			return cached.result
+		}
+	}
 	active_names := app.active_indexed_source_file_names(working_dir, active_test_name)
 	normalized_dir := normalized_index_path(working_dir)
 	lex_dir := lexical_index_path(working_dir)
@@ -9389,10 +9402,15 @@ fn (mut app App) collect_module_completions(current_file_uri string, working_dir
 		}
 		items << entry.module_completions
 	}
-	return IndexedModuleCompletionResult{
+	result := IndexedModuleCompletionResult{
 		items:        items
 		use_compiler: has_conditional
 	}
+	app.module_completions_cache[cache_key] = ModuleCompletionsCache{
+		generation: app.index_generation
+		result:     result
+	}
+	return result
 }
 
 // build_fn_snippet builds a VSCode-style snippet string for a function call.

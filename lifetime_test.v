@@ -145,6 +145,35 @@ fn test_lifetime_helpers_agree_on_marker_spelling() {
 	assert strip_lifetime_prefix("&'a MultiBuffer") == 'MultiBuffer'
 }
 
+// test_module_completions_cache_invalidates_on_index_change checks that a
+// project edit drops the merged completion list instead of serving stale items.
+fn test_module_completions_cache_invalidates_on_index_change() {
+	dir := make_unique_temp_path('vls_modcomp', '/')
+	os.mkdir_all(dir) or { panic(err) }
+	defer {
+		os.rmdir_all(dir) or {}
+	}
+	file_path := os.join_path(dir, 'other.v')
+	os.write_file(file_path, 'module probe\n\nfn helper_a() {}\n') or { panic(err) }
+	uri := path_to_uri(file_path)
+	mut app := &App{
+		open_files:               map[string]string{}
+		symbol_index:             map[string]IndexEntry{}
+		module_completions_cache: map[string]ModuleCompletionsCache{}
+	}
+	app.reindex_uri(uri)
+	first := app.collect_module_completions(uri, dir)
+	assert first.items.any(it.label == 'helper_a')
+	assert app.module_completions_cache.len > 0, 'the merged list must be cached'
+
+	// Re-indexing a changed file bumps the generation and must rebuild the list.
+	os.write_file(file_path, 'module probe\n\nfn helper_b() {}\n') or { panic(err) }
+	app.reindex_uri(uri)
+	second := app.collect_module_completions(uri, dir)
+	assert second.items.any(it.label == 'helper_b')
+	assert !second.items.any(it.label == 'helper_a'), 'stale completions were served'
+}
+
 // test_vlib_doc_index_takes_warm_result proves the prebuilt index from the
 // initialize worker is adopted instead of walking the directory again.
 fn test_vlib_doc_index_takes_warm_result() {

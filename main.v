@@ -182,6 +182,15 @@ mut:
 	vlib_modules_cache            map[string]ImportableModulesCache // The modules of vlib, per vlib folder
 	module_imports_cache          map[string]ModuleImports          // The modules each module imports (see module_imports.v)
 	builtin_calls_cache           map[string]map[string]Detail      // V's builtin functions as completion items, per vlib/builtin folder
+	index_generation              u64                               // bumps when any indexed file changes
+	module_completions_cache      map[string]ModuleCompletionsCache // merged per-directory module completions
+}
+
+// ModuleCompletionsCache is one directory's merged completion list, valid
+// while the index generation that built it has not changed.
+struct ModuleCompletionsCache {
+	generation u64
+	result     IndexedModuleCompletionResult
 }
 
 struct JsonError {

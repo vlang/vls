@@ -273,4 +273,25 @@ A 10-sample run that hovers immediately still shows one ~90 ms cold sample;
 the worker has not finished by then. Real editors wait longer before the
 first hover. All steady-state interactive targets remain met.
 
+## Phase 9 — large-project indexing (2026-11-30)
+
+The 100-sibling fixture (3000 declarations) still showed linear scaling:
+completion p50 14.12 ms, p95 31.07 ms; first completion 167 ms.
+
+Two changes, each A/B measured against the previous binary on this host:
+
+- `build_index_entry` masked and split every file twice (once for symbols
+  and completions, again for `$if` guards). Conditional lines now derive from
+  the already-masked lines: first completion 97.54 → 91.48 ms (40 files),
+  149.54 → 141.20 ms (100 files).
+- The merged module completion list was rebuilt and concatenated from every
+  sibling on every completion. It is now cached per directory, module and
+  active test variant, keyed by an index generation that bumps on every
+  index mutation. A/B on the 100-file fixture (20 samples): completion p50
+  13.54 → 11.97 ms, p95 29.63 → 19.31 ms; first completion ~145 ms.
+  Hover and definition are unchanged, as expected.
+
+A regression test edits an indexed file and checks that stale completion
+items do not survive. Full suite: 27 passed, 1 skipped, 28 total.
+
 Still open: export-summary cache with importer-only re-check (Phase 1).

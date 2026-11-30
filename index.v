@@ -40,7 +40,7 @@ fn build_index_entry(content string, enc PositionEncoding, fingerprint int) Inde
 	code_lines := source_code_lines(content)
 	doc_syms := encode_document_symbols(parse_document_symbols_from_lines(lines, code_lines),
 		lines, enc)
-	conditional_lines := compile_time_conditional_lines(content)
+	conditional_lines := conditional_lines_from_masked(code_lines)
 	module_completion_index := parse_module_member_completions_from_lines(code_lines, conditional_lines, false)
 	public_module_completion_index := parse_module_member_completions_from_lines(code_lines, conditional_lines, true)
 	mut docs := map[string]string{}
@@ -378,6 +378,7 @@ fn (mut app App) evict_ref_occurrences() {
 // drop_index_uri removes all cached index data for `uri`.
 fn (mut app App) drop_index_uri(uri string) {
 	app.symbol_index.delete(uri)
+	app.index_generation++
 	app.ref_occurrences.delete(uri)
 	if mut store := app.inlay_fn_cache {
 		store.entries.delete(uri)
@@ -409,6 +410,7 @@ fn (mut app App) drop_index_aliases_for_path(path string, keep_uri string) {
 			continue
 		}
 		app.symbol_index.delete(uri)
+		app.index_generation++
 		app.ref_occurrences.delete(uri)
 		app.index_skipped_uris.delete(uri)
 	}
@@ -570,11 +572,13 @@ fn (mut app App) reindex_uri(uri string) {
 		}
 	}
 	app.symbol_index[uri] = build_index_entry(content, app.position_encoding, fp)
+	app.index_generation++
 }
 
 // invalidate_index_uri drops a URI's entry so it is re-parsed on next access.
 fn (mut app App) invalidate_index_uri(uri string) {
 	app.symbol_index.delete(uri)
+	app.index_generation++
 }
 
 // drop_index_under removes indexed symbols and occurrence caches for every file
@@ -586,6 +590,7 @@ fn (mut app App) drop_index_under(dir_path string) {
 	for uri in app.symbol_index.keys() {
 		if path_is_within(uri_to_path(uri).replace('\\', '/'), d) {
 			app.symbol_index.delete(uri)
+			app.index_generation++
 		}
 	}
 	for uri in app.ref_occurrences.keys() {
@@ -785,6 +790,7 @@ fn (mut app App) reconcile_indexed_dir(dir string, present map[string]bool, walk
 		}
 		if path_is_within(uri_to_path(uri).replace('\\', '/'), dir_norm) {
 			app.symbol_index.delete(uri)
+			app.index_generation++
 			app.ref_occurrences.delete(uri)
 		}
 	}
@@ -992,6 +998,7 @@ fn (mut app App) ensure_dir_shallow_indexed(dir string) {
 			}
 			if os.dir(uri_to_path(uri)).replace('\\', '/').trim_right('/') == dir_norm {
 				app.symbol_index.delete(uri)
+				app.index_generation++
 				app.ref_occurrences.delete(uri)
 			}
 		}
@@ -1488,6 +1495,7 @@ fn (mut app App) merge_index_refresh(mut result IndexRefreshResult) {
 			continue // the request thread indexes open buffers itself
 		}
 		app.symbol_index[uri] = entry
+		app.index_generation++
 	}
 	for uri in result.skipped {
 		if uri in app.open_files {
