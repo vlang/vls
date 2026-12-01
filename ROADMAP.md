@@ -347,4 +347,15 @@ Two A/B rounds gave p50 40.7->44.5 then 44.3->50.8 ms, so it was removed
 rather than shipped. The remaining p95 spikes (inlay hints, prepare
 rename, cold formatting) are one-time compiler/format warm-ups.
 
+## Phase 13 — inlay-hint disk stamp (2026-12-01)
+
+Clients without registered file watchers make `inlay_hint_stamp` call
+`project_disk_fingerprint`, which opened and hashed every project file on
+every request. It now reuses the same metadata-gated `content_memo` the
+diagnostics fingerprint uses, so unchanged files are never re-read. The
+standalone free function remains for callers without a session.
+
+A/B at 100 files (15 samples): inlay hint p50 19.2 -> 13.1 ms. Full
+suite: 27 passed, 1 skipped, 28 total.
+
 Still open: export-summary cache with importer-only re-check (Phase 1).

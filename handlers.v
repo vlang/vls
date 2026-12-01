@@ -8141,7 +8141,7 @@ fn (mut app App) compiler_inlay_hints(uri string, content string) ?[]InlayHint {
 // document's text, the versions of all open documents, and the revision of its
 // project (bumped when a file that is not open changes on disk), since a
 // signature edited in another file changes the parameter names shown here.
-fn (app &App) inlay_hint_stamp(uri string, content string) string {
+fn (mut app App) inlay_hint_stamp(uri string, content string) string {
 	mut versions := []string{cap: app.open_files_versions.len}
 	for open_uri, version in app.open_files_versions {
 		versions << '${open_uri}=${version}'
@@ -8153,7 +8153,7 @@ fn (app &App) inlay_hint_stamp(uri string, content string) string {
 	}
 	// Without file watchers, a file that is not open changes on disk without a
 	// notification: what the files of the project are on disk is part of it.
-	return stamp + '\n' + project_disk_fingerprint(app.generation_key(uri))
+	return stamp + '\n' + app.project_disk_fingerprint(app.generation_key(uri))
 }
 
 // project_disk_max_files is how many `.v` files of a project the stamp of its
@@ -8164,7 +8164,7 @@ const project_disk_max_bytes = u64(8 * 1024 * 1024)
 // project_disk_fingerprint is what the `.v` files under `root` are on disk:
 // their paths, metadata and content hashes, bounded by project_disk_max_files
 // and the same directory exclusions and symlink rules as the workspace index.
-fn project_disk_fingerprint(root string) string {
+fn (mut app App) project_disk_fingerprint(root string) string {
 	if root == '' || os.dir(root) == root
 		|| (root.len >= 2 && root[1] == `:` && root.trim_right('/\\').len == 2)
 		|| !os.is_dir(root) {
@@ -8184,25 +8184,60 @@ fn project_disk_fingerprint(root string) string {
 			complete = false
 			continue
 		}
-		mut file := os.open(path) or {
-			complete = false
-			continue
+		// The diagnostics fingerprint already keeps a content hash gated on
+		// (size, inode, mtime). Reuse it instead of opening and hashing every
+		// file on each inlay-hint request from a client without file watchers.
+		key := normalize_overlay_path(path)
+		mut hash := 0
+		mut length := 0
+		memo := app.content_memo[key]
+		memo_current := memo.valid && memo.size == info.size && memo.mtime == info.mtime
+			&& memo.inode == info.inode
+		if memo_current {
+			hash = memo.hash
+			length = memo.len
+		} else {
+			mut file := os.open(path) or {
+				complete = false
+				continue
+			}
+			// A fixed read limit also bounds a file growing after its metadata.
+			content := file.read_bytes(int(info.size) + 1).bytestr()
+			file.close()
+			if content.len != int(info.size) {
+				complete = false
+			}
+			hash = diag_content_hash(content)
+			length = content.len
+			app.content_memo[key] = ContentMemo{
+				valid: true
+				hash:  hash
+				len:   length
+				inode: info.inode
+				size:  info.size
+				mtime: info.mtime
+			}
 		}
-		// A fixed read limit also bounds a file growing after its metadata was read.
-		content := file.read_bytes(int(info.size) + 1).bytestr()
-		file.close()
-		bytes_read += u64(content.len)
-		if content.len != int(info.size) || bytes_read > project_disk_max_bytes {
+		if u64(length) > project_disk_max_bytes - bytes_read {
 			complete = false
 			bytes_read = project_disk_max_bytes
+			continue
 		}
-		parts << '${path}:${info.inode}:${info.size}:${info.mtime}:${content.hash()}'
+		bytes_read += u64(length)
+		parts << '${path}:${info.inode}:${info.size}:${info.mtime}:${hash}'
 	}
 	if !complete {
 		// A partial traversal cannot establish that the cached hints are current.
 		parts << 'incomplete:${time.now().unix_nano()}'
 	}
 	return parts.join('\n')
+}
+
+// project_disk_fingerprint is the standalone form for callers without a
+// session. Request paths use the App method, which reuses the content memo.
+fn project_disk_fingerprint(root string) string {
+	mut worker := &App{}
+	return worker.project_disk_fingerprint(root)
 }
 
 // infer_type_from_literal returns the V type name for a simple literal RHS value,
