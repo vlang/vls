@@ -380,4 +380,15 @@ first inlay hint 508-517 -> 380-388 ms (~25%). One-time compiler process
 startup and rename's second declaration lookup remain; the latter is inherent
 to rename semantics and cached after the first call.
 
+## Phase 16 — canonical anchors from the index (2026-12-01)
+
+Rename asked the compiler for the canonical declaration of every resolved
+anchor. For a top-level function that query cannot name another declaration:
+gd^ on a plain `fn` returns the same place or nothing, so a whole compiler
+process was spent only to keep the anchor it already had. The index knows a
+direct `sym_kind_function` symbol is already canonical, so that case now
+returns the anchor directly. Methods and fields keep the general path since
+they can canonicalize to an interface member. A/B at 100 files: first
+prepareRename 644/606 -> 322/332 ms (~50%). A test covers both paths.
+
 Still open: export-summary cache with importer-only re-check (Phase 1).

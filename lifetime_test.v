@@ -66,6 +66,42 @@ fn test_fuzzy_symbol_cache_invalidates_on_index_change() {
 	assert app.query_workspace_symbols('alpha_symbol').len == 0
 }
 
+// test_top_level_function_needs_no_canonicalization checks that the rename
+// anchor of a plain function is known canonical from the index, so a compiler
+// query is not spent looking for another declaration it cannot name. Methods
+// must still take the general path: they can canonicalize to an interface.
+fn test_top_level_function_needs_no_canonicalization() {
+	dir := make_unique_temp_path('vls_canon', '/')
+	os.mkdir_all(dir) or { panic(err) }
+	defer {
+		os.rmdir_all(dir) or {}
+	}
+	path := os.join_path(dir, 'canon.v')
+	content := 'module probe\n\nfn alpha_symbol() {}\n\nstruct Holder {}\n\nfn (h Holder) beta_method() {}\n'
+	os.write_file(path, content) or { panic(err) }
+	uri := path_to_uri(path)
+	mut app := &App{
+		symbol_index: map[string]IndexEntry{}
+	}
+	app.reindex_uri(uri)
+	entry := app.symbol_index[uri] or { panic('the file was not indexed') }
+	mut fn_loc := ?Location(none)
+	for sym in entry.doc_symbols {
+		if sym.name == 'alpha_symbol' {
+			fn_loc = Location{
+				uri:   uri
+				range: sym.selection_range
+			}
+		}
+	}
+	assert fn_loc != none, 'the top-level function is in the index'
+	loc := fn_loc or { panic('unreachable') }
+	assert app.is_top_level_function_declaration(loc, 'alpha_symbol')
+	mut cache := map[string]?Location{}
+	assert same_anchor_location(app.canonical_declaration(loc, 'alpha_symbol', mut cache), loc)
+	assert !app.is_top_level_function_declaration(loc, 'beta_method')
+}
+
 // test_format_cache_reuses_and_invalidates verifies repeated formatting of an
 // unchanged buffer reuses the cached compiler answer, while an edit rebuilds it.
 fn test_format_cache_reuses_and_invalidates() {
