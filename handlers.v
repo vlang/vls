@@ -10086,6 +10086,18 @@ fn warm_vlib_docs(dir string, result chan VlibDocMap) {
 	result <- worker.vlib_doc_index(dir)
 }
 
+// warm_vfmt_tool builds the vfmt tool in the compiler's cache off the request
+// loop. It needs no editor state: a trivial file is enough for the launcher to
+// compile and cache the tool. A formatting request made later reuses that same
+// cache entry, so it does not pay the one-time build itself. Failure is silent;
+// a real request falls back to building the tool as before.
+fn warm_vfmt_tool() {
+	temp_file := make_unique_temp_path('vls_vfmt_warm', '')
+	os.write_file(temp_file, 'module main\n') or { return }
+	run_v_argv(build_v_fmt_args(temp_file), '')
+	os.rm(temp_file) or {}
+}
+
 // negotiate_position_encoding selects the server's position encoding from the
 // client's advertised `general.positionEncodings`, preferring UTF-8, then the
 // mandatory UTF-16, then UTF-32.

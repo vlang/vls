@@ -391,4 +391,14 @@ returns the anchor directly. Methods and fields keep the general path since
 they can canonicalize to an interface member. A/B at 100 files: first
 prepareRename 644/606 -> 322/332 ms (~50%). A test covers both paths.
 
+## Phase 17 — vfmt tool warm (2026-12-01)
+
+On a machine whose V tool cache is cold, the first Format Document paid a
+one-time `vfmt` tool build (~2.8 s) before any formatting happened. VLS now
+builds that cache entry on a detached worker at startup; a real request reuses
+it. A/B with a fresh `VTOOLS_CACHE_DIR` per run: first format with a 4 s delay
+3100 -> 90 ms, with a 2 s delay 3203 -> 1008 ms, with a 300 ms delay
+3037 -> 2674 ms. The benefit grows with the time the worker has to finish.
+Full suite: 27 passed, 1 skipped, 28 total.
+
 Still open: export-summary cache with importer-only re-check (Phase 1).

@@ -668,6 +668,10 @@ fn main() {
 	// Begin indexing vlib documentation while the client sends initialize:
 	// the first hover then answers from the prepared map, not a full walk.
 	app.start_vlib_doc_warm()
+	// Build the vfmt tool in the compiler's tool cache on a worker. The first
+	// Format Document otherwise pays a one-time tool build (~2.8 s here); a
+	// real request reuses the cache entry this prepares.
+	spawn warm_vfmt_tool()
 	// os.File.read uses C fread, which waits for the entire buffer on an open
 	// pipe. LSP clients keep stdin open, so use the raw descriptor-backed pipe
 	// reader to consume each request as soon as it arrives.
