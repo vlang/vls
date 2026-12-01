@@ -185,6 +185,14 @@ mut:
 	index_generation              u64 // bumps when any indexed file changes
 	module_completions_cache      map[string]ModuleCompletionsCache // merged per-directory module completions
 	definition_cache              map[string]DefinitionCache        // symbol -> declarations, per scope
+	format_cache                  map[string]FormatCacheEntry       // formatter answer by source and compiler
+}
+
+// FormatCacheEntry is a formatter answer for one source/compiler pair.
+struct FormatCacheEntry {
+	key       string
+	edits     []TextEdit
+	formatted string
 }
 
 // DefinitionCandidate is one declaration a definition lookup may select.

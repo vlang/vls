@@ -43,6 +43,32 @@ fn test_lifetime_at_leaves_strings_alone() {
 	assert name == '' && end == 1
 }
 
+// test_format_cache_reuses_and_invalidates verifies repeated formatting of an
+// unchanged buffer reuses the cached compiler answer, while an edit rebuilds it.
+fn test_format_cache_reuses_and_invalidates() {
+	dir := make_unique_temp_path('vls_fmtcache', '/main.v')
+	os.mkdir_all(dir) or { panic(err) }
+	defer {
+		os.rmdir_all(dir) or {}
+	}
+	uri := path_to_uri(os.join_path(dir, 'main.v'))
+	content := 'module main\n\nfn  main( ) {}\n'
+	mut app := &App{ format_cache: map[string]FormatCacheEntry{} }
+	first, formatted := app.format_content(uri, content)
+	assert formatted != '', 'the sample should need formatting'
+	assert first.len > 0
+	assert uri in app.format_cache
+
+	second, same := app.format_content(uri, content)
+	assert same == formatted
+	assert second == first
+
+	changed := 'module main\n\nfn main() {}\n'
+	_, clean := app.format_content(uri, changed)
+	assert clean == '', 'already-formatted source yields no edits'
+	assert app.format_cache[uri].key == '${changed.hash()}\x00${compiler_fingerprint()}'
+}
+
 // test_multiword_string_is_not_a_lifetime covers the review finding: an
 // apostrophe after `[` starts a string when a closing quote follows on the
 // same line, even though the first word is followed by whitespace.

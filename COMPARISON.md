@@ -221,6 +221,14 @@ and checking that cache before the directory walk cut completion p50/p95 from
 source removed a second
 split-and-mask pass per file and cut first completion from ~150 ms to ~141 ms.
 
+Broad operation audit (100 files, 16 LSP methods): every warm operation
+except workspace symbols and formatting was already below the 50 ms
+target. Formatting was the outlier at 161 ms p50 because it spawned `v fmt`
+per request; caching by source hash and compiler fingerprint cut it to
+2.1-2.2 ms p50 (p95 127-873 ms, dominated by the first cold compiler run).
+A per-generation workspace-symbol cache was A/B tested and reverted: it
+did not improve p50.
+
 Language compatibility: the installed compiler is V 0.5.2 (`74b400b`) and
 uses `^a` lifetimes; there is no `.lifetime` token or `'a` spelling in it.
 VLS now recognises both spellings from one shared helper, so a compiler

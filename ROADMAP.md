@@ -325,4 +325,26 @@ Two A/B rounds showed no consistent gain (hover p95 13.27 vs 15.41 ms in
 one round, 20.14 vs 15.54 ms in the next), so the extra cache and its
 invalidation were removed rather than shipped without evidence.
 
+## Phase 12 — broad LSP operation audit (2026-12-01)
+
+Measured 16 LSP operations with a dedicated stdio harness over 12-15
+samples on a 100-file / 3000-declaration project. Warm p50 before this
+change (ms): completion 6.1, hover 15.1, definition 19.2, signatureHelp
+15.4, documentSymbol 0.2, workspaceSymbol 54.6, semanticTokens 0.2,
+inlayHint 29.3, documentHighlight 11.0, references 27.5, prepareRename
+0.8, foldingRange 0.2, codeLens 0.2, selectionRange 0.2,
+**formatting 161.5**, callHierarchy 0.2.
+
+Formatting spawned a `v fmt` compiler process on every request. Its answer
+is pure in the source and compiler, so it is now cached by source hash plus
+compiler fingerprint, bounded to 64 entries, and range formatting shares
+the same result. A/B (100 files, 12 samples): formatting p50 101.5 ->
+2.2 ms, p95 872.9 -> 126.9 ms. A second round measured p50 108.5 ->
+2.1 ms. A regression test checks reuse and invalidation on edit.
+
+Also tried and reverted: a per-generation flat workspace-symbol list.
+Two A/B rounds gave p50 40.7->44.5 then 44.3->50.8 ms, so it was removed
+rather than shipped. The remaining p95 spikes (inlay hints, prepare
+rename, cold formatting) are one-time compiler/format warm-ups.
+
 Still open: export-summary cache with importer-only re-check (Phase 1).

@@ -7602,6 +7602,21 @@ fn restore_line_endings(original string, formatted string) string {
 // needed to replace the document with its formatted version, plus the formatted
 // text. Returns empty edits if the content is already properly formatted.
 fn (mut app App) format_content(uri string, content string) ([]TextEdit, string) {
+	// v fmt is a compiler process per call. Its answer is a pure function of
+	// the source and the compiler, so repeated Format Document / Range
+	// requests on an unchanged buffer reuse the first result.
+	cache_key := '${content.hash()}\x00${compiler_fingerprint()}'
+	if cached := app.format_cache[uri] {
+		if cached.key == cache_key {
+			return cached.edits, cached.formatted
+		}
+	}
+	// Bound the cache: a long session with many edits must not retain one
+	// formatted copy per revision indefinitely.
+	if app.format_cache.len >= 64 {
+		app.format_cache.clear()
+	}
+
 	real_path := uri_to_path(uri)
 
 	temp_file := make_unique_temp_path('vls_fmt', real_path)
@@ -7639,6 +7654,11 @@ fn (mut app App) format_content(uri string, content string) ([]TextEdit, string)
 	formatted = restore_line_endings(content, formatted)
 
 	if formatted == '' || formatted == content {
+		app.format_cache[uri] = FormatCacheEntry{
+			key:       cache_key
+			edits:     []TextEdit{}
+			formatted: ''
+		}
 		return []TextEdit{}, ''
 	}
 
@@ -7666,7 +7686,13 @@ fn (mut app App) format_content(uri string, content string) ([]TextEdit, string)
 		}
 		new_text: formatted
 	}
-	return [edit], formatted
+	edits := [edit]
+	app.format_cache[uri] = FormatCacheEntry{
+		key:       cache_key
+		edits:     edits
+		formatted: formatted
+	}
+	return edits, formatted
 }
 
 // handle_formatting handles the LSP formatting request, returning edits to format the document.
@@ -9645,29 +9671,10 @@ fn (mut app App) handle_range_formatting(request Request) Response {
 	// minimal changed line hunk (common prefix/suffix). We only emit an edit when
 	// that hunk is fully contained inside the requested range; otherwise we return
 	// no edits rather than risk touching text outside the requested range.
-	temp_file := make_unique_temp_path('vls_rfmt', real_path)
-	os.write_file(temp_file, content) or {
-		log('Failed to write temp file for range formatting: ${err}')
-		return Response{
-			id:     request.id
-			result: []TextEdit{}
-		}
-	}
-	// With -w, v fmt rewrites the temp file in place; read the file, not stdout.
-	result := run_v_argv(build_v_fmt_args(temp_file), '')
-	formatted := os.read_file(temp_file) or {
-		os.rm(temp_file) or {}
-		return Response{
-			id:     request.id
-			result: []TextEdit{}
-		}
-	}
-	os.rm(temp_file) or {
-		$if debug {
-			log('Failed to remove temp file for range formatting: ${err}')
-		}
-	}
-	if result.exit_code != 0 || formatted == '' || formatted == content {
+	// format_content shares its result with Format Document, so repeated range
+	// requests on the same buffer do not spawn a compiler each time.
+	_, formatted := app.format_content(path, content)
+	if formatted == '' {
 		return Response{
 			id:     request.id
 			result: []TextEdit{}
