@@ -2799,8 +2799,23 @@ fn materialize_overlay_file(source_path string, target_path string, mut budget O
 	return materialize_overlay_file_with_linker(source_path, target_path, create_overlay_hard_link, mut budget)
 }
 
+// create_overlay_untracked_link links an untracked path into the overlay. On
+// Windows a symlink needs elevation, so files use hard links instead: the
+// overlay replaces a linked file with a copy before writing to it, so this
+// never writes through to the project. Directories keep the symlink path and
+// fall back to the bounded copy where the OS refuses it.
+fn create_overlay_untracked_link(source_path string, target_path string) ! {
+	$if windows {
+		if os.is_file(source_path) {
+			os.link(source_path, target_path)!
+			return
+		}
+	}
+	os.symlink(source_path, target_path)!
+}
+
 fn symlink_untracked_files(source_root string, source_module_dir string, temp_dir string, tracked_files map[string]string) ! {
-	symlink_untracked_files_with_linker(source_root, source_module_dir, temp_dir, tracked_files, create_overlay_symlink)!
+	symlink_untracked_files_with_linker(source_root, source_module_dir, temp_dir, tracked_files, create_overlay_untracked_link)!
 }
 
 fn symlink_untracked_files_with_linker(source_root string, source_module_dir string, temp_dir string, tracked_files map[string]string, link_fn OverlayLinkFn) ! {

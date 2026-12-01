@@ -3691,6 +3691,29 @@ fn test_cov_create_links_and_materialize_overlay_file() {
 	assert !os.exists(os.join_path(base, 'denied.v')), 'a skipped file is not written'
 }
 
+// test_overlay_untracked_link_links_files_without_elevation checks that an
+// untracked project file is linked into the overlay on Windows, where symlinks
+// need privileges. The old symlink-only linker copied each file instead.
+fn test_overlay_untracked_link_links_files_without_elevation() {
+	$if !windows {
+		return
+	}
+	base := os.join_path(os.temp_dir(), 'vls_untracked_link_${os.getpid()}')
+	interop_test_must_mkdir_all(base)
+	defer {
+		os.rmdir_all(base) or {}
+	}
+	source := os.join_path(base, 'source.v')
+	interop_test_must_write_file(source, 'module main\n')
+	target := os.join_path(base, 'target.v')
+	create_overlay_untracked_link(source, target) or {
+		assert false, 'an untracked file must be linkable: ${err}'
+		return
+	}
+	assert os.is_file(target), 'the linked overlay entry is a file'
+	assert (os.read_file(target) or { '' }) == 'module main\n', 'the link reads as the source'
+}
+
 fn test_cov_local_import_rel_dirs_closure() {
 	base := os.join_path(os.temp_dir(), 'vls_cov_imports_${os.getpid()}')
 	root := os.join_path(base, 'proj')

@@ -368,4 +368,16 @@ p50 41.5 -> 32.7 ms and 43.0 -> 32.3 ms in two rounds. A test edits a
 symbol and verifies the prepared cache is rebuilt. Full suite:
 27 passed, 1 skipped, 28 total.
 
+## Phase 15 — Windows overlay hard links (2026-12-01)
+
+On Windows, `os.symlink` needs elevation. The overlay linker tried it for every
+untracked project file and fell back to copying each one, so the first compiler
+query in a 100-file project copied 100 files before `v` even started. Hard links
+work without elevation and are already used elsewhere in the overlay, with
+write-through prevented by `own_overlay_dirs`. Untracked files now use hard
+links on Windows; directories keep the symlink/copy path. A/B at 100 files:
+first inlay hint 508-517 -> 380-388 ms (~25%). One-time compiler process
+startup and rename's second declaration lookup remain; the latter is inherent
+to rename semantics and cached after the first call.
+
 Still open: export-summary cache with importer-only re-check (Phase 1).
