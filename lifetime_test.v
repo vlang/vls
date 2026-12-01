@@ -43,6 +43,30 @@ fn test_lifetime_at_leaves_strings_alone() {
 	assert name == '' && end == 1
 }
 
+// test_multiword_string_is_not_a_lifetime covers the review finding: an
+// apostrophe after `[` starts a string when a closing quote follows on the
+// same line, even though the first word is followed by whitespace.
+fn test_multiword_string_is_not_a_lifetime() {
+	source := "items := ['hello world']"
+	name, end := lifetime_at(source, 11, int(`[`))
+	assert name == '' && end == 11
+
+	occurrences := extract_identifier_occurrences(source, .utf8)
+	assert occurrences['hello'].len == 0, 'string text must not be indexed as a lifetime'
+
+	masked := v_source_code_mask(source).bytestr()
+	assert !masked.contains('hello world'), 'the whole string must be masked'
+}
+
+// test_lifetime_after_optional_and_result_prefix covers `?'a T` and `!'a T`.
+fn test_lifetime_after_optional_and_result_prefix() {
+	typ, _ := type_at("?'a MultiBuffer", 0)
+	assert typ == "?'a MultiBuffer"
+	typ2, _ := type_at("!'a MultiBuffer", 0)
+	assert typ2 == "!'a MultiBuffer"
+	assert member_receiver_type("?'a MultiBuffer") == 'MultiBuffer'
+}
+
 // test_lifetime_at_preserves_xor keeps `^` as XOR outside type positions.
 fn test_lifetime_at_preserves_xor() {
 	source := 'value = left ^ right'

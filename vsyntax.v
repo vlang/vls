@@ -18,9 +18,10 @@ type VlibDocMap = map[string]string
 // the newer `'a` form, which VLS accepts so it stays usable across versions.
 //
 // `prev_nonspace` is the previous non-space source byte. A `'` is a lifetime
-// only where a type may begin (`&'a T`, `['a, 'b]`, `Box['a]`); elsewhere it is
-// an ordinary string quote, including `'hello'`, `'a'.len` and `'\n'`. A `^` is
-// XOR in expressions, so callers must only pass type positions for it.
+// only where a type may begin (`&'a T`, `?'a T`, `['a, 'b]`, `Box['a]`);
+// elsewhere it is an ordinary string quote, including `'hello'`, `'a'.len`,
+// `'\n'` and the multiword `'hello world'` in `['hello world']`. A `^` is XOR
+// in expressions, so callers must only pass type positions for it.
 fn lifetime_at(text string, i int, prev_nonspace int) (string, int) {
 	if i < 0 || i >= text.len {
 		return '', i
@@ -38,16 +39,51 @@ fn lifetime_at(text string, i int, prev_nonspace int) (string, int) {
 	}
 	name := text[i + 1..j]
 	if c == `'` {
-		// A lifetime cannot contain whitespace; a string can. Only the
-		// positions that introduce a type are lifetimes.
-		if prev_nonspace != int(`&`) && prev_nonspace != int(`[`) && prev_nonspace != int(`,`) {
+		// Only positions that introduce a type can hold a lifetime. `?` and
+		// `!` precede a reference type too (`?'a T`).
+		type_prefix := [`&`, `[`, `,`, `?`, `!`, `(`]
+		if !type_prefix.any(prev_nonspace == int(it)) {
 			return '', i
 		}
 		if j < text.len && text[j] !in [` `, `\t`, `,`, `]`, `)`] {
 			return '', i
 		}
+		// A later apostrophe that closes a string makes this one a string
+		// opener: `['hello world']` must not consume `hello` as a lifetime.
+		// A `'` followed by an identifier starts another lifetime instead,
+		// as in `['a, 'b]`. Stop at a newline or a comment so a quote in a
+		// trailing comment cannot change the classification.
+		if apostrophe_closes_string(text, j) {
+			return '', i
+		}
 	}
 	return name, j
+}
+
+// apostrophe_closes_string reports whether a closing quote follows `from`
+// on the same line. Escaped quotes are skipped, and `//` or `/*` end the
+// lookahead. A quote immediately followed by an identifier is the opener of
+// the next lifetime, not a closing quote.
+fn apostrophe_closes_string(text string, from int) bool {
+	mut k := from
+	for k < text.len {
+		c := text[k]
+		if c == `\n` || c == `\r` {
+			return false
+		}
+		if c == `/` && k + 1 < text.len && (text[k + 1] == `/` || text[k + 1] == `*`) {
+			return false
+		}
+		if c == `\\` && k + 1 < text.len {
+			k += 2
+			continue
+		}
+		if c == `'` {
+			return k + 1 >= text.len || !is_ident_char(text[k + 1])
+		}
+		k++
+	}
+	return false
 }
 
 // previous_nonspace_byte returns the byte before `i` that is not a space or a

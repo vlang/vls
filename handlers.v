@@ -9384,14 +9384,17 @@ fn (mut app App) collect_module_completions(current_file_uri string, working_dir
 		''
 	}
 	// A valid merged list means no indexed file changed since it was built.
-	// Watcher events and the background refresh both call reindex_uri, which
-	// bumps the generation, so skipping the directory walk here is safe and
-	// removes two os.ls calls per keystroke on large projects.
+	// Watcher events bump the generation, so the walk can be skipped. A client
+	// without registered watchers has no such signal: edits to closed sibling
+	// files only arrive through the throttled refresh inside the shallow walk,
+	// so keep that refresh on cache hits for those clients.
 	normalized_working_dir := normalized_index_path(working_dir)
 	cache_key := '${normalized_working_dir}\x00${current_module}\x00${active_test_name}'
 	if cached := app.module_completions_cache[cache_key] {
 		if cached.generation == app.index_generation {
-			return cached.result
+			if app.watched_files_active || !app.index_dir_needs_refresh(working_dir) {
+				return cached.result
+			}
 		}
 	}
 	working_prefix := if normalized_working_dir.ends_with('/') {
