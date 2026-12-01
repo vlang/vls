@@ -169,6 +169,38 @@ fn test_lifetime_helpers_agree_on_marker_spelling() {
 	assert strip_lifetime_prefix("&'a MultiBuffer") == 'MultiBuffer'
 }
 
+// test_definition_in_file_without_module_declaration covers the reported
+// breakout.v case: V defaults such a file to `main`, and the index must use
+// that name or every definition falls through to a full compiler check.
+fn test_definition_in_file_without_module_declaration() {
+	assert effective_module_name('fn main() {}') == 'main'
+	assert effective_module_name('module probe\nfn main() {}') == 'probe'
+
+	dir := make_unique_temp_path('vls_nomodule', '/')
+	os.mkdir_all(dir) or { panic(err) }
+	defer {
+		os.rmdir_all(dir) or {}
+	}
+	content := 'struct Game {}\n\nfn (g Game) reset() {}\n\nfn main() {\n\tmut g := Game{}\n\tg.reset()\n}\n'
+	path := os.join_path(dir, 'main.v')
+	os.write_file(path, content) or { panic(err) }
+	uri := path_to_uri(path)
+	mut app := &App{
+		open_files:               {
+			uri: content
+		}
+		symbol_index:             map[string]IndexEntry{}
+		definition_cache:         map[string]DefinitionCache{}
+		ref_occurrences:          map[string]OccEntry{}
+		module_completions_cache: map[string]ModuleCompletionsCache{}
+	}
+	app.reindex_uri(uri)
+	location := app.resolve_indexed_definition(uri, Position{ line: 6, char: 5 }) or {
+		panic('method definition was not resolved from the index')
+	}
+	assert location.range.start.line == 2
+}
+
 // test_definition_cache_invalidates_on_index_change checks that a decorated
 // definition lookup follows a moved declaration rather than a cached location.
 fn test_definition_cache_invalidates_on_index_change() {

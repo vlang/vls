@@ -3225,7 +3225,7 @@ fn (mut app App) module_function_return_type_raw(uri string, content string, fn_
 	}
 	app.ensure_dir_shallow_indexed(dir)
 	normalized_dir := normalized_index_path(dir)
-	module_name := get_module_name(content)
+	module_name := effective_module_name(content)
 	mut indexed_uris := app.symbol_index.keys()
 	indexed_uris.sort()
 	for indexed_uri in indexed_uris {
@@ -3534,7 +3534,7 @@ fn (mut app App) receiver_type_scope(uri string, content string, receiver_type s
 		dir := app.resolve_indexed_import_module_dir(module_path, os.dir(uri_to_path(uri)))
 		return dir, type_name, true, module_path.all_after_last('.')
 	}
-	return os.dir(uri_to_path(uri)), normalized_type, false, get_module_name(content)
+	return os.dir(uri_to_path(uri)), normalized_type, false, effective_module_name(content)
 }
 
 // builtin_composite_owner is `array` for an array type, `[]int`, and `map` for a
@@ -7104,7 +7104,7 @@ fn (mut app App) resolve_indexed_definition(uri string, position Position) ?Loca
 	} else {
 		''
 	}
-	return app.find_indexed_source_definition(os.dir(requesting_path), symbol, active_test_file_name, false, get_module_name(content))
+	return app.find_indexed_source_definition(os.dir(requesting_path), symbol, active_test_file_name, false, effective_module_name(content))
 }
 
 // find_bare_declaration_line is find_declaration_line for a name used alone, not
@@ -7245,6 +7245,15 @@ fn inline_doc_example(comment string) ?string {
 
 // get_module_name extracts the module name declared in V source content.
 // Returns '' if no module declaration is found.
+// effective_module_name applies V's default `main` module to a file with no
+// `module` declaration. Index lookups need a concrete name to match; an empty
+// one made every definition, method and completion lookup fall through to the
+// compiler for common example and single-file sources.
+fn effective_module_name(content string) string {
+	name := get_module_name(content)
+	return if name == '' { 'main' } else { name }
+}
+
 fn get_module_name(content string) string {
 	mut scan_state := ImportScanState{}
 	mut start := 0
@@ -9360,7 +9369,7 @@ fn (mut app App) collect_module_fn_completions(current_file_uri string, working_
 	current_content := app.open_files[current_file_uri] or {
 		os.read_file(uri_to_path(current_file_uri)) or { '' }
 	}
-	current_module := get_module_name(current_content)
+	current_module := effective_module_name(current_content)
 	// Keep open buffers fresh, then ensure the current module's directory is
 	// indexed (covers loose files with no v.mod project root too).
 	for uri, _ in app.open_files {
@@ -9376,7 +9385,7 @@ fn (mut app App) collect_module_completions(current_file_uri string, working_dir
 	current_content := app.open_files[current_file_uri] or {
 		os.read_file(uri_to_path(current_file_uri)) or { '' }
 	}
-	current_module := get_module_name(current_content)
+	current_module := effective_module_name(current_content)
 	requesting_path := uri_to_path(current_file_uri)
 	active_test_name := if requesting_path.ends_with('_test.v') {
 		os.file_name(requesting_path)

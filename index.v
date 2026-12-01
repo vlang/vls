@@ -61,7 +61,7 @@ fn build_index_entry(content string, enc PositionEncoding, fingerprint int) Inde
 	}
 	return IndexEntry{
 		fingerprint:                        fingerprint
-		module_name:                        get_module_name(content)
+		module_name:                        effective_module_name(content)
 		doc_symbols:                        doc_syms
 		docs:                               docs
 		module_completions:                 module_completion_index.items
