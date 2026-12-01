@@ -186,6 +186,24 @@ mut:
 	module_completions_cache      map[string]ModuleCompletionsCache // merged per-directory module completions
 	definition_cache              map[string]DefinitionCache        // symbol -> declarations, per scope
 	format_cache                  map[string]FormatCacheEntry       // formatter answer by source and compiler
+	fuzzy_symbols_cache           FuzzySymbolsCache                 // prepared fuzzy keys per index generation
+}
+
+// WorkspaceSymbolCandidate is one declaration prepared for fuzzy search.
+struct WorkspaceSymbolCandidate {
+	name       string
+	normalized string
+	trigrams   []string
+	uri        string
+	kind       int
+	sel        LSPRange
+}
+
+// FuzzySymbolsCache holds prepared search keys computed from the index once.
+struct FuzzySymbolsCache {
+	generation  u64
+	candidates  []WorkspaceSymbolCandidate
+	all_symbols []WorkspaceSymbol
 }
 
 // FormatCacheEntry is a formatter answer for one source/compiler pair.

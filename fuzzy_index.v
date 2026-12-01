@@ -119,14 +119,12 @@ fn fuzzy_rank_compare(a &FuzzyRankedSymbol, b &FuzzyRankedSymbol) int {
 	return 0
 }
 
-// fuzzy_rank_symbol scores a display name against the query, generating at
-// most 32 trigrams only when that name is an actual candidate. A large index
-// keeps no per-symbol trigram maps resident between queries.
-// Subsequence-only recall needs a normalized query of at least 3 characters.
-fn fuzzy_rank_symbol(mut ranked []FuzzyRankedSymbol, uri string, name string, kind int, sel LSPRange, q string, nq string, query_tris []string, use_fuzzy_recall bool) {
-	raw_lower := name.to_lower()
-	normalized := fuzzy_normalize(name)
-	cls := fuzzy_match_class(normalized, raw_lower, q, nq)
+// fuzzy_rank_prepared scores a candidate whose normalized name and trigrams
+// were prepared when the index generation changed.
+fn fuzzy_rank_prepared(mut ranked []FuzzyRankedSymbol, name string, normalized string,
+	trigrams []string, uri string, kind int, sel LSPRange, q string, nq string,
+	query_tris []string, use_fuzzy_recall bool) {
+	cls := fuzzy_match_class(normalized, name.to_lower(), q, nq)
 	if cls < 0 || cls > fuzzy_class_subsequence {
 		return
 	}
@@ -135,9 +133,6 @@ fn fuzzy_rank_symbol(mut ranked []FuzzyRankedSymbol, uri string, name string, ki
 	}
 	mut overlap := 0
 	if query_tris.len > 0 {
-		// The slices are capped at 32 trigrams each. For candidates, this
-		// small scan avoids allocating a persistent map for every symbol.
-		trigrams := fuzzy_trigrams(normalized)
 		for tri in query_tris {
 			if tri in trigrams {
 				overlap++

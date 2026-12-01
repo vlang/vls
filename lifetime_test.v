@@ -43,6 +43,29 @@ fn test_lifetime_at_leaves_strings_alone() {
 	assert name == '' && end == 1
 }
 
+// test_fuzzy_symbol_cache_invalidates_on_index_change checks that workspace
+// symbol search follows an edit rather than the prepared generation's names.
+fn test_fuzzy_symbol_cache_invalidates_on_index_change() {
+	dir := make_unique_temp_path('vls_fuzzy', '/')
+	os.mkdir_all(dir) or { panic(err) }
+	defer {
+		os.rmdir_all(dir) or {}
+	}
+	path := os.join_path(dir, 'symbols.v')
+	os.write_file(path, 'module probe\n\nfn alpha_symbol() {}\n') or { panic(err) }
+	uri := path_to_uri(path)
+	mut app := &App{
+		symbol_index: map[string]IndexEntry{}
+	}
+	app.reindex_uri(uri)
+	assert app.query_workspace_symbols('alpha_symbol').any(it.name == 'alpha_symbol')
+
+	os.write_file(path, 'module probe\n\nfn beta_symbol() {}\n') or { panic(err) }
+	app.reindex_uri(uri)
+	assert app.query_workspace_symbols('beta_symbol').any(it.name == 'beta_symbol')
+	assert app.query_workspace_symbols('alpha_symbol').len == 0
+}
+
 // test_format_cache_reuses_and_invalidates verifies repeated formatting of an
 // unchanged buffer reuses the cached compiler answer, while an edit rebuilds it.
 fn test_format_cache_reuses_and_invalidates() {

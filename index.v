@@ -1734,37 +1734,19 @@ fn (mut app App) ensure_loose_file_dirs_shallow_indexed() {
 // preference second (see fuzzy_index.v). An empty query lists every indexed
 // symbol, including struct fields and enum members as `Parent.child`. The
 // index must already be populated.
-fn (app &App) query_workspace_symbols(query string) []WorkspaceSymbol {
+fn (mut app App) query_workspace_symbols(query string) []WorkspaceSymbol {
 	q := query.to_lower()
-	mut uris := app.symbol_index.keys()
-	uris.sort()
+	prepared := app.prepared_workspace_symbols()
 	if q == '' {
-		mut results := []WorkspaceSymbol{}
-		mut seen := map[string]bool{}
-		for uri in uris {
-			entry := app.symbol_index[uri] or { continue }
-			for sym in entry.doc_symbols {
-				add_workspace_symbol(mut results, mut seen, sym.name, sym.kind, uri, sym.selection_range)
-				for child in sym.children {
-					add_workspace_symbol(mut results, mut seen, '${sym.name}.${child.name}', child.kind, uri, child.selection_range)
-				}
-			}
-		}
-		return results
+		return prepared.all_symbols
 	}
 	nq := fuzzy_normalize(query)
 	use_fuzzy_recall := nq.len >= 3
 	query_tris := fuzzy_trigrams(nq)
 	mut ranked := []FuzzyRankedSymbol{}
-	for uri in uris {
-		entry := app.symbol_index[uri] or { continue }
-		for sym in entry.doc_symbols {
-			fuzzy_rank_symbol(mut ranked, uri, sym.name, sym.kind, sym.selection_range, q, nq, query_tris, use_fuzzy_recall)
-			for child in sym.children {
-				child_name := '${sym.name}.${child.name}'
-				fuzzy_rank_symbol(mut ranked, uri, child_name, child.kind, child.selection_range, q, nq, query_tris, use_fuzzy_recall)
-			}
-		}
+	for c in prepared.candidates {
+		fuzzy_rank_prepared(mut ranked, c.name, c.normalized, c.trigrams, c.uri, c.kind, c.sel, q, nq,
+			query_tris, use_fuzzy_recall)
 	}
 	ranked.sort_with_compare(fuzzy_rank_compare)
 	mut results := []WorkspaceSymbol{}
@@ -1773,6 +1755,51 @@ fn (app &App) query_workspace_symbols(query string) []WorkspaceSymbol {
 		add_workspace_symbol(mut results, mut seen, r.name, r.kind, r.uri, r.sel)
 	}
 	return results
+}
+
+// prepared_workspace_symbols flattens the index and computes each name's
+// normalized spelling and trigrams once per index generation. Search then
+// only scores candidates against the query.
+fn (mut app App) prepared_workspace_symbols() FuzzySymbolsCache {
+	cached := app.fuzzy_symbols_cache
+	if cached.generation == app.index_generation && cached.candidates.len > 0 {
+		return cached
+	}
+	mut uris := app.symbol_index.keys()
+	uris.sort()
+	mut candidates := []WorkspaceSymbolCandidate{}
+	mut all := []WorkspaceSymbol{}
+	mut seen := map[string]bool{}
+	for uri in uris {
+		entry := app.symbol_index[uri] or { continue }
+		for sym in entry.doc_symbols {
+			add_prepared_symbol(mut candidates, mut all, mut seen, sym.name, sym.kind, uri, sym.selection_range)
+			for child in sym.children {
+				add_prepared_symbol(mut candidates, mut all, mut seen, '${sym.name}.${child.name}',
+					child.kind, uri, child.selection_range)
+			}
+		}
+	}
+	app.fuzzy_symbols_cache = FuzzySymbolsCache{
+		generation:  app.index_generation
+		candidates:  candidates
+		all_symbols: all
+	}
+	return app.fuzzy_symbols_cache
+}
+
+fn add_prepared_symbol(mut candidates []WorkspaceSymbolCandidate, mut all []WorkspaceSymbol,
+	mut seen map[string]bool, name string, kind int, uri string, sel LSPRange) {
+	add_workspace_symbol(mut all, mut seen, name, kind, uri, sel)
+	normalized := fuzzy_normalize(name)
+	candidates << WorkspaceSymbolCandidate{
+		name:       name
+		normalized: normalized
+		trigrams:   fuzzy_trigrams(normalized)
+		uri:        uri
+		kind:       kind
+		sel:        sel
+	}
 }
 
 // find_indexed_doc_in_scope returns the vdoc comment for `name`. When

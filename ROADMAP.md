@@ -358,4 +358,14 @@ standalone free function remains for callers without a session.
 A/B at 100 files (15 samples): inlay hint p50 19.2 -> 13.1 ms. Full
 suite: 27 passed, 1 skipped, 28 total.
 
+## Phase 14 — prepared fuzzy keys (2026-12-01)
+
+Workspace symbol search recomputed `to_lower`, underscore removal and
+trigrams for every declaration on every query. Those keys are now prepared
+once per index generation alongside the flat candidate list. Scoring then
+only compares the query with cached keys. A/B at 100 files:
+p50 41.5 -> 32.7 ms and 43.0 -> 32.3 ms in two rounds. A test edits a
+symbol and verifies the prepared cache is rebuilt. Full suite:
+27 passed, 1 skipped, 28 total.
+
 Still open: export-summary cache with importer-only re-check (Phase 1).
