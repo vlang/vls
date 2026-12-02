@@ -349,6 +349,87 @@ fn test_module_qualifier_and_import_definition() {
 	assert imp.range.start.line == 0, 'the import lands on the module line'
 }
 
+// test_cross_module_member_resolves_from_index checks that a qualified use
+// of an imported member (`lib1.helper1_5`) resolves from the index to the
+// member's declaration, without the compiler.
+fn test_cross_module_member_resolves_from_index() {
+	dir := make_unique_temp_path('vls_crossmod', '/')
+	os.mkdir_all(dir) or { panic(err) }
+	os.mkdir_all(os.join_path(dir, 'lib1')) or { panic(err) }
+	defer {
+		os.rmdir_all(dir) or {}
+	}
+	os.write_file(os.join_path(dir, 'v.mod'), "Module { name: 'probe' }\n") or { panic(err) }
+	os.write_file(os.join_path(dir, 'lib1', 'lib1.v'), 'module lib1\n\n// doc helper\npub fn helper1_5(x int) int {\n\treturn x\n}\n') or {
+		panic(err)
+	}
+	content := 'module main\n\nimport lib1\n\nfn main() {\n\tx := lib1.helper1_5(1)\n\tprintln(x)\n}\n'
+	path := os.join_path(dir, 'main.v')
+	os.write_file(path, content) or { panic(err) }
+	uri := path_to_uri(path)
+	mut app := &App{
+		open_files:               map[string]string{}
+		symbol_index:             map[string]IndexEntry{}
+		definition_cache:         map[string]DefinitionCache{}
+		ref_occurrences:          map[string]OccEntry{}
+		module_completions_cache: map[string]ModuleCompletionsCache{}
+		indexed_dir_walk_ms:      map[string]i64{}
+	}
+	app.reindex_uri(uri)
+	loc := app.resolve_indexed_definition(uri, Position{ line: 5, char: 13 }) or {
+		panic('a cross-module member use was not resolved from the index')
+	}
+	assert loc.uri.ends_with('lib1.v'), 'the use jumps into the module'
+	assert loc.range.start.line == 3, 'the use lands on the declaration'
+}
+
+// test_member_candidate_accepts_index_agreement checks that a references
+// candidate resolving from the index to the anchor is accepted.
+fn test_member_candidate_accepts_index_agreement() {
+	dir := make_unique_temp_path('vls_memcand', '/')
+	os.mkdir_all(dir) or { panic(err) }
+	os.mkdir_all(os.join_path(dir, 'lib1')) or { panic(err) }
+	defer {
+		os.rmdir_all(dir) or {}
+	}
+	os.write_file(os.join_path(dir, 'v.mod'), "Module { name: 'probe' }\n") or { panic(err) }
+	os.write_file(os.join_path(dir, 'lib1', 'lib1.v'), 'module lib1\n\npub fn helper1_5(x int) int {\n\treturn x\n}\n') or {
+		panic(err)
+	}
+	content := 'module main\n\nimport lib1\n\nfn main() {\n\tx := lib1.helper1_5(1)\n\tprintln(x)\n}\n'
+	path := os.join_path(dir, 'main.v')
+	os.write_file(path, content) or { panic(err) }
+	uri := path_to_uri(path)
+	mut app := &App{
+		open_files:               map[string]string{}
+		symbol_index:             map[string]IndexEntry{}
+		definition_cache:         map[string]DefinitionCache{}
+		ref_occurrences:          map[string]OccEntry{}
+		module_completions_cache: map[string]ModuleCompletionsCache{}
+		indexed_dir_walk_ms:      map[string]i64{}
+	}
+	app.reindex_uri(uri)
+	anchor := app.resolve_indexed_definition(uri, Position{ line: 5, char: 13 }) or {
+		panic('the anchor was not resolved from the index')
+	}
+	cand := Location{
+		uri:   uri
+		range: LSPRange{
+			start: Position{
+				line: 5
+				char: 11
+			}
+			end:   Position{
+				line: 5
+				char: 20
+			}
+		}
+	}
+	decided := app.semantic_candidate_fast('helper1_5', anchor, map[string]int{}, false, false, -1, cand, mut
+		map[string]SemanticFileSnapshot{}, false)
+	assert decided or { false }, 'an agreeing member candidate is accepted'
+}
+
 // test_definition_cache_invalidates_on_index_change checks that a decorated
 // definition lookup follows a moved declaration rather than a cached location.
 fn test_definition_cache_invalidates_on_index_change() {

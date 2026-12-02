@@ -9007,8 +9007,22 @@ fn (mut app App) semantic_candidate_fast(symbol string, anchor Location, anchor_
 	if line_text == '' {
 		return none
 	}
-	_, cand_member, _ := member_qualifier_at_cursor(line_text, cand_pos.char, app.position_encoding)
+	cand_alias, cand_member, cand_standalone := member_qualifier_at_cursor(line_text, cand_pos.char, app.position_encoding)
 	if cand_member {
+		// A member use names its declaration through its qualifier. When the
+		// index resolves it — via the import for `lib1.helper`, via receiver
+		// inference for `c.bump` — and lands on the anchor, it is the same
+		// use; the definition path trusts the same resolution. Anything the
+		// index cannot resolve still defers to the compiler, so precision
+		// never drops below the old behavior.
+		if same_anchor_location(cand, anchor) {
+			return true
+		}
+		if idx := app.resolve_indexed_definition(cand.uri, cand_pos) {
+			if same_anchor_location(idx, anchor) {
+				return true
+			}
+		}
 		return none
 	}
 	start_byte := encoded_col_to_byte(line_text, cand_pos.char, app.position_encoding)
