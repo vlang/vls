@@ -293,10 +293,9 @@ fn make_singlefile_temp_path(temp_root string, real_path string, purpose string)
 	return os.join_path(root, 'vls_${tag}_${os.getpid()}_${time.now().unix_nano()}${safe_ext}')
 }
 
-// Argument-vector builders for the V compiler. Every value is passed as a
-// separate argv element to os.Process, so no shell metacharacter (spaces,
-// `$()`, backticks, quotes, `;`, `&`, `|`, `%`, ...) in a filename or path can
-// alter the executed command. There is no shell involved at any point.
+// build_v_check_args_single builds the check arguments for one file. Every
+// value is passed as a separate argv element to os.Process, so no shell
+// metacharacter in a path can alter the executed command.
 fn build_v_check_args_single(file_to_check string, is_library_module bool) []string {
 	return build_v_check_args(file_to_check, is_library_module)
 }
@@ -908,6 +907,7 @@ fn (mut flag CancelFlag) v3_one_shot_unsupported_reported() bool {
 	return flag.v3_one_shot_unsupported
 }
 
+// run_v_argv runs a compiler command without cancellation.
 fn run_v_argv(args []string, work_folder string) os.Result {
 	return run_v_argv_cancelled(args, work_folder, fn () bool {
 		return false
@@ -1841,6 +1841,8 @@ fn program_overlay_root(source_path string, program_dir string) string {
 	return if path_is_within(program_dir, root) { root } else { program_dir }
 }
 
+// prepare_compilation_overlay mirrors the project of `real_path` into a
+// temporary work directory using the program root inferred from the file.
 fn (mut app App) prepare_compilation_overlay(real_path string) !CompilationOverlay {
 	return app.prepare_compilation_overlay_in(real_path, compilation_work_dir(normalize_overlay_path(real_path)))
 }

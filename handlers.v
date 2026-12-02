@@ -7239,8 +7239,6 @@ fn inline_doc_example(comment string) ?string {
 	return code
 }
 
-// get_module_name extracts the module name declared in V source content.
-// Returns '' if no module declaration is found.
 // effective_module_name applies V's default `main` module to a file with no
 // `module` declaration. Index lookups need a concrete name to match; an empty
 // one made every definition, method and completion lookup fall through to the
@@ -7250,6 +7248,8 @@ fn effective_module_name(content string) string {
 	return if name == '' { 'main' } else { name }
 }
 
+// get_module_name extracts the module name declared in V source content.
+// Returns '' if no module declaration is found.
 fn get_module_name(content string) string {
 	mut scan_state := ImportScanState{}
 	mut start := 0
@@ -7481,8 +7481,6 @@ fn static_method_doc_symbol_at(line string, col int, symbol string) string {
 	return '${receiver}.${symbol}'
 }
 
-// search_doc_in_vlib_dir searches all non-test .v files in `dir` for a
-// declaration of `symbol` and returns its vdoc comment, or '' if not found.
 // vlib_doc_index builds, once per directory, the map of documented top-level
 // declarations a hover may ask about. vlib is immutable during a session, so
 // the walk and the read of every file happen on the first hover only. Without
@@ -7542,7 +7540,7 @@ fn (mut app App) vlib_doc_index(dir string) map[string]string {
 	return docs
 }
 
-// search_doc_in_vlib_dir answers from the cached per-directory index.
+// search_doc_in_vlib_dir_cached answers from the cached per-directory index.
 fn (mut app App) search_doc_in_vlib_dir_cached(dir string, symbol string) string {
 	return app.vlib_doc_index(dir)[symbol]
 }
@@ -8415,8 +8413,9 @@ fn parse_document_symbols(content string) []DocumentSymbol {
 	return parse_document_symbols_from_lines(content.split_into_lines(), source_code_lines(content))
 }
 
-// The workspace index already has both the original and masked source lines:
-// accepting them here avoids redoing the full masking allocation per file.
+// parse_document_symbols_from_lines derives document symbols from the original
+// and masked source lines the workspace index already holds, avoiding a full
+// masking allocation per file.
 fn parse_document_symbols_from_lines(lines []string, code_lines []string) []DocumentSymbol {
 	mut symbols := []DocumentSymbol{}
 	// Track whether we are inside a struct or enum block to collect children.

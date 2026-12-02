@@ -323,13 +323,14 @@ fn extract_identifier_occurrences(content string, enc PositionEncoding) map[stri
 }
 
 // occurrences_for returns the identifier occurrences of `uri`, building and
-// caching them from the authoritative source (open buffer or disk) and reusing
-// the cache while the content fingerprint is unchanged. The cache is bounded:
-// files nobody has open are evicted past the cap and rebuilt on demand, so a
-// references sweep over a large workspace cannot pin its token maps in RAM
-// for the rest of the session.
+// index_max_occ_entries caps the per-URI occurrence caches. Files nobody has
+// open are evicted past the cap and rebuilt on demand, so a references sweep
+// over a large workspace cannot pin its token maps in RAM for the session.
 const index_max_occ_entries = 512
 
+// occurrences_for returns the identifier occurrences of `uri`, building and
+// caching them from the authoritative source (open buffer or disk) and reusing
+// the cache while the content fingerprint is unchanged.
 fn (mut app App) occurrences_for(uri string) map[string][]TokenOccurrence {
 	content := app.index_source_for(uri) or {
 		app.ref_occurrences.delete(uri)
@@ -643,9 +644,6 @@ fn find_project_root(dir string) string {
 	return ''
 }
 
-// collect_v_files recursively gathers `.v` files under `root`, skipping hidden
-// and known heavy directories and stopping once `index_max_files` is reached.
-// It returns false when a limit or filesystem error prevents a complete walk.
 // project_walk_budget is the file ceiling one project walk uses. It is the
 // global cap unless a test lowers it, which is how a genuinely partial walk is
 // produced without writing twenty thousand files.
@@ -656,8 +654,9 @@ fn (app &App) project_walk_budget() int {
 	return index_max_files
 }
 
-// The same ceiling applies to synchronous and background refreshes. Tests
-// lower it without writing enormous fixtures to reproduce a partial index.
+// project_index_byte_budget is the byte ceiling for a project walk. The same
+// ceiling applies to synchronous and background refreshes. Tests lower it
+// without writing enormous fixtures to reproduce a partial index.
 fn (app &App) project_index_byte_budget() u64 {
 	if app.index_walk_byte_budget > 0 {
 		return app.index_walk_byte_budget

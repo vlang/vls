@@ -199,8 +199,9 @@ fn ownership_enabled(config VlsProjectConfig) bool {
 	return config.ownership or { false }
 }
 
-// Feature flags are project-scoped: the top-tier editor setting is already
-// included in the merged config; absent project keys use the session default.
+// diagnostics_enabled_for_uri resolves the project-scoped diagnostics switch:
+// the merged config holds the editor tier; absent project keys use the session
+// default.
 fn (mut app App) diagnostics_enabled_for_uri(uri string) bool {
 	if enabled := app.project_config_for_path(uri_to_path(uri)).diagnostics {
 		return enabled
