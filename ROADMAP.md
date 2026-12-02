@@ -401,4 +401,16 @@ it. A/B with a fresh `VTOOLS_CACHE_DIR` per run: first format with a 4 s delay
 3037 -> 2674 ms. The benefit grows with the time the worker has to finish.
 Full suite: 27 passed, 1 skipped, 28 total.
 
+## Phase 18 — PR 560 review follow-ups (2026-12-02)
+
+Addressed the later review comments: lifetime context now crosses line breaks
+so a multiline generic declaration's `'a` is not read as a string opener;
+the perf log reports the detected compiler version and the effective
+ownership switch (all config tiers, not just editor changes); added a test
+that a watcherless client still refreshes completions from disk on a cache
+hit. Removed four unused helpers the PR introduced, which had produced
+compiler notices on the Windows build. The two remaining notices are
+pre-existing, intentional `mut` captures needed by the cancellation closure.
+Full suite: 27 passed, 1 skipped, 28 total.
+
 Still open: export-summary cache with importer-only re-check (Phase 1).

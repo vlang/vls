@@ -86,11 +86,14 @@ fn apostrophe_closes_string(text string, from int) bool {
 	return false
 }
 
-// previous_nonspace_byte returns the byte before `i` that is not a space or a
-// tab, or zero at the start of the text. Scanners pass it to lifetime_at.
+// previous_nonspace_byte returns the byte before `i` that is not whitespace,
+// or zero at the start of the text. Scanners pass it to lifetime_at. Newlines
+// count as whitespace too: a lifetime can follow the `[` of a generic
+// declaration on an earlier line, and stopping at the newline would make the
+// scanners read its apostrophe as a string opener.
 fn previous_nonspace_byte(text string, i int) int {
 	mut j := i - 1
-	for j >= 0 && (text[j] == ` ` || text[j] == `\t`) {
+	for j >= 0 && (text[j] == ` ` || text[j] == `\t` || text[j] == `\n` || text[j] == `\r`) {
 		j--
 	}
 	if j >= 0 {
@@ -132,10 +135,4 @@ fn strip_lifetime_prefix(typ string) string {
 		}
 		t = t[end..].trim_space()
 	}
-}
-
-// lifetime_is_apostrophe reports whether the lifetime at `i` uses the newer
-// `'a` spelling. Displays and rename use it to keep the marker verbatim.
-fn lifetime_is_apostrophe(text string, i int) bool {
-	return i >= 0 && i < text.len && text[i] == `'`
 }

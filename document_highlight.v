@@ -288,7 +288,7 @@ fn (mut app App) handle_document_highlight(request Request) Response {
 			}
 			continue
 		}
-		if accept := app.highlight_candidate_fast(content, lines, symbol, params.position.line, cursor_start_byte, cursor_keys, cursor_has_member, cursor_is_decl, had_index_anchor, candidate.line_idx, start_char, end_char, line, candidate.start_byte, candidate.end_byte, cursor_scope_unknown, if_occurrences) {
+		if accept := app.highlight_candidate_fast(lines, symbol, params.position.line, cursor_start_byte, cursor_keys, cursor_has_member, cursor_is_decl, had_index_anchor, candidate.line_idx, start_char, end_char, line, candidate.start_byte, candidate.end_byte, cursor_scope_unknown, if_occurrences) {
 			fast_decisions[anchor_cache_key(uri, candidate.line_idx, start_char)] = accept
 		} else {
 			ambiguous << Location{
@@ -445,7 +445,7 @@ fn highlight_candidate_is_top_level(lines []string, line_text string, line_idx i
 // identity instead: a line alone cannot tell same-line shadowing declarations
 // apart. Bare top-level uses additionally require an index anchor and a
 // top-level-safe position.
-fn (app &App) highlight_candidate_fast(content string, lines []string, symbol string, cursor_line int, cursor_start_byte int, cursor_keys map[string]int, cursor_member bool, cursor_is_decl bool, index_anchor bool, cand_line int, start_char int, end_char int, line_text string, start_byte int, end_byte int, cursor_scope_unknown bool, if_occurrences []TokenOccurrence) ?bool {
+fn (app &App) highlight_candidate_fast(lines []string, symbol string, cursor_line int, cursor_start_byte int, cursor_keys map[string]int, cursor_member bool, cursor_is_decl bool, index_anchor bool, cand_line int, start_char int, end_char int, line_text string, start_byte int, end_byte int, cursor_scope_unknown bool, if_occurrences []TokenOccurrence) ?bool {
 	if symbol == 'it' || symbol == 'err' || cursor_scope_unknown
 		|| is_loop_binding_occurrence(lines, cand_line, start_byte, end_byte) {
 		return none

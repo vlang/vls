@@ -249,9 +249,31 @@ fn test_editor_ownership_payload() {
 // test_lifetime_helpers_agree_on_marker_spelling ties the display helper to the
 // scanner so a future spelling change cannot leave them inconsistent.
 fn test_lifetime_helpers_agree_on_marker_spelling() {
-	assert lifetime_is_apostrophe("&'a T", 1)
-	assert !lifetime_is_apostrophe('^a T', 0)
 	assert strip_lifetime_prefix("&'a MultiBuffer") == 'MultiBuffer'
+	assert strip_lifetime_prefix('^a MultiBuffer') == 'MultiBuffer'
+	assert strip_lifetime_prefix("?'a MultiBuffer") == 'MultiBuffer'
+}
+
+// test_lifetime_across_line_break checks that a lifetime after the `[` of a
+// multiline generic declaration is still recognised. The scanner's previous
+// byte helper used to stop at the newline, so the apostrophe opened a string
+// state and masked the rest of the declaration.
+fn test_lifetime_across_line_break() {
+	content := "struct Box[T] {\n\tvalue T\n}\n\nfn take[\n\t'a T\n](x &'a T) {}\n"
+	mut found := 0
+	mut i := 0
+	for i < content.len {
+		_, end := lifetime_at(content, i, previous_nonspace_byte(content, i))
+		if end > 0 {
+			found++
+			i += end
+			continue
+		}
+		i++
+	}
+	// The apostrophe after `[` on the previous line and the one after `&`
+	// are lifetimes, not string openers.
+	assert found >= 2, 'both multiline lifetimes are recognised'
 }
 
 // test_definition_in_file_without_module_declaration covers the reported
@@ -343,6 +365,38 @@ fn test_module_completions_cache_invalidates_on_index_change() {
 	second := app.collect_module_completions(uri, dir)
 	assert second.items.any(it.label == 'helper_b')
 	assert !second.items.any(it.label == 'helper_a'), 'stale completions were served'
+}
+
+// test_module_completions_refresh_without_watchers checks that a cached
+// completion list does not hide a sibling file created on disk when the client
+// has no file watchers. A cache hit must still take the throttled directory
+// refresh once its interval has elapsed.
+fn test_module_completions_refresh_without_watchers() {
+	dir := make_unique_temp_path('vls_modcomp_nowatch', '/')
+	os.mkdir_all(dir) or { panic(err) }
+	defer {
+		os.rmdir_all(dir) or {}
+	}
+	file_path := os.join_path(dir, 'other.v')
+	os.write_file(file_path, 'module probe\n\nfn helper_a() {}\n') or { panic(err) }
+	uri := path_to_uri(file_path)
+	mut app := &App{
+		open_files:               map[string]string{}
+		symbol_index:             map[string]IndexEntry{}
+		module_completions_cache: map[string]ModuleCompletionsCache{}
+		indexed_dir_walk_ms:      map[string]i64{}
+		watched_files_active:     false
+	}
+	first := app.collect_module_completions(uri, dir)
+	assert first.items.any(it.label == 'helper_a')
+
+	// No watcher event bumps the index generation; only the refresh interval
+	// can make this new sibling visible.
+	sibling := os.join_path(dir, 'sibling.v')
+	os.write_file(sibling, 'module probe\n\nfn helper_sibling() {}\n') or { panic(err) }
+	app.indexed_dir_walk_ms[dir] = 0
+	second := app.collect_module_completions(uri, dir)
+	assert second.items.any(it.label == 'helper_sibling'), 'a new sibling must be found without watchers'
 }
 
 // test_vlib_doc_index_takes_warm_result proves the prebuilt index from the

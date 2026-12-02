@@ -6521,11 +6521,12 @@ fn test_import_completions_local_module() {
 }
 
 fn parse_module_member_completions(content string, public_only bool) ParsedModuleCompletionIndex {
-	return parse_module_member_completions_from_lines(source_code_lines(content), compile_time_conditional_lines(content), public_only)
+	masked := source_code_lines(content)
+	return parse_module_member_completions_from_lines(masked, conditional_lines_from_masked(masked), public_only)
 }
 
 fn source_declaration_is_compile_time_conditional(content string, declaration_line int) bool {
-	conditional_lines := compile_time_conditional_lines(content)
+	conditional_lines := conditional_lines_from_masked(source_code_lines(content))
 	return declaration_line >= 0 && declaration_line < conditional_lines.len
 		&& conditional_lines[declaration_line]
 }
@@ -16767,9 +16768,9 @@ fn test_cov_search_doc_in_vlib_dir() {
 	dir := os.join_path(app.temp_dir, 'covdoc')
 	must_mkdir_all(dir)
 	must_write_file(os.join_path(dir, 'mymod.v'), '// does things\nfn myhelper() int {\n\treturn 1\n}\n')
-	found := search_doc_in_vlib_dir(dir, 'myhelper')
+	found := app.search_doc_in_vlib_dir_cached(dir, 'myhelper')
 	assert found.contains('does things'), 'doc comment found'
-	assert search_doc_in_vlib_dir(dir, 'nosuchfn') == '', 'missing symbol finds nothing'
+	assert app.search_doc_in_vlib_dir_cached(dir, 'nosuchfn') == '', 'missing symbol finds nothing'
 }
 
 fn test_cov_receiver_rhs_helpers() {

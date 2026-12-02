@@ -190,10 +190,7 @@ fn (mut app App) check_defines(path string) []string {
 // for this source. It is opt-in, resolved through the same tiers as defines:
 // editor settings, then the project's `vls.json`, then the environment.
 fn (mut app App) check_ownership(path string) bool {
-	if enabled := app.project_config_for_path(path).ownership {
-		return enabled
-	}
-	return false
+	return ownership_enabled(app.project_config_for_path(path))
 }
 
 // ownership_enabled returns the resolved ownership switch of an already merged

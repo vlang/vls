@@ -4839,10 +4839,6 @@ fn update_expression_delimiter_depth(line string, initial_depth int) int {
 	return depth
 }
 
-fn compile_time_conditional_lines(content string) []bool {
-	return conditional_lines_from_masked(source_code_lines(content))
-}
-
 // conditional_lines_from_masked derives `$if` guards from already-masked code
 // lines. Index building masks a file once for symbols and completions; passing
 // those lines here avoids a second split and a second full mask pass per file.
@@ -7551,26 +7547,6 @@ fn (mut app App) search_doc_in_vlib_dir_cached(dir string, symbol string) string
 	return app.vlib_doc_index(dir)[symbol]
 }
 
-// search_doc_in_vlib_dir is the uncached form kept for callers that have no
-// session state (tests and one-off helpers). Request paths use the cached form.
-fn search_doc_in_vlib_dir(dir string, symbol string) string {
-	for v_file in os.walk_ext(dir, '.v') {
-		if v_file.ends_with('_test.v') {
-			continue
-		}
-		content := os.read_file(v_file) or { continue }
-		lines := content.split_into_lines()
-		dl := find_bare_declaration_line(lines, symbol)
-		if dl >= 0 {
-			doc := extract_doc_comment(lines, dl)
-			if doc != '' {
-				return doc
-			}
-		}
-	}
-	return ''
-}
-
 // restore_line_endings rewrites the formatter's LF-only output to use the line
 // terminator `original` already uses, so formatting a document never changes its
 // line endings. `v fmt` normalizes every terminator to LF on every platform,
@@ -10061,8 +10037,27 @@ fn (mut app App) on_initialize(request Request) ?string {
 	// UTF-32 (code points) is chosen only if it is the client's sole option.
 	app.position_encoding = negotiate_position_encoding(params)
 	log('VLS: negotiated positionEncoding=${position_encoding_string(app.position_encoding)}')
+	app.log_effective_config(roots)
 	app.start_vlib_doc_warm()
 	return none
+}
+
+// log_effective_config records the compiler version and the ownership switch
+// that checks will actually use, for the debugging log. It runs once at
+// initialize: the version comes from the compiler itself, and ownership is
+// resolved through every tier, including vls.json and VLS_OWNERSHIP, rather
+// than only reporting editor-settings changes.
+fn (mut app App) log_effective_config(roots []string) {
+	if os.getenv('VLS_PERF_LOG') == '' {
+		return
+	}
+	version := run_v_argv(['version'], '').output.trim_space()
+	ownership := if roots.len > 0 {
+		app.check_ownership(roots[0])
+	} else {
+		app.config_store.editor_settings().ownership or { false }
+	}
+	app.send_log_message('VLS: compiler=${version} ownership=${ownership}', 4)
 }
 
 // start_vlib_doc_warm prepares the builtin doc index on a worker. vlib docs
