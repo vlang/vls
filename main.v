@@ -192,6 +192,15 @@ mut:
 	definition_cache              map[string]DefinitionCache        // symbol -> declarations, per scope
 	format_cache                  map[string]FormatCacheEntry       // formatter answer by source and compiler
 	fuzzy_symbols_cache           FuzzySymbolsCache                 // prepared fuzzy keys per index generation
+	fuzzy_uri_cache               map[string]FuzzyUriSymbols        // per-file prepared keys by content fingerprint
+}
+
+// FuzzyUriSymbols are one indexed file's prepared search keys, reused while
+// its content fingerprint is unchanged.
+struct FuzzyUriSymbols {
+	fingerprint int
+	candidates  []WorkspaceSymbolCandidate
+	all         []WorkspaceSymbol
 }
 
 // WorkspaceSymbolCandidate is one declaration prepared for fuzzy search.

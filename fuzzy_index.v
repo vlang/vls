@@ -23,23 +23,29 @@ fn fuzzy_normalize(s string) string {
 
 // fuzzy_trigrams returns the distinct trigrams of an already-normalized name
 // in first-seen order, capped at fuzzy_trigram_max_per_symbol. Names shorter
-// than 3 characters contribute no trigrams.
+// than 3 characters contribute no trigrams. Dedup scans the output slice
+// instead of a map: at most 32 entries, so a linear scan is cheaper than
+// hashing, and it allocates nothing per symbol.
 fn fuzzy_trigrams(normalized string) []string {
 	if normalized.len < 3 {
 		return []string{}
 	}
 	mut out := []string{cap: fuzzy_trigram_max_per_symbol}
-	mut seen := map[string]bool{}
 	for i in 0 .. normalized.len - 2 {
 		if out.len >= fuzzy_trigram_max_per_symbol {
 			break
 		}
 		tri := normalized[i..i + 3]
-		if tri in seen {
-			continue
+		mut dup := false
+		for prev in out {
+			if prev == tri {
+				dup = true
+				break
+			}
 		}
-		seen[tri] = true
-		out << tri
+		if !dup {
+			out << tri
+		}
 	}
 	return out
 }

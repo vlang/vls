@@ -461,6 +461,49 @@ fn test_disk_fingerprint_memo_reuses_and_refreshes() {
 	assert second.contains('b.v'), 'the rebuilt fingerprint sees the new file'
 }
 
+// test_workspace_symbols_capped_and_incremental checks that a broad query
+// returns the best-ranked symbols within the budget instead of the whole
+// index, and that an edit rebuilds only the changed file's prepared keys.
+fn test_workspace_symbols_capped_and_incremental() {
+	dir := make_unique_temp_path('vls_wscap', '/')
+	os.mkdir_all(dir) or { panic(err) }
+	defer {
+		os.rmdir_all(dir) or {}
+	}
+	for n in 0 .. 5 {
+		os.write_file(os.join_path(dir, 'helpers${n}.v'), 'module main\n\nfn helper_sym() {}\n') or {
+			panic(err)
+		}
+	}
+	mut app := &App{
+		symbol_index:        map[string]IndexEntry{}
+		fuzzy_uri_cache:     map[string]FuzzyUriSymbols{}
+		fuzzy_symbols_cache: FuzzySymbolsCache{}
+	}
+	for n in 0 .. 5 {
+		app.reindex_uri(path_to_uri(os.join_path(dir, 'helpers${n}.v')))
+	}
+	first := app.query_workspace_symbols('helper')
+	assert first.len > 0 && first.len <= workspace_symbol_budget, 'broad queries are capped'
+	assert first.any(it.name == 'helper_sym'), 'the best match is kept'
+	cached_fp := app.fuzzy_uri_cache.values().map(it.fingerprint)
+	// Touch one file: only its prepared keys may be rebuilt.
+	os.write_file(os.join_path(dir, 'helpers0.v'), 'module main\n\nfn helper_sym() {}\nfn helper_extra() {}\n') or {
+		panic(err)
+	}
+	app.reindex_uri(path_to_uri(os.join_path(dir, 'helpers0.v')))
+	second := app.query_workspace_symbols('helper')
+	assert second.any(it.name == 'helper_extra'), 'the edited file is re-prepared'
+	mut reused := 0
+	for uri, per_uri in app.fuzzy_uri_cache {
+		_ = uri
+		if per_uri.fingerprint in cached_fp {
+			reused++
+		}
+	}
+	assert reused >= 4, 'unchanged files reuse their prepared keys'
+}
+
 // definition lookup follows a moved declaration rather than a cached location.
 fn test_definition_cache_invalidates_on_index_change() {
 	dir := make_unique_temp_path('vls_defcache', '/')

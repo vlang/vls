@@ -25,6 +25,12 @@ const v_builtin_types = ['any', 'array', 'bool', 'byteptr', 'chan', 'char', 'cha
 
 const completion_item_budget = 200
 
+// workspace_symbol_budget caps the symbols one query returns. Ranking is best
+// first, so a cap only drops what a client would never scroll to, while a
+// broad query over a large workspace otherwise encodes megabytes of JSON per
+// keystroke.
+const workspace_symbol_budget = 1000
+
 struct IndexedCompletionResult {
 	imports_pending bool
 	items           []Detail

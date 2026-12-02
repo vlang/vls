@@ -1737,7 +1737,10 @@ fn (mut app App) query_workspace_symbols(query string) []WorkspaceSymbol {
 	q := query.to_lower()
 	prepared := app.prepared_workspace_symbols()
 	if q == '' {
-		return prepared.all_symbols
+		if prepared.all_symbols.len <= workspace_symbol_budget {
+			return prepared.all_symbols
+		}
+		return prepared.all_symbols[..workspace_symbol_budget]
 	}
 	nq := fuzzy_normalize(query)
 	use_fuzzy_recall := nq.len >= 3
@@ -1751,14 +1754,20 @@ fn (mut app App) query_workspace_symbols(query string) []WorkspaceSymbol {
 	mut results := []WorkspaceSymbol{}
 	mut seen := map[string]bool{}
 	for r in ranked {
+		if results.len >= workspace_symbol_budget {
+			break
+		}
 		add_workspace_symbol(mut results, mut seen, r.name, r.kind, r.uri, r.sel)
 	}
 	return results
 }
 
 // prepared_workspace_symbols flattens the index and computes each name's
-// normalized spelling and trigrams once per index generation. Search then
-// only scores candidates against the query.
+// normalized spelling and trigrams. Each URI's keys are cached by its content
+// fingerprint, so an edit rebuilds only the files it changed instead of
+// re-normalizing and re-trigramming the whole workspace — and unchanged trigram
+// slices are reused rather than reallocated every generation, which also cuts
+// GC pressure on large projects. The flat lists keep URI-sorted order.
 fn (mut app App) prepared_workspace_symbols() FuzzySymbolsCache {
 	cached := app.fuzzy_symbols_cache
 	if cached.generation == app.index_generation && cached.candidates.len > 0 {
@@ -1768,16 +1777,42 @@ fn (mut app App) prepared_workspace_symbols() FuzzySymbolsCache {
 	uris.sort()
 	mut candidates := []WorkspaceSymbolCandidate{}
 	mut all := []WorkspaceSymbol{}
-	mut seen := map[string]bool{}
+	// Drop prepared keys of files the index no longer holds, so a deleted
+	// file cannot keep its trigram slices alive.
+	for key in app.fuzzy_uri_cache.keys() {
+		if key !in app.symbol_index {
+			app.fuzzy_uri_cache.delete(key)
+		}
+	}
+	// Each URI's `all` list is already deduped when built, and a dedup key
+	// carries its URI, so two files can never produce the same key: merging
+	// is a plain append with no global re-check.
 	for uri in uris {
 		entry := app.symbol_index[uri] or { continue }
+		if per_uri := app.fuzzy_uri_cache[uri] {
+			if per_uri.fingerprint == entry.fingerprint {
+				candidates << per_uri.candidates
+				all << per_uri.all
+				continue
+			}
+		}
+		mut uri_candidates := []WorkspaceSymbolCandidate{}
+		mut uri_all := []WorkspaceSymbol{}
+		mut uri_seen := map[string]bool{}
 		for sym in entry.doc_symbols {
-			add_prepared_symbol(mut candidates, mut all, mut seen, sym.name, sym.kind, uri, sym.selection_range)
+			add_prepared_symbol(mut uri_candidates, mut uri_all, mut uri_seen, sym.name, sym.kind, uri, sym.selection_range)
 			for child in sym.children {
-				add_prepared_symbol(mut candidates, mut all, mut seen, '${sym.name}.${child.name}',
+				add_prepared_symbol(mut uri_candidates, mut uri_all, mut uri_seen, '${sym.name}.${child.name}',
 					child.kind, uri, child.selection_range)
 			}
 		}
+		app.fuzzy_uri_cache[uri] = FuzzyUriSymbols{
+			fingerprint: entry.fingerprint
+			candidates:  uri_candidates.clone()
+			all:         uri_all.clone()
+		}
+		candidates << uri_candidates
+		all << uri_all
 	}
 	app.fuzzy_symbols_cache = FuzzySymbolsCache{
 		generation:  app.index_generation
