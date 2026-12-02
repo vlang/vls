@@ -7042,7 +7042,12 @@ fn (mut app App) resolve_indexed_definition(uri string, position Position) ?Loca
 	start_byte := encoded_col_to_byte(line, start, app.position_encoding)
 	end_byte := encoded_col_to_byte(line, end, app.position_encoding)
 	if source_line_is_module_or_import_declaration(lines, position.line) {
-		return none
+		// An import-line name or a module declaration names the module: jump
+		// to the module's own `module X` line instead of the compiler.
+		return app.module_declaration_location(uri, content, symbol)
+	}
+	if module_decl := app.module_qualifier_declaration(uri, content, lines, symbol, position) {
+		return module_decl
 	}
 	if source_occurrence_is_attribute(lines, position.line, start_byte) {
 		return none
@@ -7101,6 +7106,113 @@ fn (mut app App) resolve_indexed_definition(uri string, position Position) ?Loca
 		''
 	}
 	return app.find_indexed_source_definition(os.dir(requesting_path), symbol, active_test_file_name, false, effective_module_name(content))
+}
+
+// module_declaration_location resolves a module name written on a `module` or
+// `import` line to the module's own `module X` declaration: the first source
+// file of the resolved module directory whose module name matches. A module
+// path's last segment is looked up there; dotted paths resolve relative to the
+// project root, the work directory, or the installed module folders.
+fn (mut app App) module_declaration_location(requesting_uri string, content string, module_name string) ?Location {
+	if module_name == '' {
+		return none
+	}
+	aliases := parse_import_aliases(content)
+	if module_name in aliases {
+		// A file-level declaration of the same name shadows the import, so
+		// the compiler decides what the name refers to. Content-based, like
+		// module_qualifier_declaration: the file may not be indexed yet.
+		if find_bare_declaration_line(content.split_into_lines(), module_name) >= 0 {
+			return none
+		}
+	}
+	sym := if module_name in aliases { aliases[module_name] } else { module_name }
+	leaf := sym.all_after_last('.')
+	if leaf == '' {
+		return none
+	}
+	dir := app.resolve_indexed_import_module_dir(sym, os.dir(uri_to_path(requesting_uri)))
+	return app.module_name_declaration_in(dir, leaf)
+}
+
+// module_qualifier_declaration resolves a bare module qualifier such as
+// `lib1` in `lib1.helper()`: a name the file imports, followed by a dot, and
+// not a local binding of the same name. This keeps qualifier jumps off the
+// compiler while resolving to the module's declaration, like import lines. It
+// runs before the dot-suffix guard below, which would otherwise defer every
+// qualifier followed by `.` to the compiler.
+fn (mut app App) module_qualifier_declaration(requesting_uri string, content string, lines []string, symbol string, position Position) ?Location {
+	line := lines[position.line]
+	start, end := find_word_bounds_at_col(line, position.char, app.position_encoding)
+	if start < 0 || end <= start {
+		return none
+	}
+	start_byte := encoded_col_to_byte(line, start, app.position_encoding)
+	end_byte := encoded_col_to_byte(line, end, app.position_encoding)
+	if end_byte >= line.len || line[end_byte] != `.` {
+		return none
+	}
+	if start_byte > 0 && line[start_byte - 1] == `.` {
+		return none
+	}
+	name := substr_by_char_bounds(line, start, end, app.position_encoding)
+	if name == '' || name != symbol || name !in parse_import_aliases(content) {
+		return none
+	}
+	if app.local_scope_bindings(content, position).any(it.name == name) {
+		return none
+	}
+	// A file-level declaration of the same name shadows the import
+	// (`fn util()` beside `import math as util`), so the compiler decides.
+	// This mirrors the dot-suffix deferral below, narrowed to the shadowed
+	// case so unshadowed qualifiers still resolve from the index.
+	if find_bare_declaration_line(lines, name) >= 0 {
+		return none
+	}
+	return app.module_declaration_location(requesting_uri, content, name)
+}
+
+// module_name_declaration_in finds the `module X` line inside `dir`'s own
+// files: the index stores one entry per file, so the first file whose recorded
+// module name is the leaf names the declaration to jump to.
+fn (mut app App) module_name_declaration_in(dir string, module_name string) ?Location {
+	if dir == '' || dir == '/' || !os.is_dir(dir) {
+		return none
+	}
+	app.ensure_dir_shallow_indexed(dir)
+	mut best := ?Location(none)
+	for uri in app.indexed_uris_in_dir(dir) {
+		entry := app.symbol_index[uri] or { continue }
+		if entry.module_name != module_name {
+			continue
+		}
+		text := app.index_source_for(uri) or { continue }
+		for i, raw in text.split_into_lines() {
+			code := raw.trim_left(' \t')
+			if code.starts_with('module ') && code[7..].trim_space() == module_name {
+				name_col := raw.index(module_name) or { continue }
+				loc := Location{
+					uri:   uri
+					range: LSPRange{
+						start: Position{
+							line: i
+							char: byte_to_encoded_col(raw, name_col, app.position_encoding)
+						}
+						end:   Position{
+							line: i
+							char: byte_to_encoded_col(raw, name_col + module_name.len, app.position_encoding)
+						}
+					}
+				}
+				if best == none
+					|| uri_to_path(uri) < uri_to_path((best or { loc }).uri) {
+					best = loc
+				}
+				break
+			}
+		}
+	}
+	return best
 }
 
 // find_bare_declaration_line is find_declaration_line for a name used alone, not

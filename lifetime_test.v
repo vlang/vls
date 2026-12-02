@@ -308,6 +308,47 @@ fn test_definition_in_file_without_module_declaration() {
 	assert location.range.start.line == 2
 }
 
+// test_module_qualifier_and_import_definition checks that definition jumps on
+// a module qualifier (`lib1` in `lib1.helper()`) and on an import-line name
+// resolve from the index to the module's `module X` line, without a compiler.
+fn test_module_qualifier_and_import_definition() {
+	dir := make_unique_temp_path('vls_modqual', '/')
+	os.mkdir_all(dir) or { panic(err) }
+	os.mkdir_all(os.join_path(dir, 'lib1')) or { panic(err) }
+	defer {
+		os.rmdir_all(dir) or {}
+	}
+	os.write_file(os.join_path(dir, 'lib1', 'lib1.v'), 'module lib1\n\npub fn helper1_0(x int) int {\n\treturn x\n}\n') or {
+		panic(err)
+	}
+	content := 'module main\n\nimport lib1\n\nfn main() {\n\tx := lib1.helper1_0(1)\n\tprintln(x)\n}\n'
+	path := os.join_path(dir, 'main.v')
+	os.write_file(path, content) or { panic(err) }
+	uri := path_to_uri(path)
+	mut app := &App{
+		open_files:               map[string]string{}
+		symbol_index:             map[string]IndexEntry{}
+		definition_cache:         map[string]DefinitionCache{}
+		ref_occurrences:          map[string]OccEntry{}
+		module_completions_cache: map[string]ModuleCompletionsCache{}
+		indexed_dir_walk_ms:      map[string]i64{}
+	}
+	app.reindex_uri(uri)
+	// `lib1` qualifier on the use line.
+	qual := app.resolve_indexed_definition(uri, Position{ line: 5, char: 6 }) or {
+		panic('module qualifier was not resolved from the index')
+	}
+	assert qual.uri.ends_with('lib1.v'), 'the qualifier jumps into the module'
+	assert qual.range.start.line == 0, 'the qualifier lands on the module line'
+	assert qual.range.start.char == 7, 'the qualifier lands on the module name'
+	// The name on the import line itself.
+	imp := app.resolve_indexed_definition(uri, Position{ line: 2, char: 8 }) or {
+		panic('the import-line name was not resolved from the index')
+	}
+	assert imp.uri.ends_with('lib1.v'), 'the import jumps into the module'
+	assert imp.range.start.line == 0, 'the import lands on the module line'
+}
+
 // test_definition_cache_invalidates_on_index_change checks that a decorated
 // definition lookup follows a moved declaration rather than a cached location.
 fn test_definition_cache_invalidates_on_index_change() {

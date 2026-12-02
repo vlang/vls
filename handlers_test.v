@@ -2139,6 +2139,8 @@ fn test_resolve_indexed_definition_preserves_grouped_import_through_block_commen
 		return
 	}
 
+	// The alias is shadowed by `fn util()` in the same file, so definition
+	// defers to the compiler even though the module itself is resolvable.
 	location := app.resolve_indexed_definition(uri, Position{
 		line: 6
 		char: alias_col + 2
