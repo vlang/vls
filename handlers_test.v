@@ -6188,6 +6188,17 @@ fn test_inlay_hint_stamp_changes_with_a_closed_file_on_disk_without_watchers() {
 	app.open_files[uri] = content
 	before := app.inlay_hint_stamp(uri, content)
 	must_write_file(other_file, "module main\n\nfn value() string {\n\treturn 'one'\n}\n")
+	// The disk fingerprint is memoized per generation with a short TTL, so a
+	// silent external edit may take up to disk_fingerprint_ttl_ms to move the
+	// stamp — inside the index's own unwatched refresh window.
+	assert app.inlay_hint_stamp(uri, content) == before
+	// A session mutation (any generation bump) plus an expired TTL refreshes
+	// it, and the new file state is visible.
+	app.index_generation++
+	root := app.generation_key(uri)
+	mut memo := app.disk_fingerprint_memo[root] or { panic('the disk memo was not stored') }
+	memo.at_ms -= disk_fingerprint_ttl_ms + 1
+	app.disk_fingerprint_memo[root] = memo
 	assert app.inlay_hint_stamp(uri, content) != before
 	app.watched_files_active = true
 	watched := app.inlay_hint_stamp(uri, content)

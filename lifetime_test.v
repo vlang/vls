@@ -430,7 +430,37 @@ fn test_member_candidate_accepts_index_agreement() {
 	assert decided or { false }, 'an agreeing member candidate is accepted'
 }
 
-// test_definition_cache_invalidates_on_index_change checks that a decorated
+// test_disk_fingerprint_memo_reuses_and_refreshes checks that the inlay-hint
+// disk stamp reuses its memo within a generation, and rebuilds it after a
+// mutation bumps the generation or the TTL expires.
+fn test_disk_fingerprint_memo_reuses_and_refreshes() {
+	dir := make_unique_temp_path('vls_diskfp', '/')
+	os.mkdir_all(dir) or { panic(err) }
+	defer {
+		os.rmdir_all(dir) or {}
+	}
+	os.write_file(os.join_path(dir, 'a.v'), 'module main\n\nfn alpha() {}\n') or { panic(err) }
+	mut app := &App{
+		disk_fingerprint_memo: map[string]DiskFingerprintMemo{}
+	}
+	first := app.project_disk_fingerprint(dir)
+	assert first != '', 'the fingerprint is built'
+	assert app.disk_fingerprint_memo[dir].generation == app.index_generation
+	// Same generation reuses the memo even with a new file on disk: only a
+	// mutation or the TTL may refresh it.
+	os.write_file(os.join_path(dir, 'b.v'), 'module main\n\nfn beta() {}\n') or { panic(err) }
+	assert app.project_disk_fingerprint(dir) == first, 'the memo is reused within a generation'
+	app.index_generation++
+	// Age the memo past its TTL as well: the TTL alone would also reuse it,
+	// which is its purpose for rapid successive requests.
+	mut aged := app.disk_fingerprint_memo[dir] or { panic('the memo was not stored') }
+	aged.at_ms -= disk_fingerprint_ttl_ms + 1
+	app.disk_fingerprint_memo[dir] = aged
+	second := app.project_disk_fingerprint(dir)
+	assert second != first, 'a new generation rebuilds the fingerprint'
+	assert second.contains('b.v'), 'the rebuilt fingerprint sees the new file'
+}
+
 // definition lookup follows a moved declaration rather than a cached location.
 fn test_definition_cache_invalidates_on_index_change() {
 	dir := make_unique_temp_path('vls_defcache', '/')

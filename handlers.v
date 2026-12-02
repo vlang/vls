@@ -8256,6 +8256,15 @@ fn (mut app App) project_disk_fingerprint(root string) string {
 		|| !os.is_dir(root) {
 		return ''
 	}
+	// Inlay hints stamp every request. A memo from the current generation is
+	// exact: every known mutation bumps it. Otherwise the TTL covers only
+	// silent external edits, inside the index's own unwatched refresh window.
+	if memo := app.disk_fingerprint_memo[root] {
+		if memo.generation == app.index_generation
+			|| time.now().unix_milli() - memo.at_ms < disk_fingerprint_ttl_ms {
+			return memo.fp
+		}
+	}
 	mut files := []string{}
 	mut complete := collect_v_files_bounded(root, project_disk_max_files, mut files)
 	files.sort()
@@ -8314,9 +8323,18 @@ fn (mut app App) project_disk_fingerprint(root string) string {
 	}
 	if !complete {
 		// A partial traversal cannot establish that the cached hints are current.
+		// It is not memoized either: the nano time below already defeats the
+		// cache, and a partial walk must not stand for a complete one later.
 		parts << 'incomplete:${time.now().unix_nano()}'
+		return parts.join('\n')
 	}
-	return parts.join('\n')
+	fp := parts.join('\n')
+	app.disk_fingerprint_memo[root] = DiskFingerprintMemo{
+		fp:         fp
+		at_ms:      time.now().unix_milli()
+		generation: app.index_generation
+	}
+	return fp
 }
 
 // project_disk_fingerprint is the standalone form for callers without a
