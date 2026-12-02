@@ -1777,12 +1777,18 @@ fn (mut app App) prepared_workspace_symbols() FuzzySymbolsCache {
 	uris.sort()
 	mut candidates := []WorkspaceSymbolCandidate{}
 	mut all := []WorkspaceSymbol{}
+	mut seen := map[string]bool{}
 	// Drop prepared keys of files the index no longer holds, so a deleted
 	// file cannot keep its trigram slices alive.
 	for key in app.fuzzy_uri_cache.keys() {
 		if key !in app.symbol_index {
 			app.fuzzy_uri_cache.delete(key)
 		}
+	}
+	// Pre-size so inserting thousands of entries does not repeatedly double
+	// the backing store (GC_alloc_large abort on big trees, Windows).
+	if app.fuzzy_uri_cache.len < uris.len {
+		app.fuzzy_uri_cache.reserve(u32(uris.len))
 	}
 	// Each URI's `all` list is already deduped when built, and a dedup key
 	// carries its URI, so two files can never produce the same key: merging
@@ -1798,18 +1804,17 @@ fn (mut app App) prepared_workspace_symbols() FuzzySymbolsCache {
 		}
 		mut uri_candidates := []WorkspaceSymbolCandidate{}
 		mut uri_all := []WorkspaceSymbol{}
-		mut uri_seen := map[string]bool{}
 		for sym in entry.doc_symbols {
-			add_prepared_symbol(mut uri_candidates, mut uri_all, mut uri_seen, sym.name, sym.kind, uri, sym.selection_range)
+			add_prepared_symbol(mut uri_candidates, mut uri_all, mut seen, sym.name, sym.kind, uri, sym.selection_range)
 			for child in sym.children {
-				add_prepared_symbol(mut uri_candidates, mut uri_all, mut uri_seen, '${sym.name}.${child.name}',
+				add_prepared_symbol(mut uri_candidates, mut uri_all, mut seen, '${sym.name}.${child.name}',
 					child.kind, uri, child.selection_range)
 			}
 		}
 		app.fuzzy_uri_cache[uri] = FuzzyUriSymbols{
 			fingerprint: entry.fingerprint
-			candidates:  uri_candidates.clone()
-			all:         uri_all.clone()
+			candidates:  uri_candidates
+			all:         uri_all
 		}
 		candidates << uri_candidates
 		all << uri_all

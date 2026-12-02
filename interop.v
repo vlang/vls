@@ -1044,7 +1044,7 @@ fn run_v_argv_cancellable(args []string, work_folder string, cancel ?&CancelFlag
 	// optional itself miscompiles (it calls a per-option wrapper that is
 	// never generated), while one over the plain pointer calls the method
 	// directly.
-	if flag := cancel {
+	if mut flag := cancel {
 		mut f := flag
 		return run_v_argv_cancelled(args, work_folder, fn [mut f] () bool {
 			return f.is_cancelled()
@@ -1062,7 +1062,7 @@ fn (app &App) line_info_cancel_fn() fn () bool {
 	// optional itself miscompiles (it calls a per-option wrapper that is
 	// never generated), while one over the plain pointer calls the method
 	// directly.
-	if flag := app.line_info_cancel {
+	if mut flag := app.line_info_cancel {
 		mut f := flag
 		return fn [mut f] () bool {
 			return f.is_cancelled()
