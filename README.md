@@ -1,9 +1,11 @@
 ## VLS - V Language Server
 
-Build with: `v .`
+Build with: `v -prod .` (or plain `v .` when `-prod` fails for your
+toolchain — the server still works, just slower).
 
 Or let the compiler install it for you: `v ls --install` (see `v help ls`
-for update and source-build options).
+for update and source-build options; the source build also tries `-prod`
+first and falls back the same way).
 
 Check the installed version with `vls --version` or `vls version`. Both print `VLS 0.0.3`
 and exit without starting the server. LSP `initialize` reports the same version in `serverInfo`.

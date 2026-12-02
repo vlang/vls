@@ -107,6 +107,11 @@ jobs:
           VLS_VLANG_V_REPO: ${{ github.workspace }}
         run: v -no-memory-limit -nocache -prod test vls/
 
+      # VLS runs for the whole editing session, so it ships as a production
+      # binary. When `-prod` fails for the toolchain at hand, fall back to a
+      # plain build instead of failing the job: a working server beats none.
       - name: Compile project
         timeout-minutes: 15
-        run: v -no-memory-limit -nocache vls/
+        # `||` needs a POSIX shell; the default Windows shell cannot parse it.
+        shell: bash
+        run: v -no-memory-limit -nocache -prod vls/ || v -no-memory-limit -nocache vls/
