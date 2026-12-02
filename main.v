@@ -123,6 +123,10 @@ mut:
 	cancelled_raw_ids                           map[string]bool          // String/raw request ids cancelled via $/cancelRequest
 	current_request_raw_id                      string                   // Raw JSON id of the request being processed (echoed verbatim)
 	position_encoding                           PositionEncoding = .utf16 // Negotiated LSP position encoding (default UTF-16)
+	v_compiler_exe                              string // Memoized compiler path; the env and PATH it derives from are session-stable
+	v_compiler_exe_cached                       bool
+	v_dir                                       string // Memoized V home directory (holds vlib)
+	v_dir_cached                                bool
 	symbol_index                                map[string]IndexEntry        // Persistent per-URI symbol index (see index.v)
 	active_source_files                         map[string]ActiveSourceFiles // Saved build-file selection per directory
 	indexed_dirs                                map[string]bool              // Project dirs already walked into the index
@@ -259,6 +263,30 @@ struct DiagCacheEntry {
 // find_v_dir resolves the V home directory, meaning the directory that holds `vlib`.
 fn find_v_dir() string {
 	return find_v_dir_from_exe(resolve_v_compiler_exe())
+}
+
+// v_compiler_exe returns the session's compiler path, resolved once. The
+// environment and PATH it derives from do not change mid-session, while the
+// uncached form searches PATH and stats wrappers on every call.
+fn (mut app App) v_compiler_exe() string {
+	if app.v_compiler_exe_cached {
+		return app.v_compiler_exe
+	}
+	app.v_compiler_exe = resolve_v_compiler_exe()
+	app.v_compiler_exe_cached = true
+	return app.v_compiler_exe
+}
+
+// v_dir returns the session's V home directory, resolved once. Request paths
+// call it dozens of times per completion and hover; the uncached form walks
+// up from the compiler executable on every call.
+fn (mut app App) v_dir() string {
+	if app.v_dir_cached {
+		return app.v_dir
+	}
+	app.v_dir = find_v_dir_from_exe(app.v_compiler_exe())
+	app.v_dir_cached = true
+	return app.v_dir
 }
 
 // find_v_dir_from_exe locates the directory holding `vlib` for a given compiler

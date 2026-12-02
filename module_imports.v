@@ -66,7 +66,7 @@ fn (mut app App) importable_modules_in_scope(own_dir string, root string, query 
 	// validate only matching modules without needing their full import graph.
 	prefix := if query != '' && own_dir == os.real_path(root)
 		&& !os.vmodules_paths().any(path_is_within(own_dir, os.real_path(it)))
-		&& !path_is_within(own_dir, os.real_path(os.join_path(find_v_dir(), 'vlib')))
+		&& !path_is_within(own_dir, os.real_path(os.join_path(app.v_dir(), 'vlib')))
 		&& declared_module_of_dir(own_dir) == 'main' {
 		query
 	} else {
@@ -121,7 +121,7 @@ fn (mut app App) cached_importable_modules(root string, queries ...string) []Imp
 // vlib_modules lists the modules of V's vlib. It is walked once, and again
 // after a watched file of vlib changes, as when working on V itself.
 fn (mut app App) vlib_modules(prefix string) []ImportableModule {
-	v_dir := find_v_dir()
+	v_dir := app.v_dir()
 	if v_dir == '' {
 		return []
 	}

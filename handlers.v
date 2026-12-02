@@ -3523,7 +3523,7 @@ fn (mut app App) receiver_type_scope(uri string, content string, receiver_type s
 	if normalized_type in builtin_receiver_types {
 		// `fn (n int) str()` and friends are declared in vlib/builtin, not in
 		// the requesting module.
-		return os.join_path(find_v_dir(), 'vlib', 'builtin'), normalized_type, true, 'builtin'
+		return os.join_path(app.v_dir(), 'vlib', 'builtin'), normalized_type, true, 'builtin'
 	}
 	if normalized_type.contains('.') {
 		qualifier := normalized_type.all_before_last('.')
@@ -3561,7 +3561,7 @@ fn (mut app App) indexed_method_symbols(uri string, content string, receiver_typ
 	// every map on `map`.
 	owner := builtin_composite_owner(receiver_type)
 	if owner != '' {
-		dir = os.join_path(find_v_dir(), 'vlib', 'builtin')
+		dir = os.join_path(app.v_dir(), 'vlib', 'builtin')
 		type_name = owner
 		require_public = true
 		expected_module = 'builtin'
@@ -7509,7 +7509,7 @@ fn (mut app App) find_doc_comment_for_symbol(symbol string, current_lines []stri
 		}
 		// A qualified stdlib symbol is likewise constrained to its imported
 		// module. Do not fall through to builtin or another imported module.
-		module_dir := os.join_path(find_v_dir(), 'vlib', rel)
+		module_dir := os.join_path(app.v_dir(), 'vlib', rel)
 		if os.is_dir(module_dir) {
 			return app.search_doc_in_vlib_dir_cached(module_dir, symbol)
 		}
@@ -7522,7 +7522,7 @@ fn (mut app App) find_doc_comment_for_symbol(symbol string, current_lines []stri
 	}
 
 	// 4. vlib/builtin/ — always search for built-in symbols
-	builtin_dir := os.join_path(find_v_dir(), 'vlib', 'builtin')
+	builtin_dir := os.join_path(app.v_dir(), 'vlib', 'builtin')
 	if os.is_dir(builtin_dir) {
 		doc := app.search_doc_in_vlib_dir_cached(builtin_dir, symbol)
 		if doc != '' {
@@ -7535,7 +7535,7 @@ fn (mut app App) find_doc_comment_for_symbol(symbol string, current_lines []stri
 	for module_path in parse_imports(current_content) {
 		// Convert 'v.util' → 'v/util', 'os' → 'os'
 		module_rel := module_path.replace('.', os.path_separator)
-		module_dir := os.join_path(find_v_dir(), 'vlib', module_rel)
+		module_dir := os.join_path(app.v_dir(), 'vlib', module_rel)
 		if !os.is_dir(module_dir) {
 			continue
 		}
@@ -8479,7 +8479,7 @@ fn (mut app App) merge_vlib_module_fns(mod string, mut index map[string]string) 
 	if mod !in app.vlib_fn_cache {
 		mut built := map[string]string{}
 		mod_path := mod.replace('.', '/')
-		vlib_mod_dir := os.join_path(find_v_dir(), 'vlib', mod_path)
+		vlib_mod_dir := os.join_path(app.v_dir(), 'vlib', mod_path)
 		if os.is_dir(vlib_mod_dir) {
 			mut vfiles := []string{}
 			for vf in os.walk_ext(vlib_mod_dir, '.v') {
@@ -9758,7 +9758,7 @@ fn (mut app App) with_builtin_calls(items []Detail) []Detail {
 // the declarations that a flag can leave out too, as `@[if !noprintln ?]` does
 // println: without the flag, that one is what a program calls.
 fn (mut app App) builtin_call_items() map[string]Detail {
-	dir := os.join_path(find_v_dir(), 'vlib', 'builtin')
+	dir := os.join_path(app.v_dir(), 'vlib', 'builtin')
 	if dir !in app.builtin_calls_cache {
 		mut items := map[string]Detail{}
 		mut files := os.ls(dir) or { []string{} }
@@ -10189,7 +10189,7 @@ fn (mut app App) log_effective_config(roots []string) {
 // are immutable for a session, so starting this before the first hover keeps
 // that request off the request thread's critical path.
 fn (mut app App) start_vlib_doc_warm() {
-	builtin_dir := os.join_path(find_v_dir(), 'vlib', 'builtin')
+	builtin_dir := os.join_path(app.v_dir(), 'vlib', 'builtin')
 	if builtin_dir == '' || !os.is_dir(builtin_dir) || app.vlib_doc_warm_result != none {
 		return
 	}
