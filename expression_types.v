@@ -442,7 +442,7 @@ fn (mut app App) type_declaration(uri string, content string, typ string) TypeDe
 	if dir == '' || name == '' || expected_module == '' || !os.is_dir(dir) {
 		return TypeDeclaration{}
 	}
-	app.ensure_dir_shallow_indexed(dir)
+	app.ensure_dir_shallow_indexed(dir, ShallowIndexFilter{ symbol: name })
 	lex_dir := lexical_index_path(dir)
 	normalized_dir := normalized_index_path(dir)
 	for open_uri, _ in app.open_files {
@@ -1419,6 +1419,15 @@ fn (mut app App) postfix_type(uri string, content string, typ string, text strin
 		return '', text
 	}
 	if !after.starts_with('(') {
+		// Field chains only need the struct index. Building the whole member
+		// list for every selector also reads unrelated method declarations.
+		receiver := member_receiver_type(typ)
+		if is_type_name(receiver.all_before('[')) {
+			fields := app.indexed_struct_field_completions(uri, content, receiver)
+			if field_type := fields.field_types[name] {
+				return type_modifiers(fields.field_declared_types[name] or { '' }) + field_type, after
+			}
+		}
 		// A method named without a call is a function value.
 		if method := app.method_value_type(uri, content, typ, name) {
 			return method, after
@@ -1435,6 +1444,14 @@ fn (mut app App) postfix_type(uri string, content string, typ string, text strin
 		// `map` returns an array of whatever its callback returns.
 		result := app.callback_result_type(uri, content, elem, after[1..close], position)
 		return if result == '' { '' } else { '[]${result}' }, after[close + 1..]
+	}
+	// A named type's method can be read directly. Builtin collection methods
+	// also need their concrete element or key type substituted.
+	if is_type_name(receiver.all_before('[')) {
+		methods := app.indexed_method_symbols(uri, content, receiver, name)
+		if !methods.use_compiler && methods.locations.len == 1 && methods.items.len == 1 {
+			return qualify_member_type(signature_return_type(methods.items[0].detail), receiver), after[close + 1..]
+		}
 	}
 	return app.member_type(uri, content, typ, name), after[close + 1..]
 }

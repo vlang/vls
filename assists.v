@@ -402,8 +402,7 @@ fn (mut app App) struct_declared_fields(uri string, content string, type_name st
 			if symbol.kind != sym_kind_struct || normalize_receiver_type(symbol.name) != short_name {
 				continue
 			}
-			if symbol.range.start.line >= 0 && symbol.range.start.line < entry.conditional_lines.len
-				&& entry.conditional_lines[symbol.range.start.line] {
+			if entry.condition_at(symbol.range.start.line) != .none {
 				continue
 			}
 			if require_public && !source_declaration_is_public(indexed_uri, symbol, app) {

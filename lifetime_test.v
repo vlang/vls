@@ -313,8 +313,8 @@ fn test_lifetime_across_line_break() {
 // breakout.v case: V defaults such a file to `main`, and the index must use
 // that name or every definition falls through to a full compiler check.
 fn test_definition_in_file_without_module_declaration() {
-	assert effective_module_name('fn main() {}') == 'main'
-	assert effective_module_name('module probe\nfn main() {}') == 'probe'
+	assert indexed_module_name('fn main() {}') == 'main'
+	assert indexed_module_name('module probe\nfn main() {}') == 'probe'
 
 	dir := make_unique_temp_path('vls_nomodule', '/')
 	os.mkdir_all(dir) or { panic(err) }
@@ -553,14 +553,14 @@ fn test_definition_cache_invalidates_on_index_change() {
 		definition_cache: map[string]DefinitionCache{}
 	}
 	app.reindex_uri(uri)
-	first := app.find_indexed_source_definition(dir, 'helper', '', false, 'probe') or {
+	first := app.find_indexed_source_definition(dir, 'helper', '', false, 'probe').location or {
 		panic('declaration was not found')
 	}
 	assert first.range.start.line == 2
 
 	os.write_file(file_path, 'module probe\n\n\n\nfn helper() {}\n') or { panic(err) }
 	app.reindex_uri(uri)
-	second := app.find_indexed_source_definition(dir, 'helper', '', false, 'probe') or {
+	second := app.find_indexed_source_definition(dir, 'helper', '', false, 'probe').location or {
 		panic('declaration was not found after edit')
 	}
 	assert second.range.start.line == 4, 'a stale definition location was returned'
