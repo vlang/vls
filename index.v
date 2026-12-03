@@ -1745,14 +1745,21 @@ fn (mut app App) query_workspace_symbols(query string) []WorkspaceSymbol {
 	nq := fuzzy_normalize(query)
 	use_fuzzy_recall := nq.len >= 3
 	query_tris := fuzzy_trigrams(nq)
-	mut ranked := []FuzzyRankedSymbol{}
+	// Pre-size the ranking buffer: a broad query over a large workspace scores
+	// every candidate, and growing by doubling fragments the Windows GC heap.
+	mut ranked := []FuzzyRankedSymbol{cap: if prepared.candidates.len > 0 {
+		prepared.candidates.len
+	} else {
+		16
+	}}
 	for c in prepared.candidates {
 		fuzzy_rank_prepared(mut ranked, c.name, c.normalized, c.trigrams, c.uri, c.kind, c.sel, q, nq,
 			query_tris, use_fuzzy_recall)
 	}
 	ranked.sort_with_compare(fuzzy_rank_compare)
-	mut results := []WorkspaceSymbol{}
+	mut results := []WorkspaceSymbol{cap: workspace_symbol_budget}
 	mut seen := map[string]bool{}
+	seen.reserve(u32(workspace_symbol_budget * 2))
 	for r in ranked {
 		if results.len >= workspace_symbol_budget {
 			break
@@ -1775,9 +1782,23 @@ fn (mut app App) prepared_workspace_symbols() FuzzySymbolsCache {
 	}
 	mut uris := app.symbol_index.keys()
 	uris.sort()
-	mut candidates := []WorkspaceSymbolCandidate{}
-	mut all := []WorkspaceSymbol{}
+	// Count symbols first so the flat lists are allocated once. Growing them
+	// by repeated doubling fragments the Windows GC heap and aborts large
+	// workspaces with `GC_alloc_large`.
+	mut total_syms := 0
+	for uri in uris {
+		entry := app.symbol_index[uri] or { continue }
+		total_syms += entry.doc_symbols.len
+		for sym in entry.doc_symbols {
+			total_syms += sym.children.len
+		}
+	}
+	mut candidates := []WorkspaceSymbolCandidate{cap: if total_syms > 0 { total_syms } else { 16 }}
+	mut all := []WorkspaceSymbol{cap: if total_syms > 0 { total_syms } else { 16 }}
 	mut seen := map[string]bool{}
+	if total_syms > 0 {
+		seen.reserve(u32(total_syms * 2))
+	}
 	// Drop prepared keys of files the index no longer holds, so a deleted
 	// file cannot keep its trigram slices alive.
 	for key in app.fuzzy_uri_cache.keys() {

@@ -143,6 +143,39 @@ fn test_multiword_string_is_not_a_lifetime() {
 	assert !masked.contains('hello world'), 'the whole string must be masked'
 }
 
+// test_long_word_after_bracket_is_not_a_lifetime is the P1 follow-up: after
+// `[` or `,` only a single-letter `'a` is a lifetime. A longer `'target`
+// there is array-string text (`['target value']`), even when no closing
+// quote is visible on the scanned fragment. `&'a T` keeps any length because
+// `&` unambiguously introduces a type.
+fn test_long_word_after_bracket_is_not_a_lifetime() {
+	source := "items := ['target value']"
+	name, end := lifetime_at(source, 11, int(`[`))
+	assert name == '' && end == 11, 'array string misread as lifetime'
+
+	after_comma := "f(['a', 'target value'])"
+	mut found_target := false
+	for i, c in after_comma {
+		if c == `'` {
+			n, e := lifetime_at(after_comma, i, previous_nonspace_byte(after_comma, i))
+			if e > i && n == 'target' {
+				found_target = true
+			}
+		}
+	}
+	assert !found_target, 'comma string misread as lifetime'
+
+	occ := extract_identifier_occurrences(source, .utf8)
+	assert 'target' !in occ, 'string word must not be indexed'
+	assert 'value' !in occ, 'string word must not be indexed'
+
+	// Single-letter lifetimes after `[`/`,` still work.
+	n1, e1 := lifetime_at("['a, 'b]", 1, int(`[`))
+	assert n1 == 'a' && e1 == 3
+	n2, e2 := lifetime_at("['a, 'b]", 5, int(`,`))
+	assert n2 == 'b' && e2 == 7
+}
+
 // test_lifetime_after_optional_and_result_prefix covers `?'a T` and `!'a T`.
 fn test_lifetime_after_optional_and_result_prefix() {
 	typ, _ := type_at("?'a MultiBuffer", 0)
@@ -564,8 +597,9 @@ fn test_module_completions_cache_invalidates_on_index_change() {
 
 // test_module_completions_refresh_without_watchers checks that a cached
 // completion list does not hide a sibling file created on disk when the client
-// has no file watchers. A cache hit must still take the throttled directory
-// refresh once its interval has elapsed.
+// has no file watchers. The directory is walked before the cache is consulted,
+// so a new sibling is found even within the watcherless throttle: unknown URIs
+// are always indexed, while the throttle only skips re-reads of unchanged files.
 fn test_module_completions_refresh_without_watchers() {
 	dir := make_unique_temp_path('vls_modcomp_nowatch', '/')
 	os.mkdir_all(dir) or { panic(err) }
@@ -585,13 +619,15 @@ fn test_module_completions_refresh_without_watchers() {
 	first := app.collect_module_completions(uri, dir)
 	assert first.items.any(it.label == 'helper_a')
 
-	// No watcher event bumps the index generation; only the refresh interval
-	// can make this new sibling visible.
+	// No watcher event bumps the index generation; the pre-cache walk must
+	// still discover the sibling, even without forcing the throttle to expire.
 	sibling := os.join_path(dir, 'sibling.v')
 	os.write_file(sibling, 'module probe\n\nfn helper_sibling() {}\n') or { panic(err) }
-	app.indexed_dir_walk_ms[dir] = 0
 	second := app.collect_module_completions(uri, dir)
 	assert second.items.any(it.label == 'helper_sibling'), 'a new sibling must be found without watchers'
+	// A second immediate call is a true cache hit and keeps the sibling.
+	third := app.collect_module_completions(uri, dir)
+	assert third.items.any(it.label == 'helper_sibling'), 'a cache hit must keep the sibling'
 }
 
 // test_vlib_doc_index_takes_warm_result proves the prebuilt index from the

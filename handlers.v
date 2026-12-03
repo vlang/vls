@@ -9578,20 +9578,16 @@ fn (mut app App) collect_module_completions(current_file_uri string, working_dir
 	} else {
 		''
 	}
-	// A valid merged list means no indexed file changed since it was built.
-	// Watcher events bump the generation, so the walk can be skipped. A client
-	// without registered watchers has no such signal: edits to closed sibling
-	// files only arrive through the throttled refresh inside the shallow walk,
-	// so keep that refresh on cache hits for those clients.
 	normalized_working_dir := normalized_index_path(working_dir)
 	cache_key := '${normalized_working_dir}\x00${current_module}\x00${active_test_name}'
-	if cached := app.module_completions_cache[cache_key] {
-		if cached.generation == app.index_generation {
-			if app.watched_files_active || !app.index_dir_needs_refresh(working_dir) {
-				return cached.result
-			}
-		}
-	}
+	// Refresh the directory before consulting the cache. The shallow walk
+	// discovers files created since the last walk even when the generation is
+	// unchanged (new files do not bump it until walked) and even within the
+	// watcherless throttle: unknown URIs are always indexed, while the
+	// throttle only skips re-reading unchanged siblings and reconciling
+	// deletions. Checking the cache first would keep serving a stale merged
+	// list until some other request happened to walk. The walk itself is one
+	// `ls` plus fingerprint checks; only the merged-list rebuild is cached.
 	working_prefix := if normalized_working_dir.ends_with('/') {
 		normalized_working_dir
 	} else {
@@ -9609,6 +9605,11 @@ fn (mut app App) collect_module_completions(current_file_uri string, working_dir
 		app.reindex_uri(open_uri)
 	}
 	app.ensure_dir_shallow_indexed(working_dir)
+	if cached := app.module_completions_cache[cache_key] {
+		if cached.generation == app.index_generation {
+			return cached.result
+		}
+	}
 	active_names := app.active_indexed_source_file_names(working_dir, active_test_name)
 	normalized_dir := normalized_index_path(working_dir)
 	lex_dir := lexical_index_path(working_dir)

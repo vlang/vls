@@ -48,6 +48,15 @@ fn lifetime_at(text string, i int, prev_nonspace int) (string, int) {
 		if j < text.len && text[j] !in [` `, `\t`, `,`, `]`, `)`] {
 			return '', i
 		}
+		// `[` and `,` also open array literals, so a multi-character `'name`
+		// there is a string (`['target value']`), never a lifetime. Generic
+		// lifetime lists use single-letter names (`['a, 'b]`); `&'a T` and
+		// its `?`/`!`/`(` siblings unambiguously introduce a type, so they
+		// keep any length. This is the primary string guard: the closing-quote
+		// lookahead below is only defence in depth.
+		if (prev_nonspace == int(`[`) || prev_nonspace == int(`,`)) && name.len > 1 {
+			return '', i
+		}
 		// A later apostrophe that closes a string makes this one a string
 		// opener: `['hello world']` must not consume `hello` as a lifetime.
 		// A `'` followed by an identifier starts another lifetime instead,
