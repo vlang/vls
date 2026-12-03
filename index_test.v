@@ -870,6 +870,42 @@ fn test_extract_identifier_occurrences_skips_multiline_strings() {
 	assert occ['text'].len == 2
 }
 
+// test_extract_identifier_occurrences_tracks_multiline_generic_lifetimes
+// covers the review finding: the scanner passes only the current line to
+// lifetime_at, so a `'a` opening a continuation line must fall back to the
+// previous line's trailing delimiter (`[` or `,`) instead of reading the
+// apostrophe as a string opener that would hide the declaration.
+fn test_extract_identifier_occurrences_tracks_multiline_generic_lifetimes() {
+	content := "module main\n\nfn read[\n\t'a,\n\t'b,\n\tT\n](x T) T {\n\treturn x\n}\n"
+	occ := extract_identifier_occurrences(content, .utf8)
+	assert occ['a'].len == 1, 'a lifetime on a continuation line must be indexed'
+	assert occ['a'][0].line == 3
+	assert occ['b'].len == 1
+	assert occ['b'][0].line == 4
+	assert occ['read'].len == 1
+	assert occ['x'].len == 2
+
+	// A multi-word string on a continuation line is still a string, even
+	// with a `[` trailer: only single-letter names are lifetimes there.
+	strings := "module main\n\nfn main() {\n\titems := [\n\t\t'hello',\n\t\t'world',\n\t]\n\tprintln(items)\n}\n"
+	str_occ := extract_identifier_occurrences(strings, .utf8)
+	assert 'hello' !in str_occ && 'world' !in str_occ, 'continuation-line strings must not be indexed'
+	assert str_occ['items'].len == 2
+}
+
+// test_extract_identifier_occurrences_skips_call_argument_strings checks
+// single-quoted call arguments after `(` and `,`: the immediate closing
+// quote marks them as strings, so neither a phantom lifetime nor a masked
+// rest-of-line may appear in the reference index.
+fn test_extract_identifier_occurrences_skips_call_argument_strings() {
+	content := "module main\n\nfn main() {\n\tf('a', 'b')\n\tprintln('done')\n}\n"
+	occ := extract_identifier_occurrences(content, .utf8)
+	assert 'a' !in occ && 'b' !in occ, 'call argument strings must not be lifetimes'
+	assert occ['f'].len == 1
+	assert occ['println'].len == 1
+	assert 'done' !in occ, 'string contents must not be indexed'
+}
+
 fn test_extract_identifier_occurrences_skips_rune_literals() {
 	content := 'fn f() {}\nfn main() {\n\tch := `f`\n\tprintln(ch)\n}\n'
 	occ := extract_identifier_occurrences(content, .utf16)

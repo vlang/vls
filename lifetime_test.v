@@ -630,6 +630,43 @@ fn test_module_completions_refresh_without_watchers() {
 	assert third.items.any(it.label == 'helper_sibling'), 'a cache hit must keep the sibling'
 }
 
+// test_module_completions_drop_deleted_siblings_without_watchers covers the
+// review finding: with no file-watcher events, deleting an unopened sibling
+// must still drop its completions. Creations are discovered by every walk,
+// but deletions were only reconciled on the throttled refresh, so a removed
+// file kept contributing until the interval expired. The reconcile now runs
+// on every watcherless walk, which also bumps the generation and invalidates
+// the cached merged list.
+fn test_module_completions_drop_deleted_siblings_without_watchers() {
+	dir := make_unique_temp_path('vls_modcomp_nodelete', '/')
+	os.mkdir_all(dir) or { panic(err) }
+	defer {
+		os.rmdir_all(dir) or {}
+	}
+	other_path := os.join_path(dir, 'other.v')
+	os.write_file(other_path, 'module probe\n\nfn helper_a() {}\n') or { panic(err) }
+	gone_path := os.join_path(dir, 'gone.v')
+	os.write_file(gone_path, 'module probe\n\nfn helper_gone() {}\n') or { panic(err) }
+	uri := path_to_uri(other_path)
+	mut app := &App{
+		open_files:               map[string]string{}
+		symbol_index:             map[string]IndexEntry{}
+		module_completions_cache: map[string]ModuleCompletionsCache{}
+		indexed_dir_walk_ms:      map[string]i64{}
+		watched_files_active:     false
+	}
+	first := app.collect_module_completions(uri, dir)
+	assert first.items.any(it.label == 'helper_a')
+	assert first.items.any(it.label == 'helper_gone')
+
+	// No watcher event, no explicit reindex: removing the file from disk must
+	// still retire its completions on the next completion-only request.
+	os.rm(gone_path) or { panic(err) }
+	second := app.collect_module_completions(uri, dir)
+	assert second.items.any(it.label == 'helper_a')
+	assert !second.items.any(it.label == 'helper_gone'), 'a deleted sibling must not contribute completions'
+}
+
 // test_vlib_doc_index_takes_warm_result proves the prebuilt index from the
 // initialize worker is adopted instead of walking the directory again.
 fn test_vlib_doc_index_takes_warm_result() {

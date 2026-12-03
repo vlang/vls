@@ -111,6 +111,20 @@ fn previous_nonspace_byte(text string, i int) int {
 	return 0
 }
 
+// line_trailer_byte returns the last code byte of `line` for cross-line
+// lifetime context: a trailing `//` comment is stripped, and a blank or
+// comment-only line yields -1 so callers keep the previous trailer. Scanners
+// that walk one line at a time use it to preserve the delimiter (`[`, `,`,
+// …) a multiline generic list leaves at the end of the previous line, so a
+// `'a` opening the next line is still recognised as a lifetime.
+fn line_trailer_byte(line string) int {
+	stripped := line.all_before('//').trim_space()
+	if stripped == '' {
+		return -1
+	}
+	return int(stripped[stripped.len - 1])
+}
+
 // leading_lifetime recognises a lifetime at the very start of a fragment.
 // Callers have already established that the fragment is a type, so no further
 // context is needed. `^` is only a lifetime here, never the XOR operator.

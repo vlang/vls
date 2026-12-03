@@ -4526,6 +4526,7 @@ mut:
 	quote               u8
 	raw_string          bool
 	interpolations      []ImportInterpolationState
+	prev_trailer        int
 }
 
 fn source_line_import_code(line string, mut state ImportScanState) string {
@@ -4601,8 +4602,14 @@ fn source_line_import_code(line string, mut state ImportScanState) string {
 			continue
 		}
 		// Keep lifetime annotations visible; they are type syntax, not strings.
+		// Only the current line is scanned, so a `'` opening a continuation
+		// line falls back to the previous line's trailing delimiter.
 		if line[col] == `'` {
-			_, life_end := lifetime_at(line, col, previous_nonspace_byte(line, col))
+			mut prev_nonspace := previous_nonspace_byte(line, col)
+			if prev_nonspace == 0 {
+				prev_nonspace = state.prev_trailer
+			}
+			_, life_end := lifetime_at(line, col, prev_nonspace)
 			if life_end > col {
 				for k in col .. life_end {
 					code << line[k]
@@ -4628,6 +4635,10 @@ fn source_line_import_code(line string, mut state ImportScanState) string {
 		}
 		code << line[col]
 		col++
+	}
+	trailer := line_trailer_byte(line)
+	if trailer >= 0 {
+		state.prev_trailer = trailer
 	}
 	return code.bytestr()
 }
@@ -9679,11 +9690,12 @@ fn (mut app App) collect_module_completions(current_file_uri string, working_dir
 	// Refresh the directory before consulting the cache. The shallow walk
 	// discovers files created since the last walk even when the generation is
 	// unchanged (new files do not bump it until walked) and even within the
-	// watcherless throttle: unknown URIs are always indexed, while the
-	// throttle only skips re-reading unchanged siblings and reconciling
-	// deletions. Checking the cache first would keep serving a stale merged
-	// list until some other request happened to walk. The walk itself is one
-	// `ls` plus fingerprint checks; only the merged-list rebuild is cached.
+	// watcherless throttle: unknown URIs are always indexed, and without file
+	// watchers deletions are reconciled on every walk, so only re-reads of
+	// unchanged files wait for the throttle. Checking the cache first would
+	// keep serving a stale merged list until some other request happened to
+	// walk. The walk itself is one `ls` plus fingerprint checks; only the
+	// merged-list rebuild is cached.
 	working_prefix := if normalized_working_dir.ends_with('/') {
 		normalized_working_dir
 	} else {

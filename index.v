@@ -182,6 +182,7 @@ mut:
 	quote               u8
 	raw_string          bool
 	interpolations      []OccurrenceInterpolationState
+	prev_trailer        int
 }
 
 fn add_identifier_occurrence(line_text string, line_idx int, start int, end int, enc PositionEncoding, mut occ map[string][]TokenOccurrence) {
@@ -270,9 +271,16 @@ fn scan_code_identifier_occurrences(line_text string, line_idx int, start int, e
 			continue
 		}
 		// A lifetime name is an identifier occurrence: rename and references
-		// must see it, while the marker itself is not a string quote.
+		// must see it, while the marker itself is not a string quote. Only the
+		// current line is scanned, so a `'` opening a continuation line falls
+		// back to the previous line's trailing delimiter (`[` or `,` of a
+		// multiline generic list) instead of looking like a string opener.
 		if c == `'` {
-			_, life_end := lifetime_at(line_text, col, previous_nonspace_byte(line_text, col))
+			mut prev_nonspace := previous_nonspace_byte(line_text, col)
+			if prev_nonspace == 0 {
+				prev_nonspace = state.prev_trailer
+			}
+			_, life_end := lifetime_at(line_text, col, prev_nonspace)
 			if life_end > col {
 				add_identifier_occurrence(line_text, line_idx, col + 1, life_end, enc, mut occ)
 				col = life_end
@@ -328,6 +336,10 @@ fn extract_identifier_occurrences(content string, enc PositionEncoding) map[stri
 	mut state := OccurrenceScanState{}
 	for line_idx, line_text in content.split_into_lines() {
 		scan_code_identifier_occurrences(line_text, line_idx, 0, enc, mut state, mut occ)
+		trailer := line_trailer_byte(line_text)
+		if trailer >= 0 {
+			state.prev_trailer = trailer
+		}
 	}
 	return occ
 }
@@ -1012,9 +1024,14 @@ fn (mut app App) ensure_dir_shallow_indexed(dir string, filters ...ShallowIndexF
 		}
 		app.reindex_uri(uri, filter.symbol)
 	}
-	if refresh && scan_complete {
+	if (refresh || !app.watched_files_active) && scan_complete {
 		// Reconcile deletions: drop non-open entries for files that were directly
-		// in `dir` (shallow, not recursive) but the walk no longer found.
+		// in `dir` (shallow, not recursive) but the walk no longer found. When
+		// no client file watchers are active there is no delete notification,
+		// so without this a removed sibling would linger until the next
+		// throttled refresh and keep contributing completions past its
+		// deletion. Creation needs no such help: unknown URIs are indexed on
+		// every walk regardless of the throttle.
 		dir_norm := dir.replace('\\', '/').trim_right('/')
 		for uri in app.symbol_index.keys() {
 			if uri in app.open_files || uri in present {
