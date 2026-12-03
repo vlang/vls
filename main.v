@@ -182,12 +182,17 @@ mut:
 }
 
 struct JsonError {
-	path    string
-	message string
-	line_nr int
-	col     int
-	len     int
-	level   string // 'error', 'warning', 'notice', or '' — populated by the V compiler
+	path            string
+	message         string
+	line_nr         int
+	col             int
+	len             int
+	level           string // 'error', 'warning', 'notice', or '' — populated by the V compiler
+	error_code      string // stable agent diagnostic code, when available
+	doc_url         string // documentation link, when available
+	context_snippet string
+	explanation     string
+	suggested_fix   string
 }
 
 struct JsonVarAC {
@@ -2081,13 +2086,30 @@ fn v_error_to_lsp_diagnostic(e JsonError) LSPDiagnostic {
 	// default to Error
 
 	code, tags := derive_diagnostic_code_and_tags(e.message)
+	agent_code := if e.error_code != '' {
+		e.error_code
+	} else {
+		agent_error_code_for_message(e.message)
+	}
+	diagnostic_code := if agent_code != '' { agent_code } else { code or { '' } }
+	mut diagnostic_code_opt := ?string(none)
+	if diagnostic_code != '' {
+		diagnostic_code_opt = diagnostic_code
+	}
+	mut code_description_opt := ?CodeDescription(none)
+	if e.doc_url != '' {
+		code_description_opt = CodeDescription{ href: e.doc_url }
+	} else if agent_code != '' {
+		code_description_opt = CodeDescription{ href: agent_doc_url(agent_code) }
+	}
 	return LSPDiagnostic{
-		message:  e.message
-		severity: severity
-		source:   'vlang'
-		code:     code
-		tags:     tags
-		range:    LSPRange{
+		message:          e.message
+		severity:         severity
+		source:           'vlang'
+		code:             diagnostic_code_opt
+		code_description: code_description_opt
+		tags:             tags
+		range:            LSPRange{
 			start: Position{
 				line: start_line
 				char: start_char
@@ -2098,6 +2120,42 @@ fn v_error_to_lsp_diagnostic(e JsonError) LSPDiagnostic {
 			}
 		}
 	}
+}
+
+// agent_error_code_for_message maps a V compiler diagnostic message to the stable
+// agent diagnostic code used by the compiler's `-agent-errors` output.
+fn agent_error_code_for_message(message string) string {
+	low := message.to_lower()
+	if low.contains('undefined variable') {
+		return 'E_CHECK_UNDEFINED_VAR'
+	}
+	if low.contains('undefined function') || low.contains('undefined ident') {
+		return 'E_CHECK_UNDEFINED_IDENT'
+	}
+	if low.contains('unknown type') {
+		return 'E_CHECK_UNKNOWN_TYPE'
+	}
+	if low.contains('mismatched types') || low.contains('cannot use') {
+		return 'E_CHECK_TYPE_MISMATCH'
+	}
+	if low.contains('expected') && low.contains('type') {
+		return 'E_PARSER_EXPECTED_TYPE'
+	}
+	if low.contains('expected') {
+		return 'E_PARSER_EXPECTED'
+	}
+	if low.contains('unused') {
+		return 'E_CHECK_UNUSED'
+	}
+	return ''
+}
+
+// agent_doc_url returns the SKILL.md anchor for a stable agent diagnostic code.
+fn agent_doc_url(code string) string {
+	if code == '' {
+		return ''
+	}
+	return 'https://github.com/vlang/v/blob/master/SKILL.md#${code}'
 }
 
 // derive_diagnostic_code_and_tags maps a V compiler error message to an optional
