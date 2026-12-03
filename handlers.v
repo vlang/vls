@@ -3214,7 +3214,7 @@ fn (mut app App) module_function_return_type_raw(uri string, content string, fn_
 	}
 	app.ensure_dir_shallow_indexed(dir)
 	normalized_dir := normalized_index_path(dir)
-	module_name := get_module_name(content)
+	module_name := indexed_module_name(content)
 	mut indexed_uris := app.symbol_index.keys()
 	indexed_uris.sort()
 	for indexed_uri in indexed_uris {
@@ -3523,7 +3523,7 @@ fn (mut app App) receiver_type_scope(uri string, content string, receiver_type s
 		dir := app.resolve_indexed_import_module_dir(module_path, os.dir(uri_to_path(uri)))
 		return dir, type_name, true, module_path.all_after_last('.')
 	}
-	return os.dir(uri_to_path(uri)), normalized_type, false, get_module_name(content)
+	return os.dir(uri_to_path(uri)), normalized_type, false, indexed_module_name(content)
 }
 
 // builtin_composite_owner is `array` for an array type, `[]int`, and `map` for a
@@ -3558,10 +3558,10 @@ fn (mut app App) indexed_method_symbols(uri string, content string, receiver_typ
 	if dir == '' || type_name == '' || expected_module == '' || !os.is_dir(dir) {
 		return IndexedMethodSymbolResult{}
 	}
-	app.ensure_dir_shallow_indexed(dir)
 	normalized_dir := normalized_index_path(dir)
+	lex_dir := lexical_index_path(dir)
 	for open_uri, _ in app.open_files {
-		if normalized_index_path(os.dir(uri_to_path(open_uri))) == normalized_dir {
+		if same_index_dir(os.dir(uri_to_path(open_uri)), lex_dir, normalized_dir) {
 			app.reindex_uri(open_uri)
 		}
 	}
@@ -3572,6 +3572,10 @@ fn (mut app App) indexed_method_symbols(uri string, content string, receiver_typ
 		''
 	}
 	active_names := app.active_indexed_source_file_names(dir, active_test_name)
+	app.ensure_dir_shallow_indexed(dir, ShallowIndexFilter{
+		symbol:       method_name
+		active_files: active_names
+	})
 	mut matches := []Location{}
 	mut items := []Detail{}
 	mut has_conditional := false
@@ -3579,13 +3583,13 @@ fn (mut app App) indexed_method_symbols(uri string, content string, receiver_typ
 	indexed_uris.sort()
 	for indexed_uri in indexed_uris {
 		entry := app.symbol_index[indexed_uri] or { continue }
-		if normalized_index_path(os.dir(uri_to_path(indexed_uri))) != normalized_dir
-			|| os.file_name(uri_to_path(indexed_uri)) !in active_names || entry.module_name != expected_module {
+		if entry.module_name != expected_module || os.file_name(uri_to_path(indexed_uri)) !in active_names
+			|| !same_index_dir(os.dir(uri_to_path(indexed_uri)), lex_dir, normalized_dir) {
 			continue
 		}
-		source := app.index_source_for(indexed_uri) or { continue }
-		source_lines := source.split_into_lines()
-		file_occurrences := app.occurrences_for(indexed_uri)
+		mut source_lines := []string{}
+		mut file_occurrences := map[string][]TokenOccurrence{}
+		mut source_loaded := false
 		for symbol in entry.doc_symbols {
 			if symbol.kind != sym_kind_method || method_receiver_type(symbol.name) != type_name {
 				continue
@@ -3593,6 +3597,12 @@ fn (mut app App) indexed_method_symbols(uri string, content string, receiver_typ
 			simple_name := extract_simple_fn_name(symbol.name)
 			if method_name != '' && simple_name != method_name {
 				continue
+			}
+			if !source_loaded {
+				source := app.index_source_for(indexed_uri) or { break }
+				source_lines = source.split_into_lines()
+				file_occurrences = app.occurrences_for(indexed_uri)
+				source_loaded = true
 			}
 			declaration_occurrences := file_occurrences[simple_name] or {
 				continue
@@ -3605,15 +3615,16 @@ fn (mut app App) indexed_method_symbols(uri string, content string, receiver_typ
 					|| !source_lines[symbol.range.start.line].trim_space().starts_with('pub ')) {
 				continue
 			}
-			if symbol.range.start.line >= 0 && symbol.range.start.line < entry.conditional_lines.len
-				&& entry.conditional_lines[symbol.range.start.line] {
+			condition := entry.condition_at(symbol.range.start.line)
+			// A method marked @[if] still has a declaration even when the
+			// target elides its calls. A method inside a $if block can be
+			// absent or have another definition in the active branch.
+			if condition == .block || (condition == .attribute && method_name == '') {
 				has_conditional = true
 				continue
 			}
-			if method_name == '' {
-				if detail := method_completion_from_lines(source_lines, symbol) {
-					items << detail
-				}
+			if detail := method_completion_from_lines(source_lines, symbol) {
+				items << detail
 			}
 			matches << Location{
 				uri:   indexed_uri
@@ -3709,7 +3720,7 @@ fn struct_field_source_type(code_line string, field_name string) string {
 // canonical_field_receiver_type translates a field's source type into a type
 // that receiver_type_scope can resolve from the requesting file. Imported
 // aliases belong to the struct's declaration file, not necessarily the caller.
-fn canonical_field_receiver_type(parent_receiver_type string, field_source_type string, receiver_content string, declaration_content string) string {
+fn canonical_field_receiver_type(parent_receiver_type string, field_source_type string, receiver_imports map[string]string, declaration_imports map[string]string) string {
 	source_type := member_receiver_type(field_source_type)
 	if source_type != '' && !is_type_name(source_type.all_before('[')) {
 		// Builtin and composite types (`int`, `[]Point`, `map[string]int`) only need
@@ -3726,13 +3737,13 @@ fn canonical_field_receiver_type(parent_receiver_type string, field_source_type 
 	}
 	if field_type.contains('.') {
 		qualifier := field_type.all_before_last('.')
-		module_path := parse_import_aliases(declaration_content)[qualifier] or { qualifier }
+		module_path := declaration_imports[qualifier] or { qualifier }
 		return '${module_path}.${field_name}'
 	}
 	parent_type := normalize_receiver_type(parent_receiver_type)
 	if parent_type.contains('.') {
 		qualifier := parent_type.all_before_last('.')
-		module_path := parse_import_aliases(receiver_content)[qualifier] or { qualifier }
+		module_path := receiver_imports[qualifier] or { qualifier }
 		return '${module_path}.${field_type}'
 	}
 	return field_type
@@ -3748,8 +3759,8 @@ fn (mut app App) indexed_struct_field_completions_visited(uri string, content st
 	if dir == '' || type_name == '' || expected_module == '' || !os.is_dir(dir) {
 		return IndexedCompletionResult{}
 	}
-	app.ensure_dir_shallow_indexed(dir)
 	normalized_dir := normalized_index_path(dir)
+	lex_dir := lexical_index_path(dir)
 	visited_key := '${normalized_dir}|${expected_module}|${type_name}'
 	if visited_key in visited {
 		return IndexedCompletionResult{
@@ -3758,7 +3769,7 @@ fn (mut app App) indexed_struct_field_completions_visited(uri string, content st
 	}
 	visited[visited_key] = true
 	for open_uri, _ in app.open_files {
-		if normalized_index_path(os.dir(uri_to_path(open_uri))) == normalized_dir {
+		if same_index_dir(os.dir(uri_to_path(open_uri)), lex_dir, normalized_dir) {
 			app.reindex_uri(open_uri)
 		}
 	}
@@ -3769,6 +3780,15 @@ fn (mut app App) indexed_struct_field_completions_visited(uri string, content st
 		''
 	}
 	active_names := app.active_indexed_source_file_names(dir, active_test_name)
+	app.ensure_dir_shallow_indexed(dir, ShallowIndexFilter{
+		symbol:       type_name
+		active_files: active_names
+	})
+	receiver_imports := if require_public {
+		parse_import_aliases(content)
+	} else {
+		map[string]string{}
+	}
 	mut items := []Detail{}
 	mut seen_items := map[string]bool{}
 	mut embedded_types := []string{}
@@ -3781,19 +3801,20 @@ fn (mut app App) indexed_struct_field_completions_visited(uri string, content st
 	indexed_uris.sort()
 	for indexed_uri in indexed_uris {
 		entry := app.symbol_index[indexed_uri] or { continue }
-		if normalized_index_path(os.dir(uri_to_path(indexed_uri))) != normalized_dir
-			|| os.file_name(uri_to_path(indexed_uri)) !in active_names || entry.module_name != expected_module {
+		if entry.module_name != expected_module || os.file_name(uri_to_path(indexed_uri)) !in active_names
+			|| !entry.doc_symbols.any(it.kind == sym_kind_struct && normalize_receiver_type(it.name) == type_name)
+			|| !same_index_dir(os.dir(uri_to_path(indexed_uri)), lex_dir, normalized_dir) {
 			continue
 		}
 		source := app.index_source_for(indexed_uri) or { continue }
 		source_lines := source.split_into_lines()
 		code_lines := source_code_lines(source)
+		declaration_imports := parse_import_aliases(source)
 		for symbol in entry.doc_symbols {
 			if symbol.kind != sym_kind_struct || normalize_receiver_type(symbol.name) != type_name {
 				continue
 			}
-			if symbol.range.start.line >= 0 && symbol.range.start.line < entry.conditional_lines.len
-				&& entry.conditional_lines[symbol.range.start.line] {
+			if entry.condition_at(symbol.range.start.line) != .none {
 				has_conditional = true
 				continue
 			}
@@ -3846,7 +3867,8 @@ fn (mut app App) indexed_struct_field_completions_visited(uri string, content st
 						seen_items[detail.label] = true
 					}
 					field_source_type := struct_field_source_type(code_lines[field.range.start.line], field.name)
-					field_type := canonical_field_receiver_type(receiver_type, field_source_type, content, source)
+					field_type := canonical_field_receiver_type(receiver_type, field_source_type,
+						receiver_imports, declaration_imports)
 					if field_type != '' {
 						field_types[detail.label] = field_type
 					}
@@ -4817,9 +4839,15 @@ fn update_expression_delimiter_depth(line string, initial_depth int) int {
 	return depth
 }
 
-fn compile_time_conditional_lines(content string) []bool {
+enum CompileTimeCondition {
+	none
+	attribute
+	block
+}
+
+fn compile_time_conditional_lines(content string) []CompileTimeCondition {
 	lines := content.split_into_lines()
-	mut result := []bool{len: lines.len}
+	mut result := []CompileTimeCondition{len: lines.len}
 	mut brace_depth := 0
 	mut conditional_depths := []int{}
 	mut pending_conditional_block := false
@@ -4829,7 +4857,13 @@ fn compile_time_conditional_lines(content string) []bool {
 	mut scan_state := ImportScanState{}
 	for line_idx, raw_line in lines {
 		line := source_line_import_code(raw_line, mut scan_state)
-		result[line_idx] = conditional_depths.len > 0 || pending_conditional_attribute
+		result[line_idx] = if conditional_depths.len > 0 {
+			.block
+		} else if pending_conditional_attribute {
+			.attribute
+		} else {
+			.none
+		}
 		mut col := 0
 		for col < line.len {
 			if attribute_depth == 0 && col + 1 < line.len && line[col] == `@`
@@ -4878,7 +4912,7 @@ fn compile_time_conditional_lines(content string) []bool {
 				if pending_conditional_block {
 					conditional_depths << brace_depth
 					pending_conditional_block = false
-					result[line_idx] = true
+					result[line_idx] = .block
 				}
 			} else if line[col] == `}` {
 				if conditional_depths.len > 0 && conditional_depths.last() == brace_depth {
@@ -4888,7 +4922,9 @@ fn compile_time_conditional_lines(content string) []bool {
 					brace_depth--
 				}
 			} else if line[col] !in [` `, `\t`, `\r`] && pending_conditional_attribute {
-				result[line_idx] = true
+				if result[line_idx] == .none {
+					result[line_idx] = .attribute
+				}
 				pending_conditional_attribute = false
 			}
 			col++
@@ -4900,7 +4936,7 @@ fn compile_time_conditional_lines(content string) []bool {
 	return result
 }
 
-fn parse_module_member_completions_from_lines(lines []string, conditional_lines []bool, public_only bool) ParsedModuleCompletionIndex {
+fn parse_module_member_completions_from_lines(lines []string, conditional_lines []CompileTimeCondition, public_only bool) ParsedModuleCompletionIndex {
 	mut items := []Detail{}
 	mut has_conditional := false
 	mut in_const_block := false
@@ -4913,7 +4949,7 @@ fn parse_module_member_completions_from_lines(lines []string, conditional_lines 
 		if trimmed == '' || trimmed.starts_with('//') {
 			continue
 		}
-		if conditional_lines[line_idx] {
+		if conditional_lines[line_idx] != .none {
 			if module_completion_declaration(trimmed, public_only) {
 				has_conditional = true
 			}
@@ -6846,7 +6882,9 @@ fn (mut app App) active_indexed_source_file_names(dir string, active_test_file_n
 		// precedence together. Only the directory's file names affect it.
 		mut saved := map[string]bool{}
 		for path in pref.get_v_files_from_dir_for_target(dir, v3_own_defines, host) {
-			saved[os.file_name(path)] = true
+			if !path.ends_with('.wasm.v') {
+				saved[os.file_name(path)] = true
+			}
 		}
 		app.active_source_files[dir] = ActiveSourceFiles{
 			names:  file_names
@@ -6877,7 +6915,7 @@ fn (mut app App) active_indexed_source_file_names(dir string, active_test_file_n
 			|| os.exists(os.join_path(dir, name)) {
 			continue
 		}
-		if !pref.file_has_incompatible_target_suffix(name, host) {
+		if !name.ends_with('.wasm.v') && !pref.file_has_incompatible_target_suffix(name, host) {
 			active[name] = true
 		}
 	}
@@ -6893,14 +6931,17 @@ struct ActiveSourceFiles {
 	active map[string]bool
 }
 
+struct IndexedSourceDefinition {
+	location     ?Location
+	no_candidate bool
+}
+
 // find_indexed_source_definition finds one unambiguous top-level declaration
-// in `dir`. Methods and fields are intentionally excluded because resolving
-// them safely requires receiver type information.
-fn (mut app App) find_indexed_source_definition(dir string, symbol string, active_test_file_name string, require_public bool, expected_module string) ?Location {
+// in `dir`. A static method is indexed under its full Type.name.
+fn (mut app App) find_indexed_source_definition(dir string, symbol string, active_test_file_name string, require_public bool, expected_module string) IndexedSourceDefinition {
 	if dir == '' || dir == '/' || !os.is_dir(dir) || expected_module == '' {
-		return none
+		return IndexedSourceDefinition{}
 	}
-	app.ensure_dir_shallow_indexed(dir)
 	normalized_dir := normalized_index_path(dir)
 	// The shallow disk walk deliberately skips open buffers. Refresh those
 	// entries explicitly so direct callers and unsaved files remain authoritative.
@@ -6910,13 +6951,18 @@ fn (mut app App) find_indexed_source_definition(dir string, symbol string, activ
 		}
 	}
 	active_file_names := app.active_indexed_source_file_names(dir, active_test_file_name)
+	app.ensure_dir_shallow_indexed(dir, ShallowIndexFilter{
+		symbol:       symbol
+		active_files: active_file_names
+	})
+	lex_dir := lexical_index_path(dir)
+	simple_name := symbol.all_after_last('.')
 	mut found := ?Location(none)
-	for uri in app.indexed_uris_in_dir(dir) {
-		if os.file_name(uri_to_path(uri)) !in active_file_names {
-			continue
-		}
-		entry := app.symbol_index[uri] or { continue }
-		if entry.module_name != expected_module {
+	mut found_kind := 0
+	for uri, entry in app.symbol_index {
+		path := uri_to_path(uri)
+		if entry.module_name != expected_module || os.file_name(path) !in active_file_names
+			|| !same_index_dir(os.dir(path), lex_dir, normalized_dir) {
 			continue
 		}
 		for sym in entry.doc_symbols {
@@ -6924,32 +6970,55 @@ fn (mut app App) find_indexed_source_definition(dir string, symbol string, activ
 				|| extract_simple_fn_name(sym.name) != symbol {
 				continue
 			}
-			if sym.range.start.line >= 0 && sym.range.start.line < entry.conditional_lines.len
-				&& entry.conditional_lines[sym.range.start.line] {
-				continue
+			if entry.condition_at(sym.range.start.line) != .none {
+				return IndexedSourceDefinition{}
 			}
-			declaration_occurrences := app.occurrences_for(uri)[symbol] or { continue }
-			if !source_declaration_occurrence_is_code(sym, declaration_occurrences) {
+			declaration_occurrences := app.occurrences_for(uri)[simple_name] or { continue }
+			mut selection := sym.selection_range
+			if simple_name != symbol {
+				selection = LSPRange{
+					start: Position{
+						line: selection.end.line
+						char: selection.end.char - simple_name.len
+					}
+					end:   selection.end
+				}
+			}
+			if !declaration_occurrences.any(it.line == selection.start.line
+				&& it.start_char == selection.start.char && it.end_char == selection.end.char) {
 				continue
 			}
 			if require_public && !source_declaration_is_public(uri, sym, app) {
 				continue
 			}
-			if found != none {
-				return none
+			if previous := found {
+				// A C implementation overrides the portable function of the same
+				// source basename, for example math/sin.c.v over math/sin.v.
+				if sym.kind != sym_kind_function || found_kind != sym_kind_function {
+					return IndexedSourceDefinition{}
+				}
+				if previous.uri.ends_with('.c.v') && previous.uri[..previous.uri.len - 4] + '.v' == uri {
+					continue
+				}
+				if !uri.ends_with('.c.v') || uri[..uri.len - 4] + '.v' != previous.uri {
+					return IndexedSourceDefinition{}
+				}
 			}
+			found_kind = sym.kind
 			found = Location{
 				uri:   uri
-				range: sym.selection_range
+				range: selection
 			}
 		}
 	}
-	return found
+	return IndexedSourceDefinition{
+		location:     found
+		no_candidate: found == none && app.index_is_complete_for_scope(IndexScope{ dir: dir })
+	}
 }
 
-// resolve_indexed_definition handles declaration lookup that does not need
-// receiver type inference. Qualified names are constrained to their imported
-// module, while bare names are constrained to the current V module directory.
+// resolve_indexed_definition finds declarations using the source index and
+// receiver types that can be inferred from the source.
 fn (mut app App) resolve_indexed_definition(uri string, position Position) ?Location {
 	content := app.index_source_for(uri) or { return none }
 	lines := content.split_into_lines()
@@ -6983,24 +7052,26 @@ fn (mut app App) resolve_indexed_definition(uri string, position Position) ?Loca
 	if source_line_is_module_or_import_declaration(lines, position.line) {
 		return none
 	}
-	if source_occurrence_is_attribute(lines, position.line, start_byte) {
+	if content.contains('@[') && source_occurrence_is_attribute(lines, position.line, start_byte) {
 		return none
 	}
-	if source_occurrence_is_enum_member_declaration(content, symbol, position.line) {
+	if 'enum' in file_occurrences
+		&& source_occurrence_is_enum_member_declaration(content, symbol, position.line) {
 		return none
 	}
 	if source_occurrence_is_method_declaration(lines, position.line, start_byte) {
 		return none
 	}
-	if source_occurrence_is_interface_method_signature(lines, position.line, start_byte, end_byte) {
+	if 'interface' in file_occurrences
+		&& source_occurrence_is_interface_method_signature(lines, position.line, start_byte, end_byte) {
 		return none
 	}
 	if source_occurrence_has_compile_time_prefix(line, start_byte) {
 		return none
 	}
 	if source_line_is_hash_directive(lines, position.line)
-		|| source_occurrence_is_asm_block(lines, position.line, end_byte)
-		|| source_occurrence_is_sql_expression(lines, position.line, start_byte) {
+		|| ('asm' in file_occurrences && source_occurrence_is_asm_block(lines, position.line, end_byte))
+		|| ('sql' in file_occurrences && source_occurrence_is_sql_expression(lines, position.line, start_byte)) {
 		return none
 	}
 	if source_occurrence_has_dot_suffix(line, end_byte) {
@@ -7015,31 +7086,59 @@ fn (mut app App) resolve_indexed_definition(uri string, position Position) ?Loca
 		return none
 	}
 	alias, has_member_access, standalone_qualifier := member_qualifier_at_cursor(line, end, app.position_encoding)
-	if has_member_access {
-		has_local_binding := app.local_scope_bindings(content, position).any(it.name == alias)
-		if standalone_qualifier && !has_local_binding {
-			if module_path := parse_import_aliases(content)[alias] {
-				module_dir := app.resolve_indexed_import_module_dir(module_path, os.dir(uri_to_path(uri)))
-				return app.find_indexed_source_definition(module_dir, symbol, '', true, module_path.all_after_last('.'))
-			}
-		}
-		receiver_type := app.infer_receiver_type_at_position(uri, content, alias, position)
-		method_locations := app.indexed_method_symbols(uri, content, receiver_type, symbol).locations
-		if method_locations.len == 1 {
-			return method_locations[0]
-		}
-		return none
-	}
-	if source_occurrences_have_potential_local_binding(lines, occurrences, app.position_encoding) {
-		return none
-	}
 	requesting_path := uri_to_path(uri)
 	active_test_file_name := if requesting_path.ends_with('_test.v') {
 		os.file_name(requesting_path)
 	} else {
 		''
 	}
-	return app.find_indexed_source_definition(os.dir(requesting_path), symbol, active_test_file_name, false, get_module_name(content))
+	if has_member_access {
+		receiver := member_expression_at_cursor(line, end, app.position_encoding)
+		imports := parse_import_aliases(content)
+		if standalone_qualifier && alias == receiver {
+			if module_path := imports[alias] {
+				if !app.local_scope_bindings_in_lines(lines, position).any(it.name == alias) {
+					module_dir := app.resolve_indexed_import_module_dir(module_path, os.dir(requesting_path))
+					result := app.find_indexed_source_definition(module_dir, symbol, '', true,
+						module_path.all_after_last('.'))
+					return result.location
+				}
+			}
+		}
+		// Static calls are qualified by a type. A dotted type must be
+		// qualified by an import visible in this file.
+		if alias == receiver && is_type_name(receiver) {
+			qualifier := receiver.all_before_last('.')
+			if standalone_qualifier
+				|| (qualifier in imports && !app.local_scope_bindings_in_lines(lines, position).any(it.name == qualifier)) {
+				decl := app.type_declaration(uri, content, receiver)
+				if decl.kind !in ['', 'builtin', 'interface'] {
+					test_file := if decl.require_public { '' } else { active_test_file_name }
+					result := app.find_indexed_source_definition(decl.dir, '${decl.name}.${symbol}',
+						test_file, decl.require_public, decl.module_name)
+					return result.location
+				}
+			}
+		}
+		receiver_type := app.infer_receiver_type_at_position(uri, content, receiver, position)
+		methods := app.indexed_method_symbols(uri, content, receiver_type, symbol)
+		if methods.locations.len == 1 && !methods.use_compiler {
+			return methods.locations[0]
+		}
+		return none
+	}
+	if source_occurrences_have_potential_local_binding(lines, occurrences, app.position_encoding) {
+		return none
+	}
+	result := app.find_indexed_source_definition(os.dir(requesting_path), symbol, active_test_file_name,
+		false, indexed_module_name(content))
+	if result.no_candidate && line[end_byte..].trim_left(' \t').starts_with('(')
+		&& !parse_import_refs(content).any(lines[it.line].contains('{')) {
+		builtin_dir := os.join_path(find_v_dir(), 'vlib', 'builtin')
+		builtin := app.find_indexed_source_definition(builtin_dir, symbol, '', true, 'builtin')
+		return builtin.location
+	}
+	return result.location
 }
 
 // find_bare_declaration_line is find_declaration_line for a name used alone, not
@@ -9230,7 +9329,7 @@ fn (mut app App) collect_module_fn_completions(current_file_uri string, working_
 	current_content := app.open_files[current_file_uri] or {
 		os.read_file(uri_to_path(current_file_uri)) or { '' }
 	}
-	current_module := get_module_name(current_content)
+	current_module := indexed_module_name(current_content)
 	// Keep open buffers fresh, then ensure the current module's directory is
 	// indexed (covers loose files with no v.mod project root too).
 	for uri, _ in app.open_files {
@@ -9246,7 +9345,7 @@ fn (mut app App) collect_module_completions(current_file_uri string, working_dir
 	current_content := app.open_files[current_file_uri] or {
 		os.read_file(uri_to_path(current_file_uri)) or { '' }
 	}
-	current_module := get_module_name(current_content)
+	current_module := indexed_module_name(current_content)
 	normalized_working_dir := normalized_index_path(working_dir)
 	working_prefix := if normalized_working_dir.ends_with('/') {
 		normalized_working_dir
@@ -9450,7 +9549,7 @@ fn (mut app App) builtin_call_items() map[string]Detail {
 			}
 			content := os.read_file(os.join_path(dir, file)) or { continue }
 			lines := source_code_lines(content)
-			unconditional := []bool{len: lines.len}
+			unconditional := []CompileTimeCondition{len: lines.len}
 			parsed := parse_module_member_completions_from_lines(lines, unconditional, true)
 			for item in parsed.items {
 				if item.kind == 3 && item.label in v_builtins && item.label !in items {

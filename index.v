@@ -27,7 +27,11 @@ struct IndexEntry {
 	public_module_completions          []Detail          // exported completion items for imported modules
 	has_conditional_module_completions bool
 	has_conditional_public_completions bool
-	conditional_lines                  []bool // declarations guarded by $if/$else or @[if]
+	conditional_lines                  []CompileTimeCondition // declarations guarded by $if/$else or @[if]
+}
+
+fn (entry IndexEntry) condition_at(line int) CompileTimeCondition {
+	return entry.conditional_lines[line] or { CompileTimeCondition.none }
 }
 
 // build_index_entry parses `content` into an IndexEntry. Symbol ranges are
@@ -61,7 +65,7 @@ fn build_index_entry(content string, enc PositionEncoding, fingerprint int) Inde
 	}
 	return IndexEntry{
 		fingerprint:                        fingerprint
-		module_name:                        get_module_name(content)
+		module_name:                        indexed_module_name(content)
 		doc_symbols:                        doc_syms
 		docs:                               docs
 		module_completions:                 module_completion_index.items
@@ -70,6 +74,12 @@ fn build_index_entry(content string, enc PositionEncoding, fingerprint int) Inde
 		has_conditional_public_completions: public_module_completion_index.has_conditional
 		conditional_lines:                  conditional_lines
 	}
+}
+
+// A file without a module declaration belongs to main.
+fn indexed_module_name(content string) string {
+	name := get_module_name(content)
+	return if name == '' { 'main' } else { name }
 }
 
 // encode_document_symbols re-encodes the character offsets of `syms` (produced
@@ -512,7 +522,7 @@ fn path_is_under_removed_root(path string, active_roots []string, removed_roots 
 // the content fingerprint is unchanged. Open buffers are always authoritative.
 // Disk-backed entries obey the same file-size and total-entry limits as workspace
 // walks, including when this function is reached through file-watcher events.
-fn (mut app App) reindex_uri(uri string) {
+fn (mut app App) reindex_uri(uri string, symbol_filter ...string) {
 	mut content := ''
 	if open_content := app.open_files[uri] {
 		// Open buffers bypass the disk size gate below; apply it here so a
@@ -552,6 +562,11 @@ fn (mut app App) reindex_uri(uri string) {
 			return
 		}
 		app.index_skipped_uris.delete(uri)
+	}
+	// A targeted module walk needn't parse unopened files that cannot contain
+	// the requested declaration. A later full walk still indexes these files.
+	if symbol_filter.len > 0 && !content.contains(symbol_filter[0]) {
+		return
 	}
 	fp := content.hash()
 	if existing := app.symbol_index[uri] {
@@ -863,6 +878,11 @@ fn (mut app App) ensure_dirs_indexed(dirs []string) {
 	}
 }
 
+struct ShallowIndexFilter {
+	symbol       string
+	active_files map[string]bool
+}
+
 // ensure_dir_shallow_indexed indexes the `.v` files directly in `dir` (no
 // recursion). A V module occupies a single directory, so this is all that is
 // needed for same-module lookups such as completion, and it is cheap enough to
@@ -871,11 +891,12 @@ fn (mut app App) ensure_dirs_indexed(dirs []string) {
 // interval (fingerprint check skips unchanged content) and entries for files
 // deleted from `dir` are reconciled out — otherwise a stale or removed unopened
 // sibling would keep contributing completions until restart.
-fn (mut app App) ensure_dir_shallow_indexed(dir string) {
+fn (mut app App) ensure_dir_shallow_indexed(dir string, filters ...ShallowIndexFilter) {
 	if dir == '' || dir == '/' || app.path_is_in_removed_workspace(dir) || !os.is_dir(dir) {
 		return
 	}
 	scope := 'shallow:${dir}'
+	filter := filters[0] or { ShallowIndexFilter{} }
 	app.index_incomplete_scopes.delete(scope)
 	refresh := app.index_dir_needs_refresh(dir)
 	// One real_path per walk for the link-containment fallback. Everything
@@ -946,6 +967,10 @@ fn (mut app App) ensure_dir_shallow_indexed(dir string) {
 		if uri in app.open_files {
 			continue
 		}
+		is_indexed := uri in app.symbol_index
+		if !is_indexed && filter.active_files.len > 0 && entry !in filter.active_files {
+			continue
+		}
 		size := os.file_size(full)
 		if size <= index_max_file_bytes {
 			if size > byte_budget - bytes_seen {
@@ -957,7 +982,7 @@ fn (mut app App) ensure_dir_shallow_indexed(dir string) {
 			}
 			bytes_seen += size
 		}
-		if uri in app.symbol_index {
+		if is_indexed {
 			// Already indexed: on a throttled refresh re-read from disk so external
 			// edits to unopened siblings are picked up (fingerprint skips no-ops).
 			if refresh {
@@ -970,7 +995,7 @@ fn (mut app App) ensure_dir_shallow_indexed(dir string) {
 			scan_complete = false
 			break
 		}
-		app.reindex_uri(uri)
+		app.reindex_uri(uri, filter.symbol)
 	}
 	if refresh && scan_complete {
 		// Reconcile deletions: drop non-open entries for files that were directly

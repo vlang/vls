@@ -3485,6 +3485,76 @@ fn test_resolve_indexed_definition_resolves_receiver_method() {
 	assert location.range.end.char == 21
 }
 
+fn test_definition_indexes_implicit_main_and_breakout_style_calls() {
+	mut app := create_test_app()
+	defer {
+		cleanup_test_app(app)
+	}
+	test_dir := os.join_path(app.temp_dir, 'breakout_style_definition')
+	render_dir := os.join_path(test_dir, 'render')
+	must_mkdir_all(render_dir)
+	render_file := os.join_path(render_dir, 'render.v')
+	render_c_file := os.join_path(render_dir, 'render.c.v')
+	unrelated_file := os.join_path(render_dir, 'unrelated.v')
+	sibling_path := os.join_path(test_dir, 'loop.v')
+	main_path := os.join_path(test_dir, 'main.v')
+	must_write_file(render_file,
+		'module render\n\npub struct Canvas {}\n\npub fn Canvas.new() Canvas {\n\treturn Canvas{}\n}\n\npub fn (c Canvas) draw() {}\n\npub fn sinf(a f32) f32 {\n\treturn a\n}\n')
+	must_write_file(render_c_file, 'module render\n\npub fn sinf(a f32) f32 {\n\treturn a\n}\n')
+	must_write_file(unrelated_file, 'module render\n\npub fn width() int {\n\treturn 10\n}\n')
+	must_write_file(sibling_path, 'module main\n\nfn step() {}\n')
+	content := 'import render as gfx\n\nstruct Game {\n\tcanvas gfx.Canvas\n}\n\nfn Game.new() &Game {\n\treturn &Game{canvas: gfx.Canvas.new()}\n}\n\n@[if wasm32_emscripten]\nfn (g &Game) draw() {\n\tg.canvas.draw()\n}\n\nfn main() {\n\tgame := Game.new()\n\tgame.draw()\n\tstep()\n\tgfx.sinf(0)\n}\n'
+	uri := path_to_uri(main_path)
+	app.open_files[uri] = content
+	lines := content.split_into_lines()
+	calls := ['\treturn &Game{canvas: gfx.Canvas.new()}', '\tg.canvas.draw()', '\tgame := Game.new()',
+		'\tgame.draw()', '\tstep()', '\tgfx.sinf(0)']
+	names := ['new', 'draw', 'new', 'draw', 'step', 'sinf']
+	targets := [path_to_uri(render_file), path_to_uri(render_file), uri, uri,
+		path_to_uri(sibling_path), path_to_uri(render_c_file)]
+	target_lines := [4, 8, 6, 11, 2, 2]
+	target_cols := [14, 18, 8, 13, 3, 7]
+	for i, call in calls {
+		line := lines.index(call)
+		col := call.index(names[i]) or { panic('missing call name') }
+		response := app.operation_at_pos_indexed(.definition, Request{
+			id:     i + 1
+			params: '{"textDocument":{"uri":"${uri}"},"position":{"line":${line},"character":${col}}}'
+		})
+		assert response.done, '${call} requires the compiler'
+		result := response.resp.result
+		assert result is Location, call
+		location := result as Location
+		assert location.uri == targets[i], call
+		assert location.range.start == Position{
+			line: target_lines[i]
+			char: target_cols[i]
+		}, call
+		assert location.range.end.char == target_cols[i] + names[i].len, call
+	}
+	unrelated_uri := path_to_uri(unrelated_file)
+	assert unrelated_uri !in app.symbol_index
+	app.ensure_dir_shallow_indexed(render_dir)
+	assert unrelated_uri in app.symbol_index
+}
+
+fn test_definition_indexes_unqualified_builtin_function() {
+	mut app := create_test_app()
+	defer {
+		cleanup_test_app(app)
+	}
+	uri := path_to_uri(os.join_path(app.temp_dir, 'main.v'))
+	app.open_files[uri] = 'fn main() {\n\texit(0)\n}\n'
+	location := app.resolve_indexed_definition(uri, Position{ line: 1, char: 2 }) or {
+		assert false, 'expected native builtin definition'
+		return
+	}
+	path := uri_to_path(location.uri)
+	assert path.ends_with('.c.v')
+	assert path_is_within(path, os.join_path(find_v_dir(), 'vlib', 'builtin'))
+	assert app.source_declaration_at(location).starts_with('pub fn exit(')
+}
+
 fn test_operation_at_pos_signature_help_line_info() {
 	mut app := create_test_app()
 	defer {
@@ -6527,7 +6597,7 @@ fn parse_module_member_completions(content string, public_only bool) ParsedModul
 fn source_declaration_is_compile_time_conditional(content string, declaration_line int) bool {
 	conditional_lines := compile_time_conditional_lines(content)
 	return declaration_line >= 0 && declaration_line < conditional_lines.len
-		&& conditional_lines[declaration_line]
+		&& conditional_lines[declaration_line] != .none
 }
 
 fn parse_module_fn_completions(content string) []Detail {
@@ -8780,13 +8850,13 @@ fn test_inference_does_not_use_typed_outer_binding_for_inner_local() {
 	assert app.infer_receiver_type_at_position(uri, content, 'x', position) == 'int'
 }
 
-fn test_non_identifier_receiver_uses_compiler_fallback() {
+fn test_definition_and_completion_index_call_result_receivers() {
 	mut app := create_test_app()
 	defer {
 		cleanup_test_app(app)
 	}
 
-	test_dir := os.join_path(app.temp_dir, 'non_identifier_receiver_fallback')
+	test_dir := os.join_path(app.temp_dir, 'call_result_receiver')
 	must_mkdir_all(test_dir)
 	main_file := os.join_path(test_dir, 'main.v')
 	content := 'module main\n\nstruct Service {}\nfn (service Service) start() {}\nfn start() {}\nfn make_service() Service {\n\treturn Service{}\n}\n\nfn main() {\n\tservices := [Service{}]\n\tmake_service().sta\n\tservices[0].\n\tmake_service().start()\n}\n'
@@ -8818,12 +8888,15 @@ fn test_non_identifier_receiver_uses_compiler_fallback() {
 	assert definition_line >= 0
 	start_col := lines[definition_line].index('start') or { -1 }
 	assert start_col >= 0
-	if app.resolve_indexed_definition(uri, Position{
+	location := app.resolve_indexed_definition(uri, Position{
 		line: definition_line
 		char: start_col + 2
-	}) != none {
-		assert false, 'complex receiver definition must delegate to the compiler'
+	}) or {
+		assert false, 'expected indexed definition on a call-result receiver'
+		return
 	}
+	assert location.uri == uri
+	assert lines[location.range.start.line].starts_with('fn (service Service) start(')
 }
 
 fn test_chained_member_completion_resolves_field_type_imported_by_parent_module() {
