@@ -398,11 +398,33 @@ fn (mut app App) evict_ref_occurrences() {
 	}
 }
 
+// evict_fuzzy_uri_cache drops per-file prepared fuzzy keys until the cache is
+// back under its cap. Open buffers are never evicted: workspace symbol
+// queries rebuild evicted files lazily on the next generation change.
+fn (mut app App) evict_fuzzy_uri_cache() {
+	for uri in app.fuzzy_uri_cache.keys() {
+		if app.fuzzy_uri_cache.len <= index_max_occ_entries / 2 {
+			break
+		}
+		if uri in app.open_files {
+			continue
+		}
+		app.fuzzy_uri_cache.delete(uri)
+	}
+	for uri in app.fuzzy_uri_cache.keys() {
+		if app.fuzzy_uri_cache.len <= index_max_occ_entries / 2 {
+			break
+		}
+		app.fuzzy_uri_cache.delete(uri)
+	}
+}
+
 // drop_index_uri removes all cached index data for `uri`.
 fn (mut app App) drop_index_uri(uri string) {
 	app.symbol_index.delete(uri)
 	app.index_generation++
 	app.ref_occurrences.delete(uri)
+	app.fuzzy_uri_cache.delete(uri)
 	if mut store := app.inlay_fn_cache {
 		store.entries.delete(uri)
 	}
@@ -818,6 +840,7 @@ fn (mut app App) reconcile_indexed_dir(dir string, present map[string]bool, walk
 			app.symbol_index.delete(uri)
 			app.index_generation++
 			app.ref_occurrences.delete(uri)
+			app.fuzzy_uri_cache.delete(uri)
 		}
 	}
 }
@@ -1041,6 +1064,7 @@ fn (mut app App) ensure_dir_shallow_indexed(dir string, filters ...ShallowIndexF
 				app.symbol_index.delete(uri)
 				app.index_generation++
 				app.ref_occurrences.delete(uri)
+				app.fuzzy_uri_cache.delete(uri)
 			}
 		}
 		for uri in app.index_skipped_uris.keys() {
@@ -1837,16 +1861,17 @@ fn (mut app App) prepared_workspace_symbols() FuzzySymbolsCache {
 	}
 	mut candidates := []WorkspaceSymbolCandidate{cap: if total_syms > 0 { total_syms } else { 16 }}
 	mut all := []WorkspaceSymbol{cap: if total_syms > 0 { total_syms } else { 16 }}
-	mut seen := map[string]bool{}
-	if total_syms > 0 {
-		seen.reserve(u32(total_syms * 2))
-	}
 	// Drop prepared keys of files the index no longer holds, so a deleted
 	// file cannot keep its trigram slices alive.
 	for key in app.fuzzy_uri_cache.keys() {
 		if key !in app.symbol_index {
 			app.fuzzy_uri_cache.delete(key)
 		}
+	}
+	// Bound the per-file cache like the occurrence cache: a large workspace
+	// would otherwise retain a prepared entry per file for the whole session.
+	if app.fuzzy_uri_cache.len > index_max_occ_entries {
+		app.evict_fuzzy_uri_cache()
 	}
 	// Pre-size so inserting thousands of entries does not repeatedly double
 	// the backing store (GC_alloc_large abort on big trees, Windows).
@@ -1855,7 +1880,10 @@ fn (mut app App) prepared_workspace_symbols() FuzzySymbolsCache {
 	}
 	// Each URI's `all` list is already deduped when built, and a dedup key
 	// carries its URI, so two files can never produce the same key: merging
-	// is a plain append with no global re-check.
+	// is a plain append with no global re-check. The dedup map is therefore
+	// per-file and freed after each file, instead of one global map that
+	// retains a long `${name}|${uri}|...` key per symbol for the whole
+	// workspace (tens of megabytes on large trees, Windows GC pressure).
 	for uri in uris {
 		entry := app.symbol_index[uri] or { continue }
 		if per_uri := app.fuzzy_uri_cache[uri] {
@@ -1867,10 +1895,11 @@ fn (mut app App) prepared_workspace_symbols() FuzzySymbolsCache {
 		}
 		mut uri_candidates := []WorkspaceSymbolCandidate{}
 		mut uri_all := []WorkspaceSymbol{}
+		mut uri_seen := map[string]bool{}
 		for sym in entry.doc_symbols {
-			add_prepared_symbol(mut uri_candidates, mut uri_all, mut seen, sym.name, sym.kind, uri, sym.selection_range)
+			add_prepared_symbol(mut uri_candidates, mut uri_all, mut uri_seen, sym.name, sym.kind, uri, sym.selection_range)
 			for child in sym.children {
-				add_prepared_symbol(mut uri_candidates, mut uri_all, mut seen, '${sym.name}.${child.name}',
+				add_prepared_symbol(mut uri_candidates, mut uri_all, mut uri_seen, '${sym.name}.${child.name}',
 					child.kind, uri, child.selection_range)
 			}
 		}

@@ -269,6 +269,18 @@ fn test_check_args_appends_real_ownership_flag() {
 	assert define_args(['-ownership']).len == 0, 'a define list cannot carry -ownership'
 }
 
+// test_ownership_probe_gates_on_compiler_support covers the review finding:
+// V 0.5.1 rejects `-ownership` with `Unknown argument`, so the probe must
+// distinguish that from a supporting compiler, and the diagnostic must name
+// the upgrade instead of surfacing the raw compiler error.
+fn test_ownership_probe_gates_on_compiler_support() {
+	assert ownership_probe_supports(0, 'V 0.5.2 eda77f9') == true
+	assert ownership_probe_supports(1, 'V 0.5.1: Unknown argument `-ownership`') == false
+	assert ownership_probe_supports(0, 'Unknown argument') == false
+	assert ownership_unsupported_message('').contains('newer version of V')
+	assert ownership_unsupported_message('V 0.5.1').contains('V 0.5.1')
+}
+
 // test_editor_ownership_payload reads the switch from the settings shape.
 fn test_editor_ownership_payload() {
 	enabled := resolve_editor_ownership('{"settings":{"vls":{"ownership":true}}}')
@@ -711,4 +723,80 @@ fn test_vlib_doc_cache_is_reused() {
 	second := app.search_doc_in_vlib_dir_cached(dir, 'example_fn')
 	assert second == first && second.contains('documented helper'), 'a warm hover must not walk the directory again'
 	assert app.search_doc_in_vlib_dir_cached(dir, 'absent_symbol') == ''
+}
+
+// test_import_code_masker_tracks_multiline_generic_lifetimes covers the
+// review finding for handlers.v: the import-code masker scans one line at a
+// time, so a `'a` opening a continuation line must fall back to the previous
+// line's trailing delimiter instead of opening a string that masks the rest.
+fn test_import_code_masker_tracks_multiline_generic_lifetimes() {
+	content := "module main\n\nfn read[\n\t'a,\n\t'b,\n\tT\n](x T) T {\n\treturn x\n}\n"
+	lines := source_code_lines(content)
+	joined := lines.join('\n')
+	assert joined.contains("'a") && joined.contains("'b"), 'multiline lifetimes stay visible'
+	assert joined.contains('return x'), 'code survives masking'
+	// A multi-word string on a continuation line is still masked, even with
+	// a `[` trailer: only single-letter names are lifetimes there.
+	str_content := "module main\n\nfn main() {\n\titems := [\n\t\t'hello',\n\t]\n\tprintln(items)\n}\n"
+	str_lines := source_code_lines(str_content)
+	assert !str_lines.join('\n').contains('hello'), 'continuation-line strings stay masked'
+}
+
+// test_per_test_caches_are_bounded covers the review finding that both cache
+// keys include the active test filename and were never evicted: visiting many
+// test files retained a full result per variant. The caches are now capped,
+// preferring stale generations first.
+fn test_per_test_caches_are_bounded() {
+	mut app := &App{
+		symbol_index:             map[string]IndexEntry{}
+		module_completions_cache: map[string]ModuleCompletionsCache{}
+		definition_cache:         map[string]DefinitionCache{}
+	}
+	for i in 0 .. module_completions_cache_max_entries + 50 {
+		app.index_generation = u64(i)
+		app.evict_module_completions_cache()
+		app.module_completions_cache['dir\x00mod\x00test${i}_test.v'] = ModuleCompletionsCache{
+			generation: app.index_generation
+			result:     IndexedModuleCompletionResult{}
+		}
+		app.definition_cache['dir\x00mod\x00test${i}_test.v\x00false'] = DefinitionCache{
+			generation: app.index_generation
+			by_symbol:  map[string][]DefinitionCandidate{}
+		}
+	}
+	app.index_generation++
+	app.evict_module_completions_cache()
+	app.evict_definition_cache()
+	assert app.module_completions_cache.len <= module_completions_cache_max_entries, 'completion variants are bounded'
+	assert app.definition_cache.len <= definition_cache_max_entries, 'definition variants are bounded'
+}
+
+// test_definition_refresh_without_watchers checks that a definition lookup
+// discovers a sibling created on disk when the client has no file watchers.
+// The shallow walk runs before the definition cache is consulted, so a new
+// sibling is found even within the watcherless throttle.
+fn test_definition_refresh_without_watchers() {
+	dir := make_unique_temp_path('vls_def_nowatch', '/')
+	os.mkdir_all(dir) or { panic(err) }
+	defer {
+		os.rmdir_all(dir) or {}
+	}
+	file_path := os.join_path(dir, 'other.v')
+	os.write_file(file_path, 'module probe\n\nfn helper_a() {}\n') or { panic(err) }
+	uri := path_to_uri(file_path)
+	mut app := &App{
+		open_files:           map[string]string{}
+		symbol_index:         map[string]IndexEntry{}
+		definition_cache:     map[string]DefinitionCache{}
+		indexed_dir_walk_ms:  map[string]i64{}
+		watched_files_active: false
+	}
+	app.reindex_uri(uri)
+	first := app.find_indexed_source_definition(dir, 'helper_a', '', false, 'probe').location
+	assert first != none, 'the first sibling is found'
+
+	sibling := os.join_path(dir, 'sibling.v')
+	os.write_file(sibling, 'module probe\n\nfn helper_sibling() {}\n') or { panic(err) }
+	second := app.find_indexed_source_definition(dir, 'helper_sibling', '', false, 'probe').location
+	assert second != none, 'a new sibling must be found without watchers'
 }

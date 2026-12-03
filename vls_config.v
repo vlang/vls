@@ -288,6 +288,45 @@ fn check_args_with_ownership(args []string, ownership bool) []string {
 	return out
 }
 
+// ownership_probe_supports reports whether a `v -ownership version` probe
+// shows a compiler that accepts `-ownership`. V 0.5.1 rejects that exact
+// invocation with `Unknown argument`, while a supporting compiler exits zero
+// and prints its version. The logic is pure so tests cover both outcomes
+// without depending on the installed compiler.
+fn ownership_probe_supports(exit_code int, output string) bool {
+	if exit_code != 0 {
+		return false
+	}
+	if output.contains('Unknown argument') {
+		return false
+	}
+	return output.contains('V ')
+}
+
+// ownership_unsupported_message is the diagnostic shown when ownership is
+// enabled but the compiler has no `-ownership` support. It names the upgrade
+// instead of surfacing the compiler's `Unknown argument` as a check failure.
+fn ownership_unsupported_message(version string) string {
+	clean := version.trim_space()
+	if clean == '' {
+		return 'You need a newer version of V for -ownership (ownership checking)'
+	}
+	return 'You need a newer version of V for -ownership (ownership checking): ${clean}'
+}
+
+// compiler_supports_ownership probes once per session whether the configured
+// compiler accepts `-ownership`. The result is memoized: checks run on every
+// keystroke and must not spawn a probe each time.
+fn (mut app App) compiler_supports_ownership() bool {
+	if app.ownership_support_probed {
+		return app.ownership_supported
+	}
+	app.ownership_support_probed = true
+	result := run_v_argv(['-ownership', 'version'], '')
+	app.ownership_supported = ownership_probe_supports(result.exit_code, result.output)
+	return app.ownership_supported
+}
+
 // cached_config returns the configuration of `root` when it was read less than
 // `vls_config_ttl_ms` ago.
 fn (store &VlsConfigStore) cached_config(root string, now i64) ?VlsProjectConfig {

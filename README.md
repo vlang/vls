@@ -123,8 +123,8 @@ identity, so they never mix with normal compilation results.
 ```
 
 VLS reports the detected compiler version and whether ownership is enabled in
-its log (`VLS_PERF_LOG=1`). A compiler without ownership support still answers
-normal requests; the flag has no effect on such a compiler.
+its log (`VLS_PERF_LOG=1`). Ownership needs a compiler with `-ownership`
+support; otherwise checks report that a newer V is needed.
 
 ### Generating tests for untested functions
 

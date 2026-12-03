@@ -2292,6 +2292,22 @@ fn (mut app App) run_v_check(path string, text string) []JsonError {
 	// they salt and the arguments they are appended to (see vls_config.v).
 	defines := app.check_defines(real_path)
 	ownership := app.check_ownership(real_path)
+	if ownership && !app.compiler_supports_ownership() {
+		// V 0.5.1 rejects `-ownership` with `Unknown argument`, so running
+		// the check would surface that as a confusing failure. Name the
+		// upgrade instead; the probe is memoized, so this costs no compiler
+		// spawn per keystroke.
+		return [
+			JsonError{
+				path:    real_path
+				message: ownership_unsupported_message('')
+				line_nr: 1
+				col:     1
+				len:     1
+				level:   'error'
+			},
+		]
+	}
 	mut fingerprint := compiler_fingerprint() + '\n' + app.program_content_fingerprint(overlay_root)
 	if defines.len > 0 {
 		// Other defines answer other errors for the same sources, so they are

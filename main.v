@@ -128,6 +128,8 @@ mut:
 	v_compiler_exe_cached                       bool
 	v_dir                                       string // Memoized V home directory (holds vlib)
 	v_dir_cached                                bool
+	ownership_support_probed                    bool                         // Whether the `-ownership` probe has run this session
+	ownership_supported                         bool                         // Whether the compiler accepts `-ownership`
 	symbol_index                                map[string]IndexEntry        // Persistent per-URI symbol index (see index.v)
 	active_source_files                         map[string]ActiveSourceFiles // Saved build-file selection per directory
 	indexed_dirs                                map[string]bool              // Project dirs already walked into the index

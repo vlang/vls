@@ -31,6 +31,14 @@ const completion_item_budget = 200
 // keystroke.
 const workspace_symbol_budget = 1000
 
+// module_completions_cache_max_entries and definition_cache_max_entries bound
+// the per-scope completion and definition lookups. Both keys include the
+// active test filename, so visiting many test files would otherwise retain a
+// full result per variant forever: generation changes make old entries
+// unusable but never free them. Eviction prefers stale generations first.
+const module_completions_cache_max_entries = 512
+const definition_cache_max_entries = 512
+
 struct IndexedCompletionResult {
 	imports_pending bool
 	items           []Detail
@@ -7062,6 +7070,55 @@ fn (mut app App) find_indexed_source_definition(dir string, symbol string, activ
 	}
 }
 
+// evict_definition_cache bounds the per-scope definition lookup. The key
+// includes the active test filename, so each test file visited retains its
+// own map: without a bound a session that touches many test files keeps them
+// all, including after the files close or disappear. Stale generations can
+// never hit again, so they go first; any remaining overflow drops arbitrary
+// entries until the cache is back under half the cap.
+fn (mut app App) evict_definition_cache() {
+	if app.definition_cache.len <= definition_cache_max_entries {
+		return
+	}
+	for key, entry in app.definition_cache {
+		if app.definition_cache.len <= definition_cache_max_entries / 2 {
+			break
+		}
+		if entry.generation != app.index_generation {
+			app.definition_cache.delete(key)
+		}
+	}
+	for key, _ in app.definition_cache {
+		if app.definition_cache.len <= definition_cache_max_entries / 2 {
+			break
+		}
+		app.definition_cache.delete(key)
+	}
+}
+
+// evict_module_completions_cache bounds the merged per-directory completion
+// list. The key includes the active test filename for the same reason as the
+// definition cache above: stale generations go first, then arbitrary entries.
+fn (mut app App) evict_module_completions_cache() {
+	if app.module_completions_cache.len <= module_completions_cache_max_entries {
+		return
+	}
+	for key, entry in app.module_completions_cache {
+		if app.module_completions_cache.len <= module_completions_cache_max_entries / 2 {
+			break
+		}
+		if entry.generation != app.index_generation {
+			app.module_completions_cache.delete(key)
+		}
+	}
+	for key, _ in app.module_completions_cache {
+		if app.module_completions_cache.len <= module_completions_cache_max_entries / 2 {
+			break
+		}
+		app.module_completions_cache.delete(key)
+	}
+}
+
 // cached_definition_symbols returns the symbol -> declarations lookup for one
 // scope, rebuilding it when the index generation changes.
 fn (mut app App) cached_definition_symbols(key string, dir string, expected_module string,
@@ -7094,6 +7151,7 @@ fn (mut app App) cached_definition_symbols(key string, dir string, expected_modu
 			}
 		}
 	}
+	app.evict_definition_cache()
 	app.definition_cache[key] = DefinitionCache{
 		generation: app.index_generation
 		by_symbol:  by_symbol
@@ -9692,9 +9750,11 @@ fn (mut app App) collect_module_completions(current_file_uri string, working_dir
 	// unchanged (new files do not bump it until walked) and even within the
 	// watcherless throttle: unknown URIs are always indexed, and without file
 	// watchers deletions are reconciled on every walk, so only re-reads of
-	// unchanged files wait for the throttle. Checking the cache first would
-	// keep serving a stale merged list until some other request happened to
-	// walk. The walk itself is one `ls` plus fingerprint checks; only the
+	// unchanged files wait for the throttle. Directory membership is refreshed
+	// here too, before the generation check: a new sibling cannot bump the
+	// generation until it is indexed, so checking the cache first would keep
+	// serving a stale merged list until some other request happened to walk.
+	// The walk itself is one `ls` plus fingerprint checks; only the
 	// merged-list rebuild is cached.
 	working_prefix := if normalized_working_dir.ends_with('/') {
 		normalized_working_dir
@@ -9713,12 +9773,12 @@ fn (mut app App) collect_module_completions(current_file_uri string, working_dir
 		app.reindex_uri(open_uri)
 	}
 	app.ensure_dir_shallow_indexed(working_dir)
+	active_names := app.active_indexed_source_file_names(working_dir, active_test_name)
 	if cached := app.module_completions_cache[cache_key] {
 		if cached.generation == app.index_generation {
 			return cached.result
 		}
 	}
-	active_names := app.active_indexed_source_file_names(working_dir, active_test_name)
 	normalized_dir := normalized_index_path(working_dir)
 	lex_dir := lexical_index_path(working_dir)
 	mut items := []Detail{}
@@ -9747,6 +9807,7 @@ fn (mut app App) collect_module_completions(current_file_uri string, working_dir
 		items:        items
 		use_compiler: has_conditional
 	}
+	app.evict_module_completions_cache()
 	app.module_completions_cache[cache_key] = ModuleCompletionsCache{
 		generation: app.index_generation
 		result:     result
