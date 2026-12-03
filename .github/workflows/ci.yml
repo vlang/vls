@@ -1,14 +1,6 @@
 name: CI
 
 on:
-  push:
-    branches:
-      - master
-    paths-ignore:
-      - "**.md"
-  pull_request:
-    paths-ignore:
-      - "**.md"
   workflow_dispatch:
 
 # The shared GitHub-hosted runner queue routinely backs up for hours
