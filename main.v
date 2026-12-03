@@ -2099,8 +2099,6 @@ fn v_error_to_lsp_diagnostic(e JsonError) LSPDiagnostic {
 	mut code_description_opt := ?CodeDescription(none)
 	if e.doc_url != '' {
 		code_description_opt = CodeDescription{ href: e.doc_url }
-	} else if agent_code != '' {
-		code_description_opt = CodeDescription{ href: agent_doc_url(agent_code) }
 	}
 	return LSPDiagnostic{
 		message:          e.message
@@ -2148,14 +2146,6 @@ fn agent_error_code_for_message(message string) string {
 		return 'E_CHECK_UNUSED'
 	}
 	return ''
-}
-
-// agent_doc_url returns the SKILL.md anchor for a stable agent diagnostic code.
-fn agent_doc_url(code string) string {
-	if code == '' {
-		return ''
-	}
-	return 'https://github.com/vlang/v/blob/master/SKILL.md#${code}'
 }
 
 // derive_diagnostic_code_and_tags maps a V compiler error message to an optional
