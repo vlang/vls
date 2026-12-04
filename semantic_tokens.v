@@ -19,6 +19,7 @@ const sem_tok_namespace = 9
 const sem_tok_macro = 10
 const sem_tok_parameter = 11
 const sem_tok_receiver_parameter = 12
+const sem_tok_attribute = 13
 const sem_mod_constant = 1 << 1
 const sem_mod_mutable = 1 << 2
 const sem_mod_default_library = 1 << 3
@@ -65,7 +66,7 @@ const identifier_chars = [
 // the server's SemanticTokensLegend. Indices must match the sem_tok_* constants.
 fn semantic_token_types() []string {
 	return ['keyword', 'comment', 'string', 'number', 'type', 'function', 'method', 'property',
-		'variable', 'namespace', 'macro', 'parameter', 'receiverParameter']
+		'variable', 'namespace', 'macro', 'parameter', 'receiverParameter', 'attribute']
 }
 
 // semantic_token_modifiers returns the ordered list of modifier names.
@@ -93,9 +94,14 @@ struct TokenizeState {
 	// struct-literal field key.
 	goto_label_names map[string]bool
 mut:
-	in_block_comment bool
-	variable_scope   int // function scope of the current line; 0 is file level
-	prev_trailer     int // last code byte of the previous line, for a lifetime opening a continuation line
+	in_block_comment   bool
+	variable_scope     int // function scope of the current line; 0 is file level
+	prev_trailer       int // last code byte of the previous line, for a lifetime opening a continuation line
+	in_attribute_depth int // >0 while inside an `@[...]` attribute; carried across lines
+	// in_attribute_parens is >0 while the current attribute scan is inside the
+	// `(...)` argument list of a function-call-style attribute (`@[attr(...)]`);
+	// carried across lines for multi-line call-style attributes.
+	in_attribute_parens int
 }
 
 // tokenize_v_source returns all semantic tokens for the given V source text.
@@ -177,6 +183,13 @@ fn collect_goto_label_names(lines []string) map[string]bool {
 fn tokenize_v_line(line string, line_idx int, mut state TokenizeState, mut tokens []SemToken) {
 	n := line.len
 	mut col := 0
+
+	// If we enter this line already inside an `@[...]` attribute (a multi-line
+	// attribute opened on an earlier line), keep scanning the attribute content
+	// until its `]` closes it or the line ends.
+	if state.in_attribute_depth > 0 {
+		col, _ = scan_attribute_content(line, col, n, line_idx, mut state, mut tokens)
+	}
 
 	// If we enter this line already inside a /* … */ block comment, advance until
 	// the */ closing marker or end-of-line.
@@ -340,6 +353,15 @@ fn tokenize_v_code(line string, from int, to int, line_idx int, mut state Tokeni
 			}
 		}
 
+		// V attribute: `@[...]` (e.g. `@[params]`, `@[json: 'x']`,
+		// `@[module.attr]`, `@[name(args)]`, and `;`/`,`-separated multiples).
+		// The whole `@[...]` region is an attribute; names and delimiters are
+		// `attribute`, argument values keep their natural type.
+		if c == `@` && col + 1 < n && line[col + 1] == `[` {
+			col = tokenize_v_attribute(line, col, n, line_idx, mut state, mut tokens)
+			continue
+		}
+
 		// Identifier, keyword, type, or builtin function name.
 		if c in identifier_start_chars {
 			start := col
@@ -413,7 +435,166 @@ fn tokenize_v_code(line string, from int, to int, line_idx int, mut state Tokeni
 	}
 }
 
-// collect_bindings_and_scopes walks `lines` and returns binding-key maps — global consts
+// tokenize_v_attribute emits the `@[` opener of a V attribute as an `attribute`
+// token and scans the rest of its content. `col` points at the `@` on entry and
+// moves past the closing `]` (or to end-of-line if the attribute spans lines).
+fn tokenize_v_attribute(line string, col int, n int, line_idx int, mut state TokenizeState,
+	mut tokens []SemToken) int {
+	start := col
+	state.in_attribute_depth = 1
+	mut newcol := col + 2 // skip `@[`
+	tokens << SemToken{
+		line:     line_idx
+		start:    start
+		length:   newcol - start
+		type_idx: sem_tok_attribute
+	}
+	newcol, _ = scan_attribute_content(line, newcol, n, line_idx, mut state, mut tokens)
+	return newcol
+}
+
+// scan_attribute_content continues scanning the inside of an `@[...]` attribute
+// from `col`. Attribute names, delimiters and the `.` of qualified names are
+// `attribute`; string and number argument values keep their natural type. It
+// tracks `state.in_attribute_depth` for nested `[`/`]` and multi-line
+// attributes. Returns the next column to scan and whether the attribute closed.
+fn scan_attribute_content(line string, col int, n int, line_idx int, mut state TokenizeState,
+	mut tokens []SemToken) (int, bool) {
+	mut i := col
+	for i < n && state.in_attribute_depth > 0 {
+		c := line[i]
+		// Whitespace separates attribute items.
+		if c == ` ` || c == `\t` {
+			i++
+			continue
+		}
+		// String argument values: '…', "…", r'…', c'…', r"…", c"…".
+		if c == `"` || c == `'` {
+			i = tokenize_v_string(line, i, n, line_idx, mut state, mut tokens)
+			continue
+		}
+		if (c == `c` || c == `r`) && i + 1 < n && (line[i + 1] == `"` || line[i + 1] == `'`) {
+			start := i
+			i++
+			quote := line[i]
+			i++
+			for i < n {
+				if line[i] == `\\` {
+					i += 2
+				} else if line[i] == quote {
+					i++
+					break
+				} else {
+					i++
+				}
+			}
+			tokens << SemToken{
+				line:     line_idx
+				start:    start
+				length:   i - start
+				type_idx: sem_tok_string
+			}
+			continue
+		}
+		// Number argument values.
+		if c in digit_chars {
+			start := i
+			for i < n {
+				if line[i] in num_literal_chars {
+					i++
+				} else {
+					break
+				}
+			}
+			tokens << SemToken{
+				line:     line_idx
+				start:    start
+				length:   i - start
+				type_idx: sem_tok_number
+			}
+			continue
+		}
+		// Nested bracket changes the attribute depth.
+		if c == `[` {
+			state.in_attribute_depth++
+			tokens << SemToken{
+				line:     line_idx
+				start:    i
+				length:   1
+				type_idx: sem_tok_attribute
+			}
+			i++
+			continue
+		}
+		if c == `]` {
+			state.in_attribute_depth--
+			tokens << SemToken{
+				line:     line_idx
+				start:    i
+				length:   1
+				type_idx: sem_tok_attribute
+			}
+			i++
+			continue
+		}
+		// Function-call-style attribute args open and close with parentheses.
+		if c == `(` {
+			state.in_attribute_parens++
+			i++
+			continue
+		}
+		if c == `)` {
+			if state.in_attribute_parens > 0 {
+				state.in_attribute_parens--
+			}
+			i++
+			continue
+		}
+		// Attribute name, possibly qualified (`module.attr`) or a bare config /
+		// condition name (the value of `@[if foo]` or `@[c malloc]`).
+		if is_ident_start(c) {
+			start := i
+			for i < n {
+				ch := line[i]
+				if is_ident_char(ch) {
+					i++
+				} else {
+					break
+				}
+			}
+			// Consume a `.name` suffix so a qualified attribute reads as one name.
+			for i < n && line[i] == `.` && i + 1 < n && is_ident_start(line[i + 1]) {
+				i++ // the dot
+				for i < n && is_ident_char(line[i]) {
+					i++
+				}
+			}
+			// A `name:` key inside a function-call-style argument list
+			// (`@[attr(name: 1, other: 'x')]`) is a named argument, so it is a
+			// property — just like struct-init and `[params]`-call field keys.
+			tok_type := if state.in_attribute_parens > 0 && occurrence_is_field_label(line, i) {
+				sem_tok_property
+			} else {
+				sem_tok_attribute
+			}
+			tokens << SemToken{
+				line:     line_idx
+				start:    start
+				length:   i - start
+				type_idx: tok_type
+			}
+			continue
+		}
+		// Other punctuation inside the attribute (`:` `(` `)` `;` `,` `=` `.` `@`) is
+		// part of the attribute structure, not a token on its own.
+		i++
+	}
+	// Leave the depth in `state` so a following line can continue a multi-line
+	// attribute. When it reached zero the attribute is closed on this line.
+	return i, state.in_attribute_depth == 0
+}
+
+// collect_bindings_and_scopes walks `lines` and returns binding-key maps —
 // (scope 0) in `constant`, mutable bindings (`mut :=' locals, `mut` parameters and struct
 // fields under a `mut:` section) in `mutable`, ordinary `parameter` bindings, and the
 // `receiver_parameter` bindings — together with the per-line function scope. It is a
