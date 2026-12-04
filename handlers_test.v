@@ -10615,6 +10615,18 @@ fn test_semantic_tokens_goto_label_is_not_a_property() {
 	assert goto_use.len == 1 && goto_use[0].type_idx == sem_tok_variable && goto_use[0].mod_bits == 0, 'goto target use is a bare variable'
 }
 
+fn test_semantic_tokens_struct_section_markers_are_keywords() {
+	// `mut:` and `pub:` open struct sections. They share the `name:` shape of a
+	// field key but are keywords, so they must stay `keyword`, never `property`.
+	content := 'struct Counter {\nmut:\n\tcount int\npub:\n\tpub_count int\n}\n'
+	lines := content.split_into_lines()
+	tokens := tokenize_v_source(content)
+	mut_marker := tokens.filter(it.line == 1 && lines[1][it.start..it.start + it.length] == 'mut')
+	assert mut_marker.len == 1 && mut_marker[0].type_idx == sem_tok_keyword && mut_marker[0].mod_bits == 0, '`mut:` struct section marker is a keyword'
+	pub_marker := tokens.filter(it.line == 3 && lines[3][it.start..it.start + it.length] == 'pub')
+	assert pub_marker.len == 1 && pub_marker[0].type_idx == sem_tok_keyword && pub_marker[0].mod_bits == 0, '`pub:` struct section marker is a keyword'
+}
+
 fn test_semantic_tokens_mutable_modifier_on_for_loop_element() {
 	content := 'fn main() {\n\tnums := [1, 2, 3]\n\tfor mut n in nums {\n\t\tn *= 2\n\t}\n' +
 		'\tfor i, mut v in nums {\n\t}\n}\n'

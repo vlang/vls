@@ -359,7 +359,7 @@ fn tokenize_v_code(line string, from int, to int, line_idx int, mut state Tokeni
 			// file. Neither is a local binding: a field key is a property, a goto label is
 			// a bare variable, and both must not inherit the token type or modifier of a
 			// same-named mutable/parameter/receiver binding.
-			is_field_label := occurrence_is_field_label(line, col)
+			is_field_label := occurrence_is_field_label(line, col) && word !in v_keywords
 			is_goto_label := is_field_label && word in state.goto_label_names
 			if is_goto_label {
 				// A goto label declaration stays a plain `variable` with no binding
