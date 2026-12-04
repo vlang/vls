@@ -10574,6 +10574,20 @@ fn test_semantic_tokens_mutable_modifier_on_for_loop_element() {
 	assert v_decl.len == 1 && v_decl[0].mod_bits == sem_mod_mutable
 }
 
+fn test_semantic_tokens_mutable_modifier_on_if_guard() {
+	content := 'fn maybe() ?int {\n\treturn 1\n}\n\nfn main() {\n' +
+		'\tif mut n := maybe() {\n\t\tn += 1\n\t}\n}\n'
+	lines := content.split_into_lines()
+	tokens := tokenize_v_source(content)
+	// The `if mut n := ...` guard binding and its use in the body carry mutable.
+	n_decl := tokens.filter(it.line == 5 && it.type_idx == sem_tok_variable
+		&& lines[5][it.start..it.start + it.length] == 'n')
+	assert n_decl.len == 1 && n_decl[0].mod_bits == sem_mod_mutable
+	n_use := tokens.filter(it.line == 6 && it.type_idx == sem_tok_variable
+		&& lines[6][it.start..it.start + it.length] == 'n')
+	assert n_use.len == 1 && n_use[0].mod_bits == sem_mod_mutable
+}
+
 fn test_semantic_tokens_returns_empty_object_for_empty_file() {
 	mut app := create_test_app()
 	defer {
@@ -16311,12 +16325,13 @@ fn test_cov_variable_binding_key_and_mark() {
 
 fn test_cov_collect_const_and_mut_variables() {
 	constant, mutable, scopes := collect_const_and_mut_variables(['const x = 1', 'fn main() {',
-		'\ty := 2', 'mut z := 3', '\tfor mut item in items {', '}'])
+		'\ty := 2', 'mut z := 3', '\tfor mut item in items {', '\tif mut val := maybe() {', '}'])
 	assert constant['0:x'], 'const is tracked in constant map'
 	assert !('1:y' in constant) && !('1:y' in mutable), 'immutable local gets no modifier'
 	assert !('1:z' in constant) && mutable['1:z'], 'mut local gets mutable modifier'
 	assert mutable['1:item'], 'for mut loop element is mutable'
-	assert scopes.len == 6, 'one scope per line'
+	assert mutable['1:val'], 'if mut guard is mutable'
+	assert scopes.len == 7, 'one scope per line'
 	assert scopes[0] == 0, 'file level scope'
 	assert scopes[1] == 1, 'function scope'
 }
@@ -16333,6 +16348,23 @@ fn test_cov_collect_for_loop_mut_bindings() {
 	assert !('4:val' in mutable), 'immutable loop element stays unmarked'
 	collect_for_loop_mut_bindings('for i := 0; i < 3; i++', 5, mut mutable)
 	assert mutable.len == 3, 'C-style loop declares no mutable binding'
+}
+
+fn test_cov_collect_if_mut_bindings() {
+	mut mutable := map[string]bool{}
+	collect_if_mut_bindings('if mut x := maybe() {', 1, mut mutable)
+	assert mutable['1:x'], 'plain if mut guard'
+	collect_if_mut_bindings('if a, mut b := maybe() {', 2, mut mutable)
+	assert mutable['2:b'], 'comma if mut guard'
+	collect_if_mut_bindings('else if mut c := maybe() {', 3, mut mutable)
+	assert mutable['3:c'], 'else-if mut guard'
+	collect_if_mut_bindings('if v := maybe() {', 4, mut mutable)
+	assert !('4:v' in mutable), 'immutable if guard stays unmarked'
+	collect_if_mut_bindings('if x == 1 {', 5, mut mutable)
+	collect_if_mut_bindings('if y := maybe() {', 6, mut mutable)
+	assert !('5:x' in mutable) && !('6:y' in mutable), 'no false positives'
+	collect_if_mut_bindings('if mut z := maybe() {', 7, mut mutable)
+	assert mutable['7:z'], 'mut guard on its own scope'
 }
 
 fn test_cov_classify_identifier_and_dot_helpers() {
