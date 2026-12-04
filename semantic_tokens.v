@@ -88,6 +88,10 @@ struct TokenizeState {
 	mutable_variables            map[string]bool
 	parameter_variables          map[string]bool
 	receiver_parameter_variables map[string]bool
+	// goto_label_names holds every identifier that a `goto <name>` in the file
+	// names. A `name:` that matches one is a goto label declaration, not a
+	// struct-literal field key.
+	goto_label_names map[string]bool
 mut:
 	in_block_comment bool
 	variable_scope   int // function scope of the current line; 0 is file level
@@ -108,6 +112,7 @@ fn tokenize_v_source(content string) []SemToken {
 		mutable_variables:            mutable_variables
 		parameter_variables:          parameter_variables
 		receiver_parameter_variables: receiver_parameter_variables
+		goto_label_names:             collect_goto_label_names(lines)
 	}
 	mut tokens := []SemToken{}
 	for line_idx, line in lines {
@@ -134,6 +139,38 @@ fn tokenize_v_source_for_mode(content string, mode string) []SemToken {
 			sem_tok_number, sem_tok_macro])
 	}
 	return tokens
+}
+
+// collect_goto_label_names returns the set of identifiers that appear as the
+// target of a `goto <name>` in `lines`. A statement label `name:` is only ever
+// declared for a `goto` that targets it, so matching a `name:` key against this
+// set reliably tells a goto label apart from a struct-literal field key.
+fn collect_goto_label_names(lines []string) map[string]bool {
+	mut names := map[string]bool{}
+	for line in lines {
+		mut i := 0
+		for i < line.len {
+			if i + 4 <= line.len && line[i..i + 4] == 'goto'
+				&& (i == 0 || !is_ident_char(line[i - 1])) {
+				// Skip whitespace between `goto` and its target label.
+				mut j := i + 4
+				for j < line.len && (line[j] == ` ` || line[j] == `\t`) {
+					j++
+				}
+				if j < line.len && is_ident_start(line[j]) {
+					mut k := j
+					for k < line.len && is_ident_char(line[k]) {
+						k++
+					}
+					names[line[j..k]] = true
+					i = k
+					continue
+				}
+			}
+			i++
+		}
+	}
+	return names
 }
 
 // tokenize_v_line scans one source line and appends recognised tokens to `tokens`.
@@ -316,12 +353,18 @@ fn tokenize_v_code(line string, from int, to int, line_idx int, mut state Tokeni
 			}
 			word := line[start..col]
 			mut tok_type := classify_v_identifier_at(line, start, col, word, state.import_aliases)
-			// A struct-literal field key (an identifier immediately followed by `:`, such
-			// as `Foo{ name: x }` or the named arguments of a `[params]`-struct call) names
-			// a field, not a local binding. It must not inherit the token type or modifier
-			// of a same-named mutable/parameter/receiver binding.
+			// A `name:` occurrence is either a struct-literal field key (`Foo{ name: x }`,
+			// the named arguments of a `[params]`-struct call) or a `goto` statement label
+			// (`name:`). A goto label is the target of a `goto <name>` elsewhere in the
+			// file. Neither is a local binding: a field key is a property, a goto label is
+			// a bare variable, and both must not inherit the token type or modifier of a
+			// same-named mutable/parameter/receiver binding.
 			is_field_label := occurrence_is_field_label(line, col)
-			if is_field_label {
+			is_goto_label := is_field_label && word in state.goto_label_names
+			if is_goto_label {
+				// A goto label declaration stays a plain `variable` with no binding
+				// annotations (it is not a struct property).
+			} else if is_field_label {
 				tok_type = sem_tok_property
 			} else if tok_type == sem_tok_variable
 				&& variable_binding_key(state.variable_scope, word) in state.receiver_parameter_variables {
@@ -334,9 +377,10 @@ fn tokenize_v_code(line string, from int, to int, line_idx int, mut state Tokeni
 			}
 			if tok_type >= 0 {
 				mut mod_bits := 0
-				// A field label has no scope-keyed binding, so it never matches a mutable
-				// variable, parameter or receiver — its mutability is decided by the struct
-				// definition, which a line-based scanner cannot see. Keep it unmodified.
+				// A field label or goto label has no scope-keyed binding, so it never
+				// matches a mutable variable, parameter or receiver — its mutability is
+				// decided by the struct definition or the label itself, which a
+				// line-based scanner cannot see. Keep it unmodified.
 				if !is_field_label && (tok_type == sem_tok_variable || tok_type == sem_tok_property
 					|| tok_type == sem_tok_parameter || tok_type == sem_tok_receiver_parameter)
 					&& (variable_binding_key(state.variable_scope, word) in state.mutable_variables

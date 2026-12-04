@@ -10600,6 +10600,21 @@ fn test_semantic_tokens_params_struct_call_label_not_marked_mutable_by_local() {
 	assert name_var.len == 1 && name_var[0].mod_bits == sem_mod_mutable, 'mutable variable remains mutable'
 }
 
+fn test_semantic_tokens_goto_label_is_not_a_property() {
+	// A `goto` statement label (`name:`) shares the lexical shape of a struct field
+	// key, but it is a plain statement label. It must be a bare `variable`, never a
+	// `property`, and must not inherit a mutable/constant modifier.
+	content := 'fn main() {\n\tgoto retry\nretry:\n\treturn\n}\n'
+	lines := content.split_into_lines()
+	tokens := tokenize_v_source(content)
+	// The label declaration `retry:` stays a bare variable.
+	label := tokens.filter(it.line == 2 && lines[2][it.start..it.start + it.length] == 'retry')
+	assert label.len == 1 && label[0].type_idx == sem_tok_variable && label[0].mod_bits == 0, 'goto label declaration is a bare variable'
+	// The `goto retry` reference is a plain variable too (no colon shape).
+	goto_use := tokens.filter(it.line == 1 && lines[1][it.start..it.start + it.length] == 'retry')
+	assert goto_use.len == 1 && goto_use[0].type_idx == sem_tok_variable && goto_use[0].mod_bits == 0, 'goto target use is a bare variable'
+}
+
 fn test_semantic_tokens_mutable_modifier_on_for_loop_element() {
 	content := 'fn main() {\n\tnums := [1, 2, 3]\n\tfor mut n in nums {\n\t\tn *= 2\n\t}\n' +
 		'\tfor i, mut v in nums {\n\t}\n}\n'
