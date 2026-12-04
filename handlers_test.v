@@ -10674,6 +10674,34 @@ fn test_semantic_tokens_v_attribute_forms() {
 	assert label_name.len == 1 && label_name[0].type_idx != sem_tok_attribute, 'field declaration after attribute is not an attribute'
 }
 
+fn test_semantic_tokens_rune_literals_are_strings() {
+	// A V rune literal is a single character between backticks. Its content — a
+	// letter, an escape, a non-ASCII character, a quote or even a digit — must not
+	// be re-read as a type, number, identifier or another string opener. The whole
+	// rune is one `string` token.
+	content := "fn main() {\n\tx := `a`\n\ty := `\\n`\n\tz := `中`\n\tw := `'`\n\tv := `1`\n}\n"
+	lines := content.split_into_lines()
+	tokens := tokenize_v_source(content)
+	// Every line that is a rune assignment (lines 1-5) yields exactly one rune
+	// token on the value side, typed `string`.
+	expect_lines := [1, 2, 3, 4, 5]
+	expect_texts := ['`a`', '`\\n`', '`中`', "`'`", '`1`']
+	for idx, ln in expect_lines {
+		text := expect_texts[idx]
+		lit := tokens.filter(it.line == ln && lines[ln][it.start..it.start + it.length] == text)
+		assert lit.len == 1, 'rune ${text} on line ${ln} is exactly one token'
+		assert lit[0].type_idx == sem_tok_string, 'rune ${text} is a string, not a type/number'
+		assert lit[0].mod_bits == 0, 'rune ${text} has no modifier'
+	}
+	// No rune content is separately re-tokenized: for instance the digit `1` rune is
+	// not an independent number token, and the `'` rune is not an independent string.
+	num1 := tokens.filter(it.line == 5 && it.type_idx == sem_tok_number)
+	assert num1.len == 0, 'the digit inside ``1`` is not a number token'
+	squote := tokens.filter(it.line == 4 && it.type_idx == sem_tok_string
+		&& lines[4][it.start..it.start + it.length] != "`'`")
+	assert squote.len == 0, "the quote inside ``'`` is not an independent string opener"
+}
+
 fn test_semantic_tokens_v_attribute_call_named_args() {
 	// A function-call-style attribute with named arguments:
 	// `@[attr(arg1: 1, arg2: 'str')]`. The attribute name is `attribute`; the
