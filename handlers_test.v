@@ -10701,6 +10701,51 @@ fn test_semantic_tokens_rune_literals_are_strings() {
 	assert squote.len == 0, "the quote inside ``'`` is not an independent string opener"
 }
 
+fn test_semantic_tokens_lowercase_named_types() {
+	// `translated`/`generated` code can declare types with lowercase names. These
+	// must be `type` semantic tokens when they appear in an unambiguous declaration
+	// or function-signature position, while ordinary lowercase variables,
+	// parameters and receivers keep their own kinds.
+	content := 'struct widget { x int }\n' +
+		'pub type handle = int\n' +
+		'enum state { off on }\n' +
+		'fn build() gadget {}\n' +
+		'fn (w widget) again() result {}\n' +
+		'fn use(a handle, b other) {}\n' +
+		'fn main() { count := 1 }\n'
+	lines := content.split_into_lines()
+	tokens := tokenize_v_source(content)
+	// Declared type names in headers are `type`.
+	widget_decl := tokens.filter(it.line == 0 && lines[0][it.start..it.start + it.length] == 'widget')
+	assert widget_decl.len == 1 && widget_decl[0].type_idx == sem_tok_type, 'struct widget is a type'
+	handle_decl := tokens.filter(it.line == 1 && lines[1][it.start..it.start + it.length] == 'handle')
+	assert handle_decl.len == 1 && handle_decl[0].type_idx == sem_tok_type, 'type handle is a type'
+	state_decl := tokens.filter(it.line == 2 && lines[2][it.start..it.start + it.length] == 'state')
+	assert state_decl.len == 1 && state_decl[0].type_idx == sem_tok_type, 'enum state is a type'
+	// Return types in `fn` signatures are `type`.
+	ret_type := tokens.filter(it.line == 3 && lines[3][it.start..it.start + it.length] == 'gadget')
+	assert ret_type.len == 1 && ret_type[0].type_idx == sem_tok_type, 'fn return type `gadget` is a type'
+	method_ret := tokens.filter(it.line == 4 && lines[4][it.start..it.start + it.length] == 'result')
+	assert method_ret.len == 1 && method_ret[0].type_idx == sem_tok_type, 'method return type `result` is a type'
+	// Receiver type and parameter types in signatures are `type`.
+	recv_type := tokens.filter(it.line == 4 && lines[4][it.start..it.start + it.length] == 'widget')
+	assert recv_type.len == 1 && recv_type[0].type_idx == sem_tok_type, 'receiver type `widget` is a type'
+	param_type := tokens.filter(it.line == 5 && lines[5][it.start..it.start + it.length] == 'other')
+	assert param_type.len == 1 && param_type[0].type_idx == sem_tok_type, 'parameter type `other` is a type'
+	// Ordinary lowercase variables and parameters are not reclassified.
+	local := tokens.filter(it.line == 6 && lines[6][it.start..it.start + it.length] == 'count')
+	assert local.len == 1 && local[0].type_idx == sem_tok_variable, 'local `count` stays a variable'
+	param_name := tokens.filter(it.line == 5 && lines[5][it.start..it.start + it.length] == 'a')
+	assert param_name.len == 1 && param_name[0].type_idx == sem_tok_parameter, 'parameter name `a` stays a parameter'
+	recv_name := tokens.filter(it.line == 4 && lines[4][it.start..it.start + it.length] == 'w')
+	assert recv_name.len == 1 && recv_name[0].type_idx == sem_tok_receiver_parameter, 'receiver name `w` stays a receiver'
+	// The function and method names stay callable tokens, not types.
+	fn_name := tokens.filter(it.line == 3 && lines[3][it.start..it.start + it.length] == 'build')
+	assert fn_name.len == 1 && fn_name[0].type_idx == sem_tok_function, 'function name `build` stays a function'
+	method_name := tokens.filter(it.line == 4 && lines[4][it.start..it.start + it.length] == 'again')
+	assert method_name.len == 1 && method_name[0].type_idx == sem_tok_method, 'method name `again` stays a method'
+}
+
 fn test_semantic_tokens_v_attribute_call_named_args() {
 	// A function-call-style attribute with named arguments:
 	// `@[attr(arg1: 1, arg2: 'str')]`. The attribute name is `attribute`; the
