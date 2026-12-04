@@ -10558,6 +10558,48 @@ fn test_semantic_tokens_mutable_modifier_on_mut_struct_fields() {
 	assert pub_decl.len == 1 && pub_decl[0].mod_bits == 0
 }
 
+fn test_semantic_tokens_struct_init_fields_do_not_inherit_variable_mutability() {
+	// A mutable local and a struct-init field label share a name. The field label must
+	// stay unmodified (a `property`), while the mutable variable keeps its modifier.
+	content := 'struct Foo {\n\tname string\nmut:\n\tscore int\n}\n\nfn main() {\n' +
+		'\tmut name := 1\n\tf := Foo{\n\t\tname: 2\n\t\tscore: 3\n\t}\n\tdump(name)\n}\n'
+	lines := content.split_into_lines()
+	tokens := tokenize_v_source(content)
+	// The mutable variable declaration and its use keep the mutable modifier.
+	name_var_decl := tokens.filter(it.line == 7 && it.type_idx == sem_tok_variable
+		&& lines[7][it.start..it.start + it.length] == 'name')
+	assert name_var_decl.len == 1 && name_var_decl[0].mod_bits == sem_mod_mutable, 'mutable variable declaration stays mutable'
+	name_var_use := tokens.filter(it.line == 12 && it.type_idx == sem_tok_variable
+		&& lines[12][it.start..it.start + it.length] == 'name')
+	assert name_var_use.len == 1 && name_var_use[0].mod_bits == sem_mod_mutable, 'mutable variable use stays mutable'
+	// The struct-init field label `name:` must NOT pick up the mutable-variable modifier.
+	name_label := tokens.filter(it.line == 9 && it.type_idx == sem_tok_property
+		&& lines[9][it.start..it.start + it.length] == 'name')
+	assert name_label.len == 1 && name_label[0].mod_bits == 0, 'struct-init field label keeps the field unmodified'
+	// An immutable struct field label stays unmodified too.
+	score_label := tokens.filter(it.line == 10 && it.type_idx == sem_tok_property
+		&& lines[10][it.start..it.start + it.length] == 'score')
+	assert score_label.len == 1 && score_label[0].mod_bits == 0, 'mutable (struct-defined) field label is still not a local variable'
+}
+
+fn test_semantic_tokens_params_struct_call_label_not_marked_mutable_by_local() {
+	// A `[params]` struct call uses `foo(field: value)` named arguments. When an
+	// immutable params-struct field shares a name with a mutable local, the field label
+	// must not be coloured as mutable.
+	content := 'struct Opts {\n\tname string\n}\n\nfn make(opts Opts) int {\n\treturn 0\n}\n\n' +
+		'fn main() {\n\tmut name := 1\n\tmake(\n\t\tname: 5\n\t)\n\tdump(name)\n}\n'
+	lines := content.split_into_lines()
+	tokens := tokenize_v_source(content)
+	// The named-argument field label `name:` is a field, not the mutable variable.
+	field_label := tokens.filter(it.line == 11 && it.type_idx == sem_tok_property
+		&& lines[11][it.start..it.start + it.length] == 'name')
+	assert field_label.len == 1 && field_label[0].mod_bits == 0, '[params] call field label is not inheriting a mutable modifier'
+	// The mutable local still is mutable.
+	name_var := tokens.filter(it.line == 9 && it.type_idx == sem_tok_variable
+		&& lines[9][it.start..it.start + it.length] == 'name')
+	assert name_var.len == 1 && name_var[0].mod_bits == sem_mod_mutable, 'mutable variable remains mutable'
+}
+
 fn test_semantic_tokens_mutable_modifier_on_for_loop_element() {
 	content := 'fn main() {\n\tnums := [1, 2, 3]\n\tfor mut n in nums {\n\t\tn *= 2\n\t}\n' +
 		'\tfor i, mut v in nums {\n\t}\n}\n'
