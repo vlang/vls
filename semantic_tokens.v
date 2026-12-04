@@ -17,6 +17,8 @@ const sem_tok_property = 7
 const sem_tok_variable = 8
 const sem_tok_namespace = 9
 const sem_tok_macro = 10
+const sem_tok_parameter = 11
+const sem_tok_receiver_parameter = 12
 const sem_mod_constant = 1 << 1
 const sem_mod_mutable = 1 << 2
 const sem_mod_default_library = 1 << 3
@@ -63,7 +65,7 @@ const identifier_chars = [
 // the server's SemanticTokensLegend. Indices must match the sem_tok_* constants.
 fn semantic_token_types() []string {
 	return ['keyword', 'comment', 'string', 'number', 'type', 'function', 'method', 'property',
-		'variable', 'namespace', 'macro']
+		'variable', 'namespace', 'macro', 'parameter', 'receiverParameter']
 }
 
 // semantic_token_modifiers returns the ordered list of modifier names.
@@ -81,9 +83,11 @@ struct SemToken {
 }
 
 struct TokenizeState {
-	import_aliases     map[string]bool
-	constant_variables map[string]bool
-	mutable_variables  map[string]bool
+	import_aliases               map[string]bool
+	constant_variables           map[string]bool
+	mutable_variables            map[string]bool
+	parameter_variables          map[string]bool
+	receiver_parameter_variables map[string]bool
 mut:
 	in_block_comment bool
 	variable_scope   int // function scope of the current line; 0 is file level
@@ -97,11 +101,13 @@ fn tokenize_v_source(content string) []SemToken {
 	for alias, _ in parse_import_aliases(content) {
 		import_aliases[alias] = true
 	}
-	constant_variables, mutable_variables, line_scopes := collect_const_and_mut_variables(lines)
+	constant_variables, mutable_variables, parameter_variables, receiver_parameter_variables, line_scopes := collect_const_and_mut_variables(lines)
 	mut state := TokenizeState{
-		import_aliases:     import_aliases
-		constant_variables: constant_variables
-		mutable_variables:  mutable_variables
+		import_aliases:               import_aliases
+		constant_variables:           constant_variables
+		mutable_variables:            mutable_variables
+		parameter_variables:          parameter_variables
+		receiver_parameter_variables: receiver_parameter_variables
 	}
 	mut tokens := []SemToken{}
 	for line_idx, line in lines {
@@ -309,11 +315,23 @@ fn tokenize_v_code(line string, from int, to int, line_idx int, mut state Tokeni
 				}
 			}
 			word := line[start..col]
-			tok_type := classify_v_identifier_at(line, start, col, word, state.import_aliases)
+			mut tok_type := classify_v_identifier_at(line, start, col, word, state.import_aliases)
+			// Promote a variable that is the method receiver or an ordinary parameter to its
+			// dedicated token type. This applies to the header declaration and to every use,
+			// since both match the same scope-keyed name map.
+			if tok_type == sem_tok_variable
+				&& variable_binding_key(state.variable_scope, word) in state.receiver_parameter_variables {
+				tok_type = sem_tok_receiver_parameter
+			}
+			if tok_type == sem_tok_variable
+				&& variable_binding_key(state.variable_scope, word) in state.parameter_variables {
+				tok_type = sem_tok_parameter
+			}
 			if tok_type >= 0 {
 				mut mod_bits := 0
 				// mutable matches the current function scope first, then scope 0 (struct fields).
-				if (tok_type == sem_tok_variable || tok_type == sem_tok_property)
+				if (tok_type == sem_tok_variable || tok_type == sem_tok_property
+					|| tok_type == sem_tok_parameter || tok_type == sem_tok_receiver_parameter)
 					&& (variable_binding_key(state.variable_scope, word) in state.mutable_variables
 						|| variable_binding_key(0, word) in state.mutable_variables) {
 					mod_bits |= sem_mod_mutable
@@ -346,11 +364,14 @@ fn tokenize_v_code(line string, from int, to int, line_idx int, mut state Tokeni
 
 // collect_const_and_mut_variables walks `lines` and returns two binding-key maps — global
 // consts (scope 0) in `constant`, and mutable bindings (`mut :=' locals, `mut`
-// parameters, and struct fields under a `mut:` section) in `mutable` — together with
-// the per-line function scope. It is a line-based heuristic, not a full parser.
-fn collect_const_and_mut_variables(lines []string) (map[string]bool, map[string]bool, []int) {
+// parameters, and struct fields under a `mut:` section) in `mutable`, plus the ordinary
+// parameter and receiver bindings — together with the per-line function scope. It is a
+// line-based heuristic, not a full parser.
+fn collect_const_and_mut_variables(lines []string) (map[string]bool, map[string]bool, map[string]bool, map[string]bool, []int) {
 	mut constant := map[string]bool{}
 	mut mutable := map[string]bool{}
+	mut parameter := map[string]bool{}
+	mut receiver_parameter := map[string]bool{}
 	mut line_scopes := []int{cap: lines.len}
 	mut in_const_block := false
 	mut variable_scope := 0
@@ -406,7 +427,7 @@ fn collect_const_and_mut_variables(lines []string) (map[string]bool, map[string]
 				}
 			}
 		}
-		collect_fn_parameter_bindings(line, variable_scope, mut mutable)
+		collect_fn_parameter_bindings(line, variable_scope, mut mutable, mut parameter, mut receiver_parameter)
 		collect_for_loop_mut_bindings(line, variable_scope, mut mutable)
 		collect_if_mut_bindings(line, variable_scope, mut mutable)
 		collect_struct_mut_fields(line, mut struct_scan, mut mutable)
@@ -423,7 +444,7 @@ fn collect_const_and_mut_variables(lines []string) (map[string]bool, map[string]
 			brace_depth += line.count('{') - line.count('}')
 		}
 	}
-	return constant, mutable, line_scopes
+	return constant, mutable, parameter, receiver_parameter, line_scopes
 }
 
 // StructScanState carries the line-scan state for recognising struct fields under a
@@ -481,7 +502,8 @@ fn collect_struct_mut_fields(line string, mut s StructScanState, mut mutable map
 	}
 }
 
-fn collect_fn_parameter_bindings(line string, variable_scope int, mut mutable map[string]bool) {
+fn collect_fn_parameter_bindings(line string, variable_scope int, mut mutable map[string]bool,
+	mut parameter map[string]bool, mut receiver_parameter map[string]bool) {
 	stripped := if line.starts_with('pub fn ') {
 		line[7..]
 	} else if line.starts_with('fn ') {
@@ -490,23 +512,56 @@ fn collect_fn_parameter_bindings(line string, variable_scope int, mut mutable ma
 		return
 	}
 	mut search_start := 0
+	mut group_idx := 0
 	for search_start < stripped.len {
 		open_offset := stripped[search_start..].index('(') or { return }
 		open := search_start + open_offset
 		close_offset := stripped[open + 1..].index(')') or { return }
 		close := open + 1 + close_offset
+		// A method's first paren group is the receiver when a method-name token followed
+		// by another `(` appears after it.
+		is_receiver := group_idx == 0 && method_name_follows(stripped, close)
 		for raw_parameter in stripped[open + 1..close].split(',') {
 			parts := raw_parameter.trim_space().fields()
 			if parts.len < 2 {
 				continue
 			}
-			// Only `mut` parameters are tracked; immutable parameters get no modifier.
-			if parts[0] == 'mut' && 1 < parts.len - 1 {
-				mark_variable_binding(parts[1], variable_scope, mut mutable)
+			// The name is the word after an optional `mut` / `shared` prefix, else words[0].
+			is_mut := parts[0] == 'mut'
+			name := if is_mut && parts.len > 1 { parts[1] } else { parts[0] }
+			if is_receiver {
+				mark_variable_binding(name, variable_scope, mut receiver_parameter)
+			} else {
+				mark_variable_binding(name, variable_scope, mut parameter)
+			}
+			// Only `mut` bindings are tracked for the mutable modifier.
+			if is_mut && 1 < parts.len - 1 {
+				mark_variable_binding(name, variable_scope, mut mutable)
 			}
 		}
 		search_start = close + 1
+		group_idx++
 	}
+}
+
+// method_name_follows reports whether the text after a closing `)` at `close` begins
+// with an identifier (the method name) immediately followed by another `(` — i.e. this
+// `)` closes a receiver group rather than an ordinary parameter list.
+fn method_name_follows(s string, close int) bool {
+	mut i := close + 1
+	for i < s.len && (s[i] == ` ` || s[i] == `\t`) {
+		i++
+	}
+	if i >= s.len || !is_ident_char(s[i]) {
+		return false
+	}
+	for i < s.len && is_ident_char(s[i]) {
+		i++
+	}
+	for i < s.len && (s[i] == ` ` || s[i] == `\t`) {
+		i++
+	}
+	return i < s.len && s[i] == `(`
 }
 
 fn variable_binding_key(variable_scope int, name string) string {
