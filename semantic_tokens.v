@@ -294,21 +294,28 @@ fn tokenize_v_code(line string, from int, to int, line_idx int, mut state Tokeni
 			}
 			word := line[start..col]
 			mut tok_type := classify_v_identifier_at(line, start, col, word, state.import_aliases)
-			// Promote a variable that is the method receiver or an ordinary parameter to its
-			// dedicated token type. This applies to the header declaration and to every use,
-			// since both match the same scope-keyed name map.
-			if tok_type == sem_tok_variable
+			// A struct-literal field key (an identifier immediately followed by `:`, such
+			// as `Foo{ name: x }` or the named arguments of a `[params]`-struct call) names
+			// a field, not a local binding. It must not inherit the token type or modifier
+			// of a same-named mutable/parameter/receiver binding.
+			is_field_label := occurrence_is_field_label(line, col)
+			if is_field_label {
+				tok_type = sem_tok_property
+			} else if tok_type == sem_tok_variable
 				&& variable_binding_key(state.variable_scope, word) in state.receiver_parameter_variables {
 				tok_type = sem_tok_receiver_parameter
 			}
 			if tok_type == sem_tok_variable
+				&& !is_field_label
 				&& variable_binding_key(state.variable_scope, word) in state.parameter_variables {
 				tok_type = sem_tok_parameter
 			}
 			if tok_type >= 0 {
 				mut mod_bits := 0
-				// mutable matches the current function scope first, then scope 0 (struct fields).
-				if (tok_type == sem_tok_variable || tok_type == sem_tok_property
+				// A field label has no scope-keyed binding, so it never matches a mutable
+				// variable, parameter or receiver — its mutability is decided by the struct
+				// definition, which a line-based scanner cannot see. Keep it unmodified.
+				if !is_field_label && (tok_type == sem_tok_variable || tok_type == sem_tok_property
 					|| tok_type == sem_tok_parameter || tok_type == sem_tok_receiver_parameter)
 					&& (variable_binding_key(state.variable_scope, word) in state.mutable_variables
 						|| variable_binding_key(0, word) in state.mutable_variables) {
@@ -316,7 +323,7 @@ fn tokenize_v_code(line string, from int, to int, line_idx int, mut state Tokeni
 				}
 				// constant is global-only. A mutable local that shadows a global const
 				// name is mutable, not constant.
-				if tok_type == sem_tok_variable && mod_bits & sem_mod_mutable == 0
+				if tok_type == sem_tok_variable && !is_field_label && mod_bits & sem_mod_mutable == 0
 					&& variable_binding_key(0, word) in state.constant_variables {
 					mod_bits |= sem_mod_constant
 				}
