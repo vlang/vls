@@ -60,6 +60,13 @@ struct SemToken {
 	mod_bits int
 }
 
+// ByteSpan is an inclusive/exclusive byte range `[start, end)` in a line, used to carry
+// function-signature group and parameter-name positions for lowercase type detection.
+struct ByteSpan {
+	start int
+	end   int
+}
+
 struct TokenizeState {
 	import_aliases               map[string]bool
 	constant_variables           map[string]bool
@@ -960,7 +967,182 @@ fn classify_v_identifier_at(line string, start int, end int, word string, import
 	if prev >= 0 && line[prev] == `.` {
 		return sem_tok_property
 	}
+	// A lowercase-named type (produced by `translated`/`generated` code) in an
+	// unambiguous declaration or function-signature position is a `type`. Ordinary
+	// lowercase variables, parameters, receivers and callable names are not, so this
+	// only fires for a word the grammar makes a type.
+	if classify_lowercase_type_at(line, start, end, word) == sem_tok_type {
+		return sem_tok_type
+	}
 	return sem_tok_variable
+}
+
+// classify_lowercase_type_at reports whether `word` at `line[start..end]` is a lowercase
+// type name (as emitted by `translated`/`generated` code) in an unambiguous declaration or
+// function-signature position, returning `sem_tok_type`, or -1 otherwise. A plain lowercase
+// identifier — a variable, parameter, receiver or callable name — yields -1.
+fn classify_lowercase_type_at(line string, start int, end int, word string) int {
+	if word == '_' || word in v_keywords || word in v_builtins || word in v_builtin_types {
+		return -1
+	}
+	n := line.len
+	mut p := 0
+	for p < n && (line[p] == ` ` || line[p] == `\t`) {
+		p++
+	}
+	if line[p..].starts_with('pub ') {
+		p += 4
+		for p < n && (line[p] == ` ` || line[p] == `\t`) {
+			p++
+		}
+	}
+	// Type-declaration headers: `struct foo`, `type foo`, `enum foo`, `interface foo`.
+	for kw in ['struct ', 'type ', 'enum ', 'interface '] {
+		if line[p..].starts_with(kw) {
+			mut ws := p + kw.len
+			for ws < n && (line[ws] == ` ` || line[ws] == `\t`) {
+				ws++
+			}
+			mut w_end := ws
+			for w_end < n && is_ident_char(line[w_end]) {
+				w_end++
+			}
+			if ws == start && w_end == end {
+				return sem_tok_type
+			}
+			return -1
+		}
+	}
+	// Function signatures only: `fn` / `pub fn`.
+	if !line[p..].starts_with('fn ') {
+		return -1
+	}
+	return classify_fn_signature_type(line, p + 3, start, end)
+}
+
+// classify_fn_signature_type classifies a lowercase word inside a `fn` signature declared
+// on `line` (`sig_start` is just past `fn `): a receiver/parameter type, or the return type
+// between the closing `)` of the signature and the body. A callable name is never a type.
+fn classify_fn_signature_type(line string, sig_start int, start int, end int) int {
+	n := line.len
+	mut groups := []ByteSpan{}
+	mut i := sig_start
+	for i < n {
+		if line[i] == `(` {
+			open := i
+			mut depth := 0
+			mut j := open
+			for j < n {
+				if line[j] == `(` {
+					depth++
+				} else if line[j] == `)` {
+					depth--
+					if depth == 0 {
+						break
+					}
+				}
+				j++
+			}
+			if j < n {
+				groups << ByteSpan{
+					start: open
+					end:   j
+				}
+				i = j + 1
+				continue
+			}
+		}
+		i++
+	}
+	if groups.len == 0 {
+		return -1
+	}
+	last_close := groups[groups.len - 1].end
+	mut body_open := last_close + 1
+	for body_open < n && line[body_open] != `{` {
+		body_open++
+	}
+	if body_open >= n {
+		body_open = n
+	}
+	for g in groups {
+		g_open := g.start
+		g_close := g.end
+		if start > g_open && end <= g_close {
+			if is_signature_type_word(line, g_open, g_close, start, end) {
+				return sem_tok_type
+			}
+			return -1
+		}
+	}
+	if start >= last_close + 1 && end <= body_open {
+		// A return type is the non-callable word ahead of the body. A word followed by
+		// `(` would be the method's name / a bound function, not the return type.
+		mut q := end
+		for q < body_open && (line[q] == ` ` || line[q] == `\t`) {
+			q++
+		}
+		if !(q < body_open && line[q] == `(`) {
+			return sem_tok_type
+		}
+	}
+	return -1
+}
+
+// is_signature_type_word reports whether the word at `[start, end)` inside the paren group
+// `line[open..close]` is a type (not the parameter/receiver name, nor an anonymous `_`).
+fn is_signature_type_word(line string, open int, close int, start int, end int) bool {
+	name_spans := param_name_spans(line, open, close)
+	for ns in name_spans {
+		if ns.start == start && ns.end == end {
+			return false
+		}
+	}
+	return true
+}
+
+// param_name_spans returns the [start, end) byte spans of every parameter/receiver name in
+// the paren group `line[open..close]`, i.e. the first identifier of each comma-separated
+// parameter, after any `mut`/`shared`/`atomic` modifier and ignoring anonymous `_`.
+fn param_name_spans(line string, open int, close int) []ByteSpan {
+	mut names := []ByteSpan{}
+	mut at_segment_start := true
+	mut i := open + 1
+	for i < close {
+		c := line[i]
+		if c == `,` {
+			at_segment_start = true
+			i++
+			continue
+		}
+		if at_segment_start {
+			if c == ` ` || c == `\t` {
+				i++
+				continue
+			}
+			if is_ident_start(c) {
+				w_start := i
+				for i < close && is_ident_char(line[i]) {
+					i++
+				}
+				w := line[w_start..i]
+				if w in ['mut', 'shared', 'atomic'] {
+					at_segment_start = true // skip the modifier, the name follows
+					continue
+				}
+				if w != '_' {
+					names << ByteSpan{
+						start: w_start
+						end:   i
+					}
+				}
+				at_segment_start = false
+			}
+			continue
+		}
+		i++
+	}
+	return names
 }
 
 fn is_method_declaration_identifier(line string, start int) bool {
