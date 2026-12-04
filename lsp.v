@@ -177,12 +177,17 @@ struct PublishDiagnosticsParams {
 
 // LSPDiagnostic represents a diagnostic, such as a compiler error or warning.
 struct LSPDiagnostic {
-	range    LSPRange
-	message  string
-	severity int
-	source   ?string @[json: 'source'] // diagnostic source identifier, e.g. 'vlang'
-	code     ?string @[json: 'code']   // optional diagnostic code, e.g. 'unused_variable'
-	tags     ?[]int  @[json: 'tags']   // 1 = unnecessary, 2 = deprecated
+	range            LSPRange
+	message          string
+	severity         int
+	source           ?string          @[json: 'source'] // diagnostic source identifier, e.g. 'vlang'
+	code             ?string          @[json: 'code']   // optional diagnostic code, e.g. 'unused_variable'
+	code_description ?CodeDescription @[json: 'codeDescription']
+	tags             ?[]int           @[json: 'tags'] // 1 = unnecessary, 2 = deprecated
+}
+
+struct CodeDescription {
+	href string
 }
 
 // LSPRange represents a range in a text document.

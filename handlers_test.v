@@ -4100,6 +4100,30 @@ fn test_v_error_to_lsp_diagnostic_always_error_severity() {
 	assert diag.severity == 1 // Always Error severity
 }
 
+fn test_v_error_to_lsp_diagnostic_omits_missing_doc_links() {
+	v_err := JsonError{
+		path:    '/test/file.v'
+		message: 'undefined variable `foo`'
+		line_nr: 1
+		col:     1
+		len:     1
+	}
+	diag := v_error_to_lsp_diagnostic(v_err)
+	assert diag.code or { '' } == 'E_CHECK_UNDEFINED_VAR'
+	assert diag.code_description == none, 'no doc page exists for agent codes yet'
+
+	linked := JsonError{
+		path:    '/test/file.v'
+		message: 'undefined variable `foo`'
+		line_nr: 1
+		col:     1
+		len:     1
+		doc_url: 'https://example.com/docs/E_CHECK_UNDEFINED_VAR'
+	}
+	linked_diag := v_error_to_lsp_diagnostic(linked)
+	assert (linked_diag.code_description or { CodeDescription{} }).href == 'https://example.com/docs/E_CHECK_UNDEFINED_VAR'
+}
+
 fn test_multifile_tracking() {
 	mut app := create_test_app()
 	defer {
