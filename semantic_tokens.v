@@ -86,7 +86,7 @@ fn semantic_source_tokens(content string, mode string, enc PositionEncoding, las
 			import_aliases[binding.alias] = true
 		}
 	}
-	constant_variables, mutable_variables, parameter_variables, receiver_parameter_variables, line_scopes := collect_const_and_mut_variables(lines)
+	constant_variables, mutable_variables, parameter_variables, receiver_parameter_variables, line_scopes := collect_bindings_and_scopes(lines)
 	mut state := TokenizeState{
 		import_aliases:               import_aliases
 		constant_variables:           constant_variables
@@ -340,12 +340,12 @@ fn tokenize_v_code(line string, from int, to int, line_idx int, mut state Tokeni
 	}
 }
 
-// collect_const_and_mut_variables walks `lines` and returns two binding-key maps — global
-// consts (scope 0) in `constant`, and mutable bindings (`mut :=' locals, `mut`
-// parameters, and struct fields under a `mut:` section) in `mutable`, plus the ordinary
-// parameter and receiver bindings — together with the per-line function scope. It is a
+// collect_bindings_and_scopes walks `lines` and returns binding-key maps — global consts
+// (scope 0) in `constant`, mutable bindings (`mut :=' locals, `mut` parameters and struct
+// fields under a `mut:` section) in `mutable`, ordinary `parameter` bindings, and the
+// `receiver_parameter` bindings — together with the per-line function scope. It is a
 // line-based heuristic, not a full parser.
-fn collect_const_and_mut_variables(lines []string) (map[string]bool, map[string]bool, map[string]bool, map[string]bool, []int) {
+fn collect_bindings_and_scopes(lines []string) (map[string]bool, map[string]bool, map[string]bool, map[string]bool, []int) {
 	mut constant := map[string]bool{}
 	mut mutable := map[string]bool{}
 	mut parameter := map[string]bool{}
@@ -382,13 +382,13 @@ fn collect_const_and_mut_variables(lines []string) (map[string]bool, map[string]
 			}
 			if eq := line.index('=') {
 				// consts are only legal at module level, so their scope is always 0.
-				mark_variable_binding(line[..eq].trim_space(), 0, mut constant)
+				record_binding(line[..eq].trim_space(), 0, mut constant)
 			}
 			continue
 		}
 		if line.starts_with('const ') {
 			if eq := line.index('=') {
-				mark_variable_binding(line[6..eq].trim_space(), 0, mut constant)
+				record_binding(line[6..eq].trim_space(), 0, mut constant)
 			}
 		}
 		if assign := line.index(' := ') {
@@ -400,12 +400,13 @@ fn collect_const_and_mut_variables(lines []string) (map[string]bool, map[string]
 				for name in names.split(',') {
 					fields := name.fields()
 					if fields.len > 0 {
-						mark_variable_binding(fields.last(), variable_scope, mut mutable)
+						record_binding(fields.last(), variable_scope, mut mutable)
 					}
 				}
 			}
 		}
-		collect_fn_parameter_bindings(line, variable_scope, mut mutable, mut parameter, mut receiver_parameter)
+		collect_parameter_and_receiver_bindings(line, variable_scope, mut mutable, mut parameter,
+			mut receiver_parameter)
 		collect_for_loop_mut_bindings(line, variable_scope, mut mutable)
 		collect_if_mut_bindings(line, variable_scope, mut mutable)
 		collect_struct_mut_fields(line, mut struct_scan, mut mutable)
@@ -469,7 +470,7 @@ fn collect_struct_mut_fields(line string, mut s StructScanState, mut mutable map
 			// The opening line of a nested struct (or the struct's own closing brace
 			// overlay) is not a field of the enclosing one, so only record plain names.
 			if name != 'mut' && name != 'struct' && name != '{' && name != '}' {
-				mark_variable_binding(name, 0, mut mutable)
+				record_binding(name, 0, mut mutable)
 			}
 		}
 	}
@@ -480,7 +481,11 @@ fn collect_struct_mut_fields(line string, mut s StructScanState, mut mutable map
 	}
 }
 
-fn collect_fn_parameter_bindings(line string, variable_scope int, mut mutable map[string]bool,
+// collect_parameter_and_receiver_bindings scans a `fn` / `pub fn` declaration line and
+// records each parameter name in `parameter` and the method's receiver (the first paren
+// group, when the line is a method) in `receiver_parameter`. `mut`-declared names are
+// also recorded in `mutable`.
+fn collect_parameter_and_receiver_bindings(line string, variable_scope int, mut mutable map[string]bool,
 	mut parameter map[string]bool, mut receiver_parameter map[string]bool) {
 	stripped := if line.starts_with('pub fn ') {
 		line[7..]
@@ -498,7 +503,7 @@ fn collect_fn_parameter_bindings(line string, variable_scope int, mut mutable ma
 		close := open + 1 + close_offset
 		// A method's first paren group is the receiver when a method-name token followed
 		// by another `(` appears after it.
-		is_receiver := group_idx == 0 && method_name_follows(stripped, close)
+		is_receiver := group_idx == 0 && is_method_receiver_group(stripped, close)
 		for raw_parameter in split_top_level_commas(stripped[open + 1..close]) {
 			parts := raw_parameter.trim_space().fields()
 			if parts.len < 2 {
@@ -508,13 +513,13 @@ fn collect_fn_parameter_bindings(line string, variable_scope int, mut mutable ma
 			is_mut := parts[0] == 'mut'
 			name := if is_mut && parts.len > 1 { parts[1] } else { parts[0] }
 			if is_receiver {
-				mark_variable_binding(name, variable_scope, mut receiver_parameter)
+				record_binding(name, variable_scope, mut receiver_parameter)
 			} else {
-				mark_variable_binding(name, variable_scope, mut parameter)
+				record_binding(name, variable_scope, mut parameter)
 			}
 			// Only `mut` bindings are tracked for the mutable modifier.
 			if is_mut && 1 < parts.len - 1 {
-				mark_variable_binding(name, variable_scope, mut mutable)
+				record_binding(name, variable_scope, mut mutable)
 			}
 		}
 		search_start = close + 1
@@ -522,10 +527,11 @@ fn collect_fn_parameter_bindings(line string, variable_scope int, mut mutable ma
 	}
 }
 
-// generic_call_paren returns the column of the `(` that follows the identifier ending
-// at word_end, skipping an optional balanced generic list `[...]` and whitespace between
-// them, or -1 when the identifier is not (optionally generic-)called here.
-fn generic_call_paren(line string, word_end int) int {
+// call_paren_follows reports whether the identifier ending at `word_end` is invoked as a
+// call — i.e. it is followed (optionally after a balanced generic list `[...]` and
+// whitespace) by an opening `(`. Returns false when nothing but whitespace/non-paren chars
+// follow, so a bare function reference (`f := identity[int]`) is not a call.
+fn call_paren_follows(line string, word_end int) bool {
 	mut i := word_end
 	for i < line.len && (line[i] == ` ` || line[i] == `\t`) {
 		i++
@@ -559,16 +565,13 @@ fn generic_call_paren(line string, word_end int) int {
 			i++
 		}
 	}
-	if i < line.len && line[i] == `(` {
-		return i
-	}
-	return -1
+	return i < line.len && line[i] == `(`
 }
 
-// method_name_follows reports whether the text after a closing `)` at `close` begins
-// with an identifier (the method name) followed by an optional generic list and another
-// `(` — i.e. this `)` closes a receiver group rather than an ordinary parameter list.
-fn method_name_follows(s string, close int) bool {
+// is_method_receiver_group reports whether the paren group closed by the `)` at `close`
+// is a method receiver — i.e. an identifier (the method name) followed by an optional
+// generic list and another `(` begins after it — rather than an ordinary parameter list.
+fn is_method_receiver_group(s string, close int) bool {
 	mut i := close + 1
 	for i < s.len && (s[i] == ` ` || s[i] == `\t`) {
 		i++
@@ -579,7 +582,7 @@ fn method_name_follows(s string, close int) bool {
 	for i < s.len && is_ident_char(s[i]) {
 		i++
 	}
-	return generic_call_paren(s, i) >= 0
+	return call_paren_follows(s, i)
 }
 
 fn variable_binding_key(variable_scope int, name string) string {
@@ -596,7 +599,7 @@ fn collect_for_loop_mut_bindings(line string, variable_scope int, mut mutable ma
 	head_words := head.fields()
 	for i, w in head_words {
 		if w == 'mut' && i + 1 < head_words.len {
-			mark_variable_binding(head_words[i + 1], variable_scope, mut mutable)
+			record_binding(head_words[i + 1], variable_scope, mut mutable)
 		}
 	}
 }
@@ -614,12 +617,12 @@ fn collect_if_mut_bindings(line string, variable_scope int, mut mutable map[stri
 	lhs_words := lhs.fields()
 	for i, w in lhs_words {
 		if w == 'mut' && i + 1 < lhs_words.len {
-			mark_variable_binding(lhs_words[i + 1], variable_scope, mut mutable)
+			record_binding(lhs_words[i + 1], variable_scope, mut mutable)
 		}
 	}
 }
 
-fn mark_variable_binding(name string, variable_scope int, mut bindings map[string]bool) {
+fn record_binding(name string, variable_scope int, mut bindings map[string]bool) {
 	if name == '' || name == '_' {
 		return
 	}
@@ -646,7 +649,7 @@ fn classify_v_identifier_at(line string, start int, end int, word string, import
 	for prev >= 0 && (line[prev] == ` ` || line[prev] == `\t`) {
 		prev--
 	}
-	if generic_call_paren(line, end) >= 0 {
+	if call_paren_follows(line, end) {
 		if prev >= 0 && line[prev] == `.` {
 			receiver := identifier_before_dot(line, prev)
 			if receiver in import_aliases {

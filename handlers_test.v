@@ -16403,32 +16403,32 @@ fn test_cov_semantic_token_types_legend() {
 		'constant index parity'
 }
 
-fn test_cov_variable_binding_key_and_mark() {
+fn test_cov_variable_binding_key_and_record() {
 	assert variable_binding_key(1, 'x') == '1:x', 'scope qualified key'
 	mut constant := map[string]bool{}
 	mut mutable := map[string]bool{}
 	mut parameter := map[string]bool{}
 	mut receiver := map[string]bool{}
-	mark_variable_binding('x', 0, mut constant)
+	record_binding('x', 0, mut constant)
 	assert constant['0:x'], 'const is tracked in constant map'
-	mark_variable_binding('y', 1, mut mutable)
+	record_binding('y', 1, mut mutable)
 	assert mutable['1:y'], 'mut binding is mutable'
-	mark_variable_binding('_', 1, mut mutable)
-	mark_variable_binding('', 1, mut mutable)
+	record_binding('_', 1, mut mutable)
+	record_binding('', 1, mut mutable)
 	assert mutable.len == 1, 'blank names are skipped'
-	collect_fn_parameter_bindings('fn foo(a int, mut b string)', 2, mut mutable, mut parameter,
-		mut receiver)
+	collect_parameter_and_receiver_bindings('fn foo(a int, mut b string)', 2, mut mutable,
+		mut parameter, mut receiver)
 	assert !('2:a' in mutable), 'immutable parameter is not mutable'
 	assert mutable['2:b'], 'mut parameter is mutable'
 	assert parameter['2:a'] && parameter['2:b'], 'both parameters are recorded'
 	assert receiver.len == 0, 'plain fn has no receiver'
 }
 
-fn test_cov_collect_fn_parameter_bindings_receiver() {
+fn test_cov_collect_parameter_and_receiver_receiver() {
 	mut mutable := map[string]bool{}
 	mut parameter := map[string]bool{}
 	mut receiver := map[string]bool{}
-	collect_fn_parameter_bindings('pub fn (mut app App) run(ctx Context)', 1, mut mutable,
+	collect_parameter_and_receiver_bindings('pub fn (mut app App) run(ctx Context)', 1, mut mutable,
 		mut parameter, mut receiver)
 	assert receiver['1:app'], 'receiver is recorded as receiver parameter'
 	assert !('1:app' in parameter), 'receiver is not an ordinary parameter'
@@ -16438,19 +16438,19 @@ fn test_cov_collect_fn_parameter_bindings_receiver() {
 	assert !('1:ctx' in mutable), 'immutable parameter is not mutable'
 }
 
-fn test_cov_generic_call_paren() {
+fn test_cov_call_paren_follows() {
 	// generic function call and definition both find the calling `(`
-	assert generic_call_paren('identity[int](5)', 8) == 13, 'generic fn call paren'
-	assert generic_call_paren('fn identity[T](value T)', 11) == 14, 'generic fn def paren'
-	assert generic_call_paren('obj.method[string](x)', 10) == 18, 'generic method call paren'
+	assert call_paren_follows('identity[int](5)', 8), 'generic fn call paren'
+	assert call_paren_follows('fn identity[T](value T)', 11), 'generic fn def paren'
+	assert call_paren_follows('obj.method[string](x)', 10), 'generic method call paren'
 	// plain, non-generic call still works
-	assert generic_call_paren('foo(x)', 3) == 3, 'plain call paren'
-	assert generic_call_paren('identity(6)', 8) == 8, 'inferred call paren'
+	assert call_paren_follows('foo(x)', 3), 'plain call paren'
+	assert call_paren_follows('identity(6)', 8), 'inferred call paren'
 	// nested generic args stay balanced
-	assert generic_call_paren('identity[map[string]int](x)', 8) == 24, 'nested bracket type arg'
-	assert generic_call_paren('identity[map[string][]int](x)', 8) == 26, 'nested array type arg'
+	assert call_paren_follows('identity[map[string]int](x)', 8), 'nested bracket type arg'
+	assert call_paren_follows('identity[map[string][]int](x)', 8), 'nested array type arg'
 	// a generic list with no following `(` is not a call
-	assert generic_call_paren('y := identity[int]', 14) == -1, 'generic fn value is not a call'
+	assert !call_paren_follows('y := identity[int]', 14), 'generic fn value is not a call'
 }
 
 fn test_cov_split_top_level_commas_generics() {
@@ -16460,20 +16460,20 @@ fn test_cov_split_top_level_commas_generics() {
 	assert split_top_level_commas('mut s State[A, B], c int') == ['mut s State[A, B]', ' c int'], 'mut generic type'
 }
 
-fn test_cov_method_name_follows_generics() {
+fn test_cov_is_method_receiver_group_generics() {
 	// an interposed generic list after the method name is still a method (receiver case)
-	assert method_name_follows('(b Box[T]) transform[U](c U)', 9), 'generic method receiver'
-	assert method_name_follows('(mut app App) run(ctx)', 14), 'plain method receiver'
+	assert is_method_receiver_group('(b Box[T]) transform[U](c U)', 9), 'generic method receiver'
+	assert is_method_receiver_group('(mut app App) run(ctx)', 14), 'plain method receiver'
 	// a plain function parameter list is not a receiver
-	assert !method_name_follows('(a int) {', 6), 'plain fn params have no receiver'
+	assert !is_method_receiver_group('(a int) {', 6), 'plain fn params have no receiver'
 }
 
-fn test_cov_collect_fn_parameter_bindings_generics() {
+fn test_cov_collect_parameter_and_receiver_generics() {
 	mut mutable := map[string]bool{}
 	mut parameter := map[string]bool{}
 	mut receiver := map[string]bool{}
 	// generic function: value is a parameter, no receiver
-	collect_fn_parameter_bindings('fn identity[T](value T) T', 1, mut mutable, mut parameter,
+	collect_parameter_and_receiver_bindings('fn identity[T](value T) T', 1, mut mutable, mut parameter,
 		mut receiver)
 	assert parameter['1:value'], 'generic fn param is recorded'
 	assert receiver.len == 0, 'generic fn has no receiver'
@@ -16481,7 +16481,7 @@ fn test_cov_collect_fn_parameter_bindings_generics() {
 	mut mutable2 := map[string]bool{}
 	mut parameter2 := map[string]bool{}
 	mut receiver2 := map[string]bool{}
-	collect_fn_parameter_bindings('fn (b Box[T]) transform[U](c U) U', 2, mut mutable2,
+	collect_parameter_and_receiver_bindings('fn (b Box[T]) transform[U](c U) U', 2, mut mutable2,
 		mut parameter2, mut receiver2)
 	assert receiver2['2:b'], 'generic method receiver is recorded'
 	assert parameter2['2:c'], 'generic method ordinary param is recorded'
@@ -16491,7 +16491,7 @@ fn test_cov_collect_fn_parameter_bindings_generics() {
 	mut mutable3 := map[string]bool{}
 	mut parameter3 := map[string]bool{}
 	mut receiver3 := map[string]bool{}
-	collect_fn_parameter_bindings('fn (p Pair[A, B]) first() A', 3, mut mutable3, mut parameter3,
+	collect_parameter_and_receiver_bindings('fn (p Pair[A, B]) first() A', 3, mut mutable3, mut parameter3,
 		mut receiver3)
 	assert receiver3['3:p'], 'multi-generic receiver name is captured once'
 	assert !('3:A' in receiver3) && !('3:B' in receiver3), 'type args are not receivers'
@@ -16499,14 +16499,14 @@ fn test_cov_collect_fn_parameter_bindings_generics() {
 	mut mutable4 := map[string]bool{}
 	mut parameter4 := map[string]bool{}
 	mut receiver4 := map[string]bool{}
-	collect_fn_parameter_bindings('fn f(a Foo[X, Y], c int) Z', 4, mut mutable4, mut parameter4,
-		mut receiver4)
+	collect_parameter_and_receiver_bindings('fn f(a Foo[X, Y], c int) Z', 4, mut mutable4,
+		mut parameter4, mut receiver4)
 	assert parameter4['4:a'] && parameter4['4:c'], 'both generic params recorded'
 	assert !('4:X' in parameter4) && !('4:Y' in parameter4), 'no spurious type names'
 }
 
-fn test_cov_collect_const_and_mut_variables() {
-	constant, mutable, parameter, receiver, scopes := collect_const_and_mut_variables([
+fn test_cov_collect_bindings_and_scopes() {
+	constant, mutable, parameter, receiver, scopes := collect_bindings_and_scopes([
 		'const x = 1',
 		'fn main() {',
 		'\ty := 2',
