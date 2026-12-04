@@ -10628,6 +10628,100 @@ fn test_semantic_tokens_struct_section_markers_are_keywords() {
 	assert pub_marker.len == 1 && pub_marker[0].type_idx == sem_tok_keyword && pub_marker[0].mod_bits == 0, '`pub:` struct section marker is a keyword'
 }
 
+fn test_semantic_tokens_v_attribute_forms() {
+	content := 'struct Opts {\n' +
+		'\t@[params]\n\tmem_size u32\n' +
+		"\t@[json: 'name']\n\tlabel string\n" +
+		'\t@[if windows]\n\tenabled bool\n' +
+		'\t@[flag; keep_args_alive]\n\tflags u32\n' +
+		"\t@[deprecated: 'use other']\n\told int\n" +
+		'\t@[module.attr]\n\tq int\n' +
+		"\t@[deprecated_after: '2026-01-31']\n\tdate int\n" +
+		'\t@[my_attr: 7]\n\tn int\n' +
+		'\t@[show(args)]\n\targs int\n' +
+		'}\n'
+	lines := content.split_into_lines()
+	tokens := tokenize_v_source(content)
+	// Every attribute-name word inside `@[...]` is `attribute` with no modifier.
+	names := ['params', 'json', 'if', 'windows', 'flag', 'keep_args_alive', 'deprecated', 'module.attr',
+		'deprecated_after', 'my_attr', 'show']
+	mut attr_toks := []SemToken{}
+	for i, name in names {
+		// Find the token whose text equals the name on the attribute line.
+		found := tokens.filter(it.type_idx == sem_tok_attribute && lines[it.line][it.start..it.start + it.length] == name)
+		assert found.len == 1, 'attribute name `${name}` is tokenized exactly once (found ${found.len})'
+		attr_toks << found[0]
+	}
+	for t in attr_toks {
+		assert t.mod_bits == 0, 'attribute token (${lines[t.line][t.start..t.start + t.length]}) has no modifier'
+	}
+	// String argument values keep their natural type.
+	json_val := tokens.filter(it.type_idx == sem_tok_string && lines[it.line][it.start..it.start + it.length] == "'name'")
+	assert json_val.len == 1, 'json string value is a string token'
+	dep_val := tokens.filter(it.type_idx == sem_tok_string && lines[it.line][it.start..it.start + it.length] == "'use other'")
+	assert dep_val.len == 1, 'deprecated string value is a string token'
+	date_val := tokens.filter(it.type_idx == sem_tok_string && lines[it.line][it.start..it.start + it.length] == "'2026-01-31'")
+	assert date_val.len == 1, 'deprecated_after date value is a string token'
+	// Number argument values keep their natural type.
+	num_val := tokens.filter(it.type_idx == sem_tok_number && lines[it.line][it.start..it.start + it.length] == '7')
+	assert num_val.len == 1, 'my_attr numeric value is a number token'
+	// The qualified attribute name is a single `attribute` token spanning the dot.
+	qname := tokens.filter(it.type_idx == sem_tok_attribute && lines[it.line][it.start..it.start + it.length] == 'module.attr')
+	assert qname.len == 1, 'qualified attribute name is one attribute token'
+	// The field declaration following an attribute is a plain identifier, not an
+	// `attribute` or a mutated value.
+	label_name := tokens.filter(it.line == 4 && lines[4][it.start..it.start + it.length] == 'label')
+	assert label_name.len == 1 && label_name[0].type_idx != sem_tok_attribute, 'field declaration after attribute is not an attribute'
+}
+
+fn test_semantic_tokens_v_attribute_call_named_args() {
+	// A function-call-style attribute with named arguments:
+	// `@[attr(arg1: 1, arg2: 'str')]`. The attribute name is `attribute`; the
+	// named-arg keys are `property` (like struct/`[params]` field keys); the
+	// values keep their natural types.
+	content := "@[custom(mem_size: 1, name: 'str')]\nstruct Foo {\n\tx int\n}\n"
+	lines := content.split_into_lines()
+	tokens := tokenize_v_source(content)
+	// The attribute name stays `attribute`.
+	attr_name := tokens.filter(it.line == 0 && lines[0][it.start..it.start + it.length] == 'custom')
+	assert attr_name.len == 1 && attr_name[0].type_idx == sem_tok_attribute, 'call-style attribute name is attribute'
+	// The named-arg keys are `property`.
+	mem_key := tokens.filter(it.line == 0 && lines[0][it.start..it.start + it.length] == 'mem_size')
+	assert mem_key.len == 1 && mem_key[0].type_idx == sem_tok_property, 'named arg key `mem_size` is property'
+	name_key := tokens.filter(it.line == 0 && lines[0][it.start..it.start + it.length] == 'name')
+	assert name_key.len == 1 && name_key[0].type_idx == sem_tok_property, 'named arg key `name` is property'
+	// None of the call-style keys carries a modifier.
+	assert mem_key[0].mod_bits == 0 && name_key[0].mod_bits == 0, 'named arg keys have no modifier'
+	// The values keep their natural types.
+	num_val := tokens.filter(it.line == 0 && lines[0][it.start..it.start + it.length] == '1')
+	assert num_val.len == 1 && num_val[0].type_idx == sem_tok_number, 'numeric arg value stays number'
+	str_val := tokens.filter(it.line == 0 && lines[0][it.start..it.start + it.length] == "'str'")
+	assert str_val.len == 1 && str_val[0].type_idx == sem_tok_string, 'string arg value stays string'
+}
+
+fn test_semantic_tokens_v_attribute_multiline() {
+	// A multi-line attribute `@[\n\tattrs\n]` spans two source lines.
+	content := 'fn f() {\n\t@[\n\t\tdirect_array_access\n\t]\n\t_ := 1\n}\n'
+	lines := content.split_into_lines()
+	tokens := tokenize_v_source(content)
+	name := tokens.filter(it.type_idx == sem_tok_attribute && lines[it.line][it.start..it.start + it.length] == 'direct_array_access')
+	assert name.len == 1, 'multi-line attribute name is tokenized once'
+	// The closing `]` on its own line is an attribute token.
+	close_tok := tokens.filter(it.line == 3 && lines[3][it.start..it.start + it.length] == ']')
+	assert close_tok.len == 1 && close_tok[0].type_idx == sem_tok_attribute, 'multi-line attribute closing bracket is attribute'
+}
+
+fn test_semantic_tokens_v_attribute_does_not_break_array_index() {
+	// An `arr[0]` array index must not be treated as an attribute.
+	content := 'fn main() {\n\tarr := [1, 2, 3]\n\tfirst := arr[0]\n\t_ := arr\n\t_ := first\n}\n'
+	lines := content.split_into_lines()
+	tokens := tokenize_v_source(content)
+	assert tokens.filter(it.type_idx == sem_tok_attribute).len == 0, 'no attribute tokens produced for an array index'
+	// The `arr` in `arr[0]` (line 2, tab then identifier) stays a plain variable.
+	arr_use := tokens.filter(it.line == 2 && lines[2][it.start..it.start + it.length] == 'arr')
+	assert arr_use.len == 1 && arr_use[0].type_idx == sem_tok_variable, 'array variable in an index expression is a variable'
+}
+
 fn test_semantic_tokens_mutable_modifier_on_for_loop_element() {
 	content := 'fn main() {\n\tnums := [1, 2, 3]\n\tfor mut n in nums {\n\t\tn *= 2\n\t}\n' +
 		'\tfor i, mut v in nums {\n\t}\n}\n'
@@ -16468,8 +16562,9 @@ fn test_cov_semantic_token_types_legend() {
 	assert types[10] == 'macro', 'macro is legend index 10'
 	assert types[11] == 'parameter', 'parameter is legend index 11'
 	assert types[12] == 'receiverParameter', 'receiverParameter is legend index 12'
-	assert sem_tok_macro == 10 && sem_tok_parameter == 11 && sem_tok_receiver_parameter == 12,
-		'constant index parity'
+	assert types[13] == 'attribute', 'attribute is legend index 13'
+	assert sem_tok_macro == 10 && sem_tok_parameter == 11 && sem_tok_receiver_parameter == 12
+		&& sem_tok_attribute == 13, 'constant index parity'
 }
 
 fn test_cov_variable_binding_key_and_record() {
