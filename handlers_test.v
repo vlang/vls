@@ -10494,28 +10494,65 @@ fn test_semantic_tokens_classify_receivers_parameters_and_reused_variables() {
 	assert tokens.any(it.line == 5 && it.start == 9 && it.type_idx == sem_tok_variable)
 }
 
-fn test_semantic_tokens_apply_readonly_modifier_without_coloring_properties() {
+fn test_semantic_tokens_constant_and_mutable_modifiers_without_coloring_properties() {
 	content := 'fn main() {\n\tpeople := Person{}\n\tpeople.name = "Andre"\n' +
 		'\tmut others := []Person{}\n\tothers << people\n}\n'
 	tokens := tokenize_v_source(content)
 	people_tokens := tokens.filter(it.type_idx == sem_tok_variable
 		&& content.split_into_lines()[it.line][it.start..it.start + it.length] == 'people')
 	assert people_tokens.len == 3
-	assert people_tokens.all(it.mod_bits == sem_mod_readonly)
+	assert people_tokens.all(it.mod_bits == 0), 'immutable local gets no modifier'
 	assert tokens.any(it.line == 2 && it.start == 8 && it.type_idx == sem_tok_property
 		&& it.mod_bits == 0)
 	assert tokens.any(it.line == 4 && it.start == 1 && it.type_idx == sem_tok_variable
-		&& it.mod_bits == 0)
+		&& it.mod_bits == sem_mod_mutable)
 }
 
-fn test_semantic_tokens_keep_readonly_modifier_scoped_to_function() {
+fn test_semantic_tokens_mutable_modifier_scoped_to_function() {
 	content := 'fn read(app &App) {\n\tdump(app)\n}\n\nfn main() {\n\tmut app := &App{}\n' +
 		'\tdump(app)\n}\n'
 	tokens := tokenize_v_source(content)
 	assert tokens.any(it.line == 1 && it.start == 6 && it.type_idx == sem_tok_variable
-		&& it.mod_bits == sem_mod_readonly)
-	assert tokens.any(it.line == 6 && it.start == 6 && it.type_idx == sem_tok_variable
 		&& it.mod_bits == 0)
+	assert tokens.any(it.line == 6 && it.start == 6 && it.type_idx == sem_tok_variable
+		&& it.mod_bits == sem_mod_mutable)
+}
+
+fn test_semantic_tokens_constant_modifier_get_only_global_consts() {
+	content := 'const limit = 10\nfn use_it() {\n\tdump(limit)\n}\nfn shadow_it() {\n' +
+		'\tmut limit := 0\n\tdump(limit)\n}\n'
+	lines := content.split_into_lines()
+	tokens := tokenize_v_source(content)
+	limit_on := fn [lines] (t []SemToken, ln int) []SemToken {
+		return t.filter(it.line == ln && it.type_idx == sem_tok_variable
+			&& lines[it.line][it.start..it.start + it.length] == 'limit')
+	}
+	// `limit` referenced in use_it matches the global const (scope 0) and is constant.
+	use_it := limit_on(tokens, 2)
+	assert use_it.len == 1 && use_it[0].mod_bits == sem_mod_constant
+	// A `mut limit` local shadows the const name: both its declaration and its use are
+	// mutable, never constant.
+	shadow_decl := limit_on(tokens, 5)
+	shadow_use := limit_on(tokens, 6)
+	assert shadow_decl.len == 1 && shadow_decl[0].mod_bits == sem_mod_mutable
+	assert shadow_use.len == 1 && shadow_use[0].mod_bits == sem_mod_mutable
+}
+
+fn test_semantic_tokens_mutable_modifier_on_mut_struct_fields() {
+	content := 'struct Counter {\nmut:\n\tcount int\n\tname string\npub:\n\tpub_count int\n}\n'
+	lines := content.split_into_lines()
+	tokens := tokenize_v_source(content)
+	// Declaration of a field under `mut:` carries the mutable modifier.
+	count_decl := tokens.filter(it.line == 2 && it.type_idx == sem_tok_variable
+		&& lines[2][it.start..it.start + it.length] == 'count')
+	assert count_decl.len == 1 && count_decl[0].mod_bits == sem_mod_mutable
+	name_decl := tokens.filter(it.line == 3 && it.type_idx == sem_tok_variable
+		&& lines[3][it.start..it.start + it.length] == 'name')
+	assert name_decl.len == 1 && name_decl[0].mod_bits == sem_mod_mutable
+	// A field under the default (immutable) section gets no modifier.
+	pub_decl := tokens.filter(it.line == 5 && it.type_idx == sem_tok_variable
+		&& lines[5][it.start..it.start + it.length] == 'pub_count')
+	assert pub_decl.len == 1 && pub_decl[0].mod_bits == 0
 }
 
 fn test_semantic_tokens_returns_empty_object_for_empty_file() {
@@ -16233,30 +16270,33 @@ fn test_cov_is_fn_parameter_highlight() {
 // Coverage for semantic_tokens.v.
 
 fn test_cov_semantic_token_modifiers_legend() {
-	assert semantic_token_modifiers() == ['declaration', 'readonly', 'defaultLibrary'], 'modifier legend'
+	assert semantic_token_modifiers() == ['declaration', 'constant', 'mutable', 'defaultLibrary'],
+		'modifier legend'
 }
 
 fn test_cov_variable_binding_key_and_mark() {
 	assert variable_binding_key(1, 'x') == '1:x', 'scope qualified key'
-	mut readonly := map[string]bool{}
+	mut constant := map[string]bool{}
 	mut mutable := map[string]bool{}
-	mark_variable_binding('x', false, 1, mut readonly, mut mutable)
-	assert readonly['1:x'], 'immutable binding is readonly'
-	mark_variable_binding('y', true, 1, mut readonly, mut mutable)
+	mark_variable_binding('x', 0, mut constant)
+	assert constant['0:x'], 'const is tracked in constant map'
+	mark_variable_binding('y', 1, mut mutable)
 	assert mutable['1:y'], 'mut binding is mutable'
-	mark_variable_binding('_', false, 1, mut readonly, mut mutable)
-	mark_variable_binding('', false, 1, mut readonly, mut mutable)
-	assert readonly.len == 1, 'blank names are skipped'
-	collect_fn_parameter_bindings('fn foo(a int, mut b string)', 2, mut readonly, mut mutable)
-	assert readonly['2:a'], 'parameter is readonly'
+	mark_variable_binding('_', 1, mut mutable)
+	mark_variable_binding('', 1, mut mutable)
+	assert mutable.len == 1, 'blank names are skipped'
+	collect_fn_parameter_bindings('fn foo(a int, mut b string)', 2, mut mutable)
+	assert !('2:a' in mutable), 'immutable parameter is not mutable'
 	assert mutable['2:b'], 'mut parameter is mutable'
 }
 
-fn test_cov_collect_readonly_variables() {
-	readonly, scopes := collect_readonly_variables(['const x = 1', 'fn main() {', '\ty := 2', '}'])
-	assert readonly['0:x'], 'const is readonly'
-	assert readonly['1:y'], 'immutable local is readonly'
-	assert scopes.len == 4, 'one scope per line'
+fn test_cov_collect_const_and_mut_variables() {
+	constant, mutable, scopes := collect_const_and_mut_variables(['const x = 1', 'fn main() {', '\ty := 2',
+		'mut z := 3', '}'])
+	assert constant['0:x'], 'const is tracked in constant map'
+	assert !('1:y' in constant) && !('1:y' in mutable), 'immutable local gets no modifier'
+	assert !('1:z' in constant) && mutable['1:z'], 'mut local gets mutable modifier'
+	assert scopes.len == 5, 'one scope per line'
 	assert scopes[0] == 0, 'file level scope'
 	assert scopes[1] == 1, 'function scope'
 }
@@ -16289,13 +16329,15 @@ fn test_cov_interpolation_end_and_string_tokens() {
 	mut toks := []SemToken{}
 	mut str_state := TokenizeState{
 		import_aliases:     map[string]bool{}
-		readonly_variables: map[string]bool{}
+		constant_variables: map[string]bool{}
+		mutable_variables:  map[string]bool{}
 	}
 	assert tokenize_v_string('"hi"', 0, 4, 0, mut str_state, mut toks) == 4, 'column after closing quote'
 	assert toks.len == 1 && toks[0].type_idx == sem_tok_string, 'whole literal is one string token'
 	mut interp_state := TokenizeState{
 		import_aliases:     map[string]bool{}
-		readonly_variables: map[string]bool{}
+		constant_variables: map[string]bool{}
+		mutable_variables:  map[string]bool{}
 	}
 	mut interp_toks := []SemToken{}
 	tokenize_v_string('"\${x}!"', 0, 7, 0, mut interp_state, mut interp_toks)
@@ -16311,7 +16353,8 @@ fn test_cov_interpolation_end_and_string_tokens() {
 fn test_cov_tokenize_line_and_encode() {
 	mut state := TokenizeState{
 		import_aliases:     map[string]bool{}
-		readonly_variables: map[string]bool{}
+		constant_variables: map[string]bool{}
+		mutable_variables:  map[string]bool{}
 	}
 	mut toks := []SemToken{}
 	tokenize_v_line('// hi', 3, mut state, mut toks)
@@ -16324,7 +16367,8 @@ fn test_cov_tokenize_line_and_encode() {
 	assert code_toks.any(it.type_idx == sem_tok_comment), 'trailing comment tokenised'
 	mut block_state := TokenizeState{
 		import_aliases:     map[string]bool{}
-		readonly_variables: map[string]bool{}
+		constant_variables: map[string]bool{}
+		mutable_variables:  map[string]bool{}
 	}
 	mut block_toks := []SemToken{}
 	tokenize_v_line('/* open', 0, mut block_state, mut block_toks)
