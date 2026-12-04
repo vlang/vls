@@ -10554,6 +10554,25 @@ fn test_semantic_tokens_mutable_modifier_on_mut_struct_fields() {
 	assert pub_decl.len == 1 && pub_decl[0].mod_bits == 0
 }
 
+fn test_semantic_tokens_mutable_modifier_on_for_loop_element() {
+	content := 'fn main() {\n\tnums := [1, 2, 3]\n\tfor mut n in nums {\n\t\tn *= 2\n\t}\n' +
+		'\tfor i, mut v in nums {\n\t}\n}\n'
+	lines := content.split_into_lines()
+	tokens := tokenize_v_source(content)
+	// The `for mut n` loop variable declaration and its use inside the body carry the
+	// mutable modifier.
+	n_decl := tokens.filter(it.line == 2 && it.type_idx == sem_tok_variable
+		&& lines[2][it.start..it.start + it.length] == 'n')
+	assert n_decl.len == 1 && n_decl[0].mod_bits == sem_mod_mutable
+	n_use := tokens.filter(it.line == 3 && it.type_idx == sem_tok_variable
+		&& lines[3][it.start..it.start + it.length] == 'n')
+	assert n_use.len == 1 && n_use[0].mod_bits == sem_mod_mutable
+	// The indexed variant `for i, mut v` also marks `v` (but not the index `i`).
+	v_decl := tokens.filter(it.line == 5 && it.type_idx == sem_tok_variable
+		&& lines[5][it.start..it.start + it.length] == 'v')
+	assert v_decl.len == 1 && v_decl[0].mod_bits == sem_mod_mutable
+}
+
 fn test_semantic_tokens_returns_empty_object_for_empty_file() {
 	mut app := create_test_app()
 	defer {
@@ -16288,14 +16307,29 @@ fn test_cov_variable_binding_key_and_mark() {
 }
 
 fn test_cov_collect_const_and_mut_variables() {
-	constant, mutable, scopes := collect_const_and_mut_variables(['const x = 1', 'fn main() {', '\ty := 2',
-		'mut z := 3', '}'])
+	constant, mutable, scopes := collect_const_and_mut_variables(['const x = 1', 'fn main() {',
+		'\ty := 2', 'mut z := 3', '\tfor mut item in items {', '}'])
 	assert constant['0:x'], 'const is tracked in constant map'
 	assert !('1:y' in constant) && !('1:y' in mutable), 'immutable local gets no modifier'
 	assert !('1:z' in constant) && mutable['1:z'], 'mut local gets mutable modifier'
-	assert scopes.len == 5, 'one scope per line'
+	assert mutable['1:item'], 'for mut loop element is mutable'
+	assert scopes.len == 6, 'one scope per line'
 	assert scopes[0] == 0, 'file level scope'
 	assert scopes[1] == 1, 'function scope'
+}
+
+fn test_cov_collect_for_loop_mut_bindings() {
+	mut mutable := map[string]bool{}
+	collect_for_loop_mut_bindings('for mut x in arr', 1, mut mutable)
+	assert mutable['1:x'], 'plain for mut element'
+	collect_for_loop_mut_bindings('for i, mut y in arr', 2, mut mutable)
+	assert mutable['2:y'], 'indexed for mut element'
+	collect_for_loop_mut_bindings('for _, mut z in arr', 3, mut mutable)
+	assert mutable['3:z'], 'blank-index for mut element'
+	collect_for_loop_mut_bindings('for val in arr', 4, mut mutable)
+	assert !('4:val' in mutable), 'immutable loop element stays unmarked'
+	collect_for_loop_mut_bindings('for i := 0; i < 3; i++', 5, mut mutable)
+	assert mutable.len == 3, 'C-style loop declares no mutable binding'
 }
 
 fn test_cov_classify_identifier_and_dot_helpers() {

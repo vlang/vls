@@ -407,6 +407,7 @@ fn collect_const_and_mut_variables(lines []string) (map[string]bool, map[string]
 			}
 		}
 		collect_fn_parameter_bindings(line, variable_scope, mut mutable)
+		collect_for_loop_mut_bindings(line, variable_scope, mut mutable)
 		collect_struct_mut_fields(line, mut struct_scan, mut mutable)
 		if variable_scope != 0 {
 			if line.contains('{') {
@@ -509,6 +510,21 @@ fn collect_fn_parameter_bindings(line string, variable_scope int, mut mutable ma
 
 fn variable_binding_key(variable_scope int, name string) string {
 	return '${variable_scope}:${name}'
+}
+
+// collect_for_loop_mut_bindings recognises a `for ... in ...` loop whose element
+// binding is declared mutable (`for mut x in arr`, `for _, mut x in arr`,
+// `for i, mut x in arr`) and records the loop variable in `mutable`.
+fn collect_for_loop_mut_bindings(line string, variable_scope int, mut mutable map[string]bool) {
+	stripped := if line.starts_with('for ') { line[3..] } else { return }
+	in_pos := stripped.index(' in ') or { return }
+	head := stripped[..in_pos].trim_space()
+	head_words := head.fields()
+	for i, w in head_words {
+		if w == 'mut' && i + 1 < head_words.len {
+			mark_variable_binding(head_words[i + 1], variable_scope, mut mutable)
+		}
+	}
 }
 
 fn mark_variable_binding(name string, variable_scope int, mut bindings map[string]bool) {
