@@ -404,10 +404,17 @@ fn tokenize_v_code(line string, from int, to int, line_idx int, mut state Tokeni
 				// decided by the struct definition or the label itself, which a
 				// line-based scanner cannot see. Keep it unmodified.
 				if !is_field_label && (tok_type == sem_tok_variable || tok_type == sem_tok_property
-					|| tok_type == sem_tok_parameter || tok_type == sem_tok_receiver_parameter)
-					&& (variable_binding_key(state.variable_scope, word) in state.mutable_variables
-						|| variable_binding_key(0, word) in state.mutable_variables) {
-					mod_bits |= sem_mod_mutable
+					|| tok_type == sem_tok_parameter || tok_type == sem_tok_receiver_parameter) {
+					// A binding at the current function scope shadows a same-named
+					// module-level mutable, so only its own mutability applies.
+					local_key := variable_binding_key(state.variable_scope, word)
+					if local_key in state.mutable_variables {
+						mod_bits |= sem_mod_mutable
+					} else if !is_receiver_or_parameter_at(state, word)
+						&& variable_binding_key(0, word) in state.mutable_variables {
+						// No function-scope shadow: a module-level mutable applies.
+						mod_bits |= sem_mod_mutable
+					}
 				}
 				// constant is global-only. A mutable local that shadows a global const
 				// name is mutable, not constant.
@@ -823,20 +830,50 @@ fn call_paren_follows(line string, word_end int) bool {
 }
 
 // is_method_receiver_group reports whether the paren group closed by the `)` at `close`
-// is a method receiver — i.e. an identifier (the method name) followed by an optional
-// generic list and another `(` begins after it — rather than an ordinary parameter list.
+// is a method receiver — i.e. a method name (an identifier, an optional generic list
+// and another `(`, or an operator overload signature) begins after it — rather than an
+// ordinary parameter list. Operator overloads put an operator symbol where the method
+// name would be: `fn (v Vec) + (other Vec) Vec`.
 fn is_method_receiver_group(s string, close int) bool {
 	mut i := close + 1
 	for i < s.len && (s[i] == ` ` || s[i] == `\t`) {
 		i++
 	}
-	if i >= s.len || !is_ident_char(s[i]) {
+	if i >= s.len {
 		return false
 	}
-	for i < s.len && is_ident_char(s[i]) {
-		i++
+	if is_ident_char(s[i]) {
+		// Ordinary method: an identifier method name.
+		for i < s.len && is_ident_char(s[i]) {
+			i++
+		}
+		return call_paren_follows(s, i)
 	}
-	return call_paren_follows(s, i)
+	// Operator overload: an operator symbol (e.g. `+`, `==`, `<<`, `[]`) where the
+	// method name would be, followed by the operand's `(`.
+	if is_operator_symbol_char(s[i]) {
+		for i < s.len && is_operator_symbol_char(s[i]) {
+			i++
+		}
+		return call_paren_follows(s, i)
+	}
+	return false
+}
+
+// is_operator_symbol_char reports whether `c` can appear in a V operator-overload
+// method name (`fn (a Tile) ==`, `fn (a Matrix) []`), i.e. one of the operator symbols
+// that stand where a method name would be.
+fn is_operator_symbol_char(c u8) bool {
+	return c == `+` || c == `-` || c == `*` || c == `/` || c == `%` || c == `<` || c == `>`
+		|| c == `=` || c == `!` || c == `&` || c == `|` || c == `^` || c == `[` || c == `]`
+}
+
+// is_receiver_or_parameter_at reports whether `word` is bound as a receiver or
+// parameter at the current function scope. Such a binding shadows a same-named
+// module-level mutable, so the module-level mutable must not apply to it.
+fn is_receiver_or_parameter_at(state TokenizeState, word string) bool {
+	key := variable_binding_key(state.variable_scope, word)
+	return key in state.receiver_parameter_variables || key in state.parameter_variables
 }
 
 fn variable_binding_key(variable_scope int, name string) string {

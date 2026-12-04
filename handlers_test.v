@@ -10786,6 +10786,39 @@ fn test_semantic_tokens_parameter_and_receiver_parameter_types() {
 	assert ctx_use.len == 1 && ctx_use[0].mod_bits == 0
 }
 
+fn test_semantic_tokens_operator_overload_receiver() {
+	// An operator overload (`+`, `==`, `[]`) declares its left (receiver) operand in
+	// the first paren group, exactly like a method receiver. It must be typed
+	// `receiverParameter`, never a plain parameter, and an immutable receiver must not
+	// pick up the `mut` modifier — even when a module-level mutable shares its name.
+	content := 'module main\n\nmut a := 0\n\nstruct Vec {\n\tx int\n}\n\n' +
+		'fn (a Vec) + (other Vec) Vec {\n\treturn Vec{a.x + other.x}\n}\n' +
+		'fn (a Vec) == (other Vec) bool {\n\treturn a.x == other.x\n}\n' +
+		'fn (mut v Vec) += (other Vec) Vec {\n\treturn Vec{v.x + other.x}\n}\n' +
+		'fn main() {\n\tx := Vec{1}\n\ty := Vec{2}\n\t_ := x + y\n\t_ := x == y\n\t_ := x += y\n}\n'
+	lines := content.split_into_lines()
+	tokens := tokenize_v_source(content)
+	recv := fn [lines] (t []SemToken, ln int) []SemToken {
+		return t.filter(it.line == ln && it.type_idx == sem_tok_receiver_parameter)
+	}
+	// The immutable `+` receiver (line 8) is a receiver, not a mutable parameter.
+	plus_recv := recv(tokens, 8)
+	assert plus_recv.len == 1 && lines[8][plus_recv[0].start..plus_recv[0].start + plus_recv[0].length] == 'a', '`+` overload left operand is a receiverParameter'
+	assert plus_recv[0].mod_bits == 0, 'immutable operator receiver is not mutable despite global `mut a`'
+	// Its body usage stays an unmodified receiver.
+	plus_use := tokens.filter(it.line == 9 && it.type_idx == sem_tok_receiver_parameter
+		&& lines[9][it.start..it.start + it.length] == 'a')
+	assert plus_use.len == 1 && plus_use[0].mod_bits == 0, 'immutable operator receiver stays unmodified in the body'
+	// The `==` (line 11) immutable receiver is likewise a clean receiverParameter.
+	eq_recv := recv(tokens, 11)
+	assert eq_recv.len == 1 && lines[11][eq_recv[0].start..eq_recv[0].start + eq_recv[0].length] == 'a', '`==` overload left operand is a receiverParameter'
+	assert eq_recv[0].mod_bits == 0, '`==` immutable receiver has no mutable modifier'
+	// A `mut` operator receiver (line 14) is a mutable receiverParameter.
+	mut_recv := recv(tokens, 14)
+	assert mut_recv.len == 1 && lines[14][mut_recv[0].start..mut_recv[0].start + mut_recv[0].length] == 'v', '`+=` overload mut receiver is a receiverParameter'
+	assert mut_recv[0].mod_bits == sem_mod_mutable, 'mut operator receiver is mutable'
+}
+
 fn test_semantic_tokens_generic_functions_methods_and_calls() {
 	content := 'fn identity[T](value T) T {\n\treturn value\n}\n\n' +
 		'fn (b Box[T]) transform[U](c U) U {\n\t_ := b.value\n\treturn c\n}\n\n' +
