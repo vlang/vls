@@ -314,6 +314,32 @@ fn tokenize_v_code(line string, from int, to int, line_idx int, mut state Tokeni
 			continue
 		}
 
+		// Rune literal: `x`, `\n`, `中` — a single character between backticks.
+		// Runes are character literals (like c'…' bytes), so they are string tokens;
+		// backticks must not be mistaken for an identifier, type or number.
+		if c == `\`` {
+			start := col
+			col++
+			for col < n {
+				if line[col] == `\\` {
+					col += 2
+					continue
+				}
+				if line[col] == `\`` {
+					col++
+					break
+				}
+				col++
+			}
+			tokens << SemToken{
+				line:     line_idx
+				start:    start
+				length:   col - start
+				type_idx: sem_tok_string
+			}
+			continue
+		}
+
 		// Number literal (integer or float).
 		if c in digit_chars {
 			start := col
