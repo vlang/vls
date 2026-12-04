@@ -10486,12 +10486,16 @@ fn test_semantic_tokens_classify_receivers_parameters_and_reused_variables() {
 	content := 'module main\n\npub fn (app &App) index(mut ctx Context) {\n' +
 		'\tx := 1\n\tdump(x)\n\tapp.run(ctx)\n}\n'
 	tokens := tokenize_v_source(content)
-	assert tokens.any(it.line == 2 && it.start == 8 && it.type_idx == sem_tok_variable)
-	assert tokens.any(it.line == 2 && it.start == 28 && it.type_idx == sem_tok_variable)
+	// receiver declaration
+	assert tokens.any(it.line == 2 && it.start == 8 && it.type_idx == sem_tok_receiver_parameter)
+	// mut parameter declaration
+	assert tokens.any(it.line == 2 && it.start == 28 && it.type_idx == sem_tok_parameter)
+	// local variable
 	assert tokens.any(it.line == 3 && it.start == 1 && it.type_idx == sem_tok_variable)
 	assert tokens.any(it.line == 4 && it.start == 6 && it.type_idx == sem_tok_variable)
-	assert tokens.any(it.line == 5 && it.start == 1 && it.type_idx == sem_tok_variable)
-	assert tokens.any(it.line == 5 && it.start == 9 && it.type_idx == sem_tok_variable)
+	// receiver and parameter uses in the body keep their dedicated types
+	assert tokens.any(it.line == 5 && it.start == 1 && it.type_idx == sem_tok_receiver_parameter)
+	assert tokens.any(it.line == 5 && it.start == 9 && it.type_idx == sem_tok_parameter)
 }
 
 fn test_semantic_tokens_constant_and_mutable_modifiers_without_coloring_properties() {
@@ -10512,7 +10516,7 @@ fn test_semantic_tokens_mutable_modifier_scoped_to_function() {
 	content := 'fn read(app &App) {\n\tdump(app)\n}\n\nfn main() {\n\tmut app := &App{}\n' +
 		'\tdump(app)\n}\n'
 	tokens := tokenize_v_source(content)
-	assert tokens.any(it.line == 1 && it.start == 6 && it.type_idx == sem_tok_variable
+	assert tokens.any(it.line == 1 && it.start == 6 && it.type_idx == sem_tok_parameter
 		&& it.mod_bits == 0)
 	assert tokens.any(it.line == 6 && it.start == 6 && it.type_idx == sem_tok_variable
 		&& it.mod_bits == sem_mod_mutable)
@@ -10586,6 +10590,38 @@ fn test_semantic_tokens_mutable_modifier_on_if_guard() {
 	n_use := tokens.filter(it.line == 6 && it.type_idx == sem_tok_variable
 		&& lines[6][it.start..it.start + it.length] == 'n')
 	assert n_use.len == 1 && n_use[0].mod_bits == sem_mod_mutable
+}
+
+fn test_semantic_tokens_parameter_and_receiver_parameter_types() {
+	content := 'fn foo(a int, mut b string) {\n\tdump(b)\n}\n\npub fn (mut app App) run(ctx Context) ' +
+		'{\n\tdump(app)\n\tdump(ctx)\n}\n'
+	lines := content.split_into_lines()
+	tokens := tokenize_v_source(content)
+	// fn foo: immutable param `a` and mut param `b` on the declaration line.
+	a_decl := tokens.filter(it.line == 0 && it.type_idx == sem_tok_parameter
+		&& lines[0][it.start..it.start + it.length] == 'a')
+	assert a_decl.len == 1 && a_decl[0].mod_bits == 0, 'immutable param, no modifier'
+	b_decl := tokens.filter(it.line == 0 && it.type_idx == sem_tok_parameter
+		&& lines[0][it.start..it.start + it.length] == 'b')
+	assert b_decl.len == 1 && b_decl[0].mod_bits == sem_mod_mutable, 'mut param is mutable'
+	// Body use of the mut param keeps the parameter type and modifier.
+	b_use := tokens.filter(it.line == 1 && it.type_idx == sem_tok_parameter
+		&& lines[1][it.start..it.start + it.length] == 'b')
+	assert b_use.len == 1 && b_use[0].mod_bits == sem_mod_mutable, 'param use keeps type'
+	// Receiver is its own type, distinct from ordinary parameters, and stays mutable.
+	app_recv := tokens.filter(it.line == 4 && it.type_idx == sem_tok_receiver_parameter
+		&& lines[4][it.start..it.start + it.length] == 'app')
+	assert app_recv.len == 1 && app_recv[0].mod_bits == sem_mod_mutable, 'mut receiver is mutable'
+	ctx_decl := tokens.filter(it.line == 4 && it.type_idx == sem_tok_parameter
+		&& lines[4][it.start..it.start + it.length] == 'ctx')
+	assert ctx_decl.len == 1 && ctx_decl[0].mod_bits == 0, 'ordinary method param'
+	// Receiver and parameter uses in the body keep their dedicated types.
+	app_use := tokens.filter(it.line == 5 && it.type_idx == sem_tok_receiver_parameter
+		&& lines[5][it.start..it.start + it.length] == 'app')
+	assert app_use.len == 1 && app_use[0].mod_bits == sem_mod_mutable
+	ctx_use := tokens.filter(it.line == 6 && it.type_idx == sem_tok_parameter
+		&& lines[6][it.start..it.start + it.length] == 'ctx')
+	assert ctx_use.len == 1 && ctx_use[0].mod_bits == 0
 }
 
 fn test_semantic_tokens_returns_empty_object_for_empty_file() {
@@ -16307,10 +16343,21 @@ fn test_cov_semantic_token_modifiers_legend() {
 		'modifier legend'
 }
 
+fn test_cov_semantic_token_types_legend() {
+	types := semantic_token_types()
+	assert types[10] == 'macro', 'macro is legend index 10'
+	assert types[11] == 'parameter', 'parameter is legend index 11'
+	assert types[12] == 'receiverParameter', 'receiverParameter is legend index 12'
+	assert sem_tok_macro == 10 && sem_tok_parameter == 11 && sem_tok_receiver_parameter == 12,
+		'constant index parity'
+}
+
 fn test_cov_variable_binding_key_and_mark() {
 	assert variable_binding_key(1, 'x') == '1:x', 'scope qualified key'
 	mut constant := map[string]bool{}
 	mut mutable := map[string]bool{}
+	mut parameter := map[string]bool{}
+	mut receiver := map[string]bool{}
 	mark_variable_binding('x', 0, mut constant)
 	assert constant['0:x'], 'const is tracked in constant map'
 	mark_variable_binding('y', 1, mut mutable)
@@ -16318,14 +16365,38 @@ fn test_cov_variable_binding_key_and_mark() {
 	mark_variable_binding('_', 1, mut mutable)
 	mark_variable_binding('', 1, mut mutable)
 	assert mutable.len == 1, 'blank names are skipped'
-	collect_fn_parameter_bindings('fn foo(a int, mut b string)', 2, mut mutable)
+	collect_fn_parameter_bindings('fn foo(a int, mut b string)', 2, mut mutable, mut parameter,
+		mut receiver)
 	assert !('2:a' in mutable), 'immutable parameter is not mutable'
 	assert mutable['2:b'], 'mut parameter is mutable'
+	assert parameter['2:a'] && parameter['2:b'], 'both parameters are recorded'
+	assert receiver.len == 0, 'plain fn has no receiver'
+}
+
+fn test_cov_collect_fn_parameter_bindings_receiver() {
+	mut mutable := map[string]bool{}
+	mut parameter := map[string]bool{}
+	mut receiver := map[string]bool{}
+	collect_fn_parameter_bindings('pub fn (mut app App) run(ctx Context)', 1, mut mutable,
+		mut parameter, mut receiver)
+	assert receiver['1:app'], 'receiver is recorded as receiver parameter'
+	assert !('1:app' in parameter), 'receiver is not an ordinary parameter'
+	assert mutable['1:app'], 'mut receiver is mutable'
+	assert parameter['1:ctx'], 'method parameter is an ordinary parameter'
+	assert !('1:ctx' in receiver), 'ordinary parameter is not a receiver'
+	assert !('1:ctx' in mutable), 'immutable parameter is not mutable'
 }
 
 fn test_cov_collect_const_and_mut_variables() {
-	constant, mutable, scopes := collect_const_and_mut_variables(['const x = 1', 'fn main() {',
-		'\ty := 2', 'mut z := 3', '\tfor mut item in items {', '\tif mut val := maybe() {', '}'])
+	constant, mutable, parameter, receiver, scopes := collect_const_and_mut_variables([
+		'const x = 1',
+		'fn main() {',
+		'\ty := 2',
+		'mut z := 3',
+		'\tfor mut item in items {',
+		'\tif mut val := maybe() {',
+		'}',
+	])
 	assert constant['0:x'], 'const is tracked in constant map'
 	assert !('1:y' in constant) && !('1:y' in mutable), 'immutable local gets no modifier'
 	assert !('1:z' in constant) && mutable['1:z'], 'mut local gets mutable modifier'
