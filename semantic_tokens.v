@@ -408,6 +408,7 @@ fn collect_const_and_mut_variables(lines []string) (map[string]bool, map[string]
 		}
 		collect_fn_parameter_bindings(line, variable_scope, mut mutable)
 		collect_for_loop_mut_bindings(line, variable_scope, mut mutable)
+		collect_if_mut_bindings(line, variable_scope, mut mutable)
 		collect_struct_mut_fields(line, mut struct_scan, mut mutable)
 		if variable_scope != 0 {
 			if line.contains('{') {
@@ -523,6 +524,24 @@ fn collect_for_loop_mut_bindings(line string, variable_scope int, mut mutable ma
 	for i, w in head_words {
 		if w == 'mut' && i + 1 < head_words.len {
 			mark_variable_binding(head_words[i + 1], variable_scope, mut mutable)
+		}
+	}
+}
+
+// collect_if_mut_bindings recognises an if-guard with a mutable short declaration
+// (`if mut x := expr`, `if a, mut b := expr`, and the `else if` forms), and records the
+// mutable binding(s) in `mutable`.
+fn collect_if_mut_bindings(line string, variable_scope int, mut mutable map[string]bool) {
+	if !line.starts_with('if ') && !line.starts_with('else if ') {
+		return
+	}
+	eq := line.index(' := ') or { return }
+	prefix := if line.starts_with('else if ') { 8 } else { 3 }
+	lhs := line[prefix..eq].trim_space()
+	lhs_words := lhs.fields()
+	for i, w in lhs_words {
+		if w == 'mut' && i + 1 < lhs_words.len {
+			mark_variable_binding(lhs_words[i + 1], variable_scope, mut mutable)
 		}
 	}
 }
