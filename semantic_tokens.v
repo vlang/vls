@@ -17,8 +17,9 @@ const sem_tok_property = 7
 const sem_tok_variable = 8
 const sem_tok_namespace = 9
 const sem_tok_macro = 10
-const sem_mod_readonly = 1 << 1
-const sem_mod_default_library = 1 << 2
+const sem_mod_constant = 1 << 1
+const sem_mod_mutable = 1 << 2
+const sem_mod_default_library = 1 << 3
 
 const semantic_comptime_variables = ['VROOT', 'VMODROOT', 'VEXEROOT', 'FN', 'METHOD', 'MOD', 'STRUCT',
 	'VEXE', 'FILE', 'DIR', 'LINE', 'COLUMN', 'VHASH', 'VCURRENTHASH', 'VMOD_FILE', 'VMODHASH',
@@ -67,7 +68,7 @@ fn semantic_token_types() []string {
 
 // semantic_token_modifiers returns the ordered list of modifier names.
 fn semantic_token_modifiers() []string {
-	return ['declaration', 'readonly', 'defaultLibrary']
+	return ['declaration', 'constant', 'mutable', 'defaultLibrary']
 }
 
 // SemToken holds the absolute position and classification of one semantic token.
@@ -81,7 +82,8 @@ struct SemToken {
 
 struct TokenizeState {
 	import_aliases     map[string]bool
-	readonly_variables map[string]bool
+	constant_variables map[string]bool
+	mutable_variables  map[string]bool
 mut:
 	in_block_comment bool
 	variable_scope   int // function scope of the current line; 0 is file level
@@ -95,10 +97,11 @@ fn tokenize_v_source(content string) []SemToken {
 	for alias, _ in parse_import_aliases(content) {
 		import_aliases[alias] = true
 	}
-	readonly_variables, line_scopes := collect_readonly_variables(lines)
+	constant_variables, mutable_variables, line_scopes := collect_const_and_mut_variables(lines)
 	mut state := TokenizeState{
 		import_aliases:     import_aliases
-		readonly_variables: readonly_variables
+		constant_variables: constant_variables
+		mutable_variables:  mutable_variables
 	}
 	mut tokens := []SemToken{}
 	for line_idx, line in lines {
@@ -287,7 +290,7 @@ fn tokenize_v_code(line string, from int, to int, line_idx int, mut state Tokeni
 					start:    col
 					length:   end - col
 					type_idx: sem_tok_macro
-					mod_bits: if c == `@` { sem_mod_readonly | sem_mod_default_library } else { 0 }
+					mod_bits: if c == `@` { sem_mod_constant | sem_mod_default_library } else { 0 }
 				}
 				col = end
 				continue
@@ -308,23 +311,30 @@ fn tokenize_v_code(line string, from int, to int, line_idx int, mut state Tokeni
 			word := line[start..col]
 			tok_type := classify_v_identifier_at(line, start, col, word, state.import_aliases)
 			if tok_type >= 0 {
-				mut modifiers := 0
-				if tok_type == sem_tok_variable
-					&& (variable_binding_key(state.variable_scope, word) in state.readonly_variables
-						|| variable_binding_key(0, word) in state.readonly_variables) {
-					modifiers |= sem_mod_readonly
+				mut mod_bits := 0
+				// mutable matches the current function scope first, then scope 0 (struct fields).
+				if (tok_type == sem_tok_variable || tok_type == sem_tok_property)
+					&& (variable_binding_key(state.variable_scope, word) in state.mutable_variables
+						|| variable_binding_key(0, word) in state.mutable_variables) {
+					mod_bits |= sem_mod_mutable
+				}
+				// constant is global-only. A mutable local that shadows a global const
+				// name is mutable, not constant.
+				if tok_type == sem_tok_variable && mod_bits & sem_mod_mutable == 0
+					&& variable_binding_key(0, word) in state.constant_variables {
+					mod_bits |= sem_mod_constant
 				}
 				if previous_nonspace_byte(line, start) != `.`
 					&& ((tok_type == sem_tok_type && word in v_builtin_types)
 						|| (tok_type == sem_tok_function && word in v_builtins)) {
-					modifiers |= sem_mod_default_library
+					mod_bits |= sem_mod_default_library
 				}
 				tokens << SemToken{
 					line:     line_idx
 					start:    start
 					length:   col - start
 					type_idx: tok_type
-					mod_bits: modifiers
+					mod_bits: mod_bits
 				}
 			}
 			continue
@@ -334,8 +344,12 @@ fn tokenize_v_code(line string, from int, to int, line_idx int, mut state Tokeni
 	}
 }
 
-fn collect_readonly_variables(lines []string) (map[string]bool, []int) {
-	mut readonly := map[string]bool{}
+// collect_const_and_mut_variables walks `lines` and returns two binding-key maps — global
+// consts (scope 0) in `constant`, and mutable bindings (`mut :=' locals, `mut`
+// parameters, and struct fields under a `mut:` section) in `mutable` — together with
+// the per-line function scope. It is a line-based heuristic, not a full parser.
+fn collect_const_and_mut_variables(lines []string) (map[string]bool, map[string]bool, []int) {
+	mut constant := map[string]bool{}
 	mut mutable := map[string]bool{}
 	mut line_scopes := []int{cap: lines.len}
 	mut in_const_block := false
@@ -344,6 +358,7 @@ fn collect_readonly_variables(lines []string) (map[string]bool, []int) {
 	mut brace_depth := 0
 	mut function_base_depth := 0
 	mut function_body_started := false
+	mut struct_scan := StructScanState{}
 	for raw_line in lines {
 		line := raw_line.all_before('//').trim_space()
 		stripped := if line.starts_with('pub ') { line[4..] } else { line }
@@ -367,30 +382,32 @@ fn collect_readonly_variables(lines []string) (map[string]bool, []int) {
 				continue
 			}
 			if eq := line.index('=') {
-				mark_variable_binding(line[..eq].trim_space(), false, variable_scope, mut readonly, mut
-					mutable)
+				// consts are only legal at module level, so their scope is always 0.
+				mark_variable_binding(line[..eq].trim_space(), 0, mut constant)
 			}
 			continue
 		}
 		if line.starts_with('const ') {
 			if eq := line.index('=') {
-				mark_variable_binding(line[6..eq].trim_space(), false, variable_scope, mut
-					readonly, mut mutable)
+				mark_variable_binding(line[6..eq].trim_space(), 0, mut constant)
 			}
 		}
 		if assign := line.index(' := ') {
 			lhs := line[..assign].trim_space()
-			is_mut := lhs.starts_with('mut ')
-			names := if is_mut { lhs[4..] } else { lhs }
-			for name in names.split(',') {
-				fields := name.fields()
-				if fields.len > 0 {
-					mark_variable_binding(fields.last(), is_mut, variable_scope, mut readonly, mut
-						mutable)
+			// Only `mut` bindings are tracked for the mutable modifier; immutable
+			// `:=` locals get no modifier.
+			if lhs.starts_with('mut ') {
+				names := lhs[4..]
+				for name in names.split(',') {
+					fields := name.fields()
+					if fields.len > 0 {
+						mark_variable_binding(fields.last(), variable_scope, mut mutable)
+					}
 				}
 			}
 		}
-		collect_fn_parameter_bindings(line, variable_scope, mut readonly, mut mutable)
+		collect_fn_parameter_bindings(line, variable_scope, mut mutable)
+		collect_struct_mut_fields(line, mut struct_scan, mut mutable)
 		if variable_scope != 0 {
 			if line.contains('{') {
 				function_body_started = true
@@ -404,13 +421,65 @@ fn collect_readonly_variables(lines []string) (map[string]bool, []int) {
 			brace_depth += line.count('{') - line.count('}')
 		}
 	}
-	for key, _ in mutable {
-		readonly.delete(key)
-	}
-	return readonly, line_scopes
+	return constant, mutable, line_scopes
 }
 
-fn collect_fn_parameter_bindings(line string, variable_scope int, mut readonly map[string]bool, mut mutable map[string]bool) {
+// StructScanState carries the line-scan state for recognising struct fields under a
+// `mut:` section. Kept as a struct so it can be passed by `mut`.
+struct StructScanState {
+mut:
+	in_mut_section      bool
+	struct_depth        int
+	struct_body_started bool
+}
+
+// collect_struct_mut_fields tracks the parser flags needed to recognise fields under a
+// `mut:` section and records each so-declared field (scope 0) in `mutable`.
+fn collect_struct_mut_fields(line string, mut s StructScanState, mut mutable map[string]bool) {
+	stripped := if line.starts_with('pub ') { line[4..] } else { line }
+	if stripped.starts_with('struct ') {
+		s.in_mut_section = false
+		s.struct_depth = 0
+		s.struct_body_started = false
+		// A struct header may already open its body on the same line.
+		if line.contains('{') {
+			s.struct_body_started = true
+			s.struct_depth = 1
+		}
+		return
+	}
+	if s.struct_depth == 0 && !s.struct_body_started {
+		return
+	}
+	if line == 'mut:' {
+		s.in_mut_section = true
+		return
+	}
+	if line == 'pub mut:' || line == 'pub:' {
+		s.in_mut_section = line == 'pub mut:'
+		return
+	}
+	if s.in_mut_section {
+		// Fields in a `mut:` section are declared as `name Type` (no colon). Skip
+		// blank/brace keys, and skip the `mut:` markers already returned above.
+		line_fields := line.fields()
+		if line_fields.len > 0 {
+			name := line_fields[0]
+			// The opening line of a nested struct (or the struct's own closing brace
+			// overlay) is not a field of the enclosing one, so only record plain names.
+			if name != 'mut' && name != 'struct' && name != '{' && name != '}' {
+				mark_variable_binding(name, 0, mut mutable)
+			}
+		}
+	}
+	s.struct_depth += line.count('{') - line.count('}')
+	if s.struct_body_started && s.struct_depth <= 0 {
+		s.in_mut_section = false
+		s.struct_body_started = false
+	}
+}
+
+fn collect_fn_parameter_bindings(line string, variable_scope int, mut mutable map[string]bool) {
 	stripped := if line.starts_with('pub fn ') {
 		line[7..]
 	} else if line.starts_with('fn ') {
@@ -429,11 +498,9 @@ fn collect_fn_parameter_bindings(line string, variable_scope int, mut readonly m
 			if parts.len < 2 {
 				continue
 			}
-			is_mut := parts[0] == 'mut'
-			name_idx := if is_mut { 1 } else { 0 }
-			if name_idx < parts.len - 1 {
-				mark_variable_binding(parts[name_idx], is_mut, variable_scope, mut readonly, mut
-					mutable)
+			// Only `mut` parameters are tracked; immutable parameters get no modifier.
+			if parts[0] == 'mut' && 1 < parts.len - 1 {
+				mark_variable_binding(parts[1], variable_scope, mut mutable)
 			}
 		}
 		search_start = close + 1
@@ -444,16 +511,11 @@ fn variable_binding_key(variable_scope int, name string) string {
 	return '${variable_scope}:${name}'
 }
 
-fn mark_variable_binding(name string, is_mut bool, variable_scope int, mut readonly map[string]bool, mut mutable map[string]bool) {
+fn mark_variable_binding(name string, variable_scope int, mut bindings map[string]bool) {
 	if name == '' || name == '_' {
 		return
 	}
-	key := variable_binding_key(variable_scope, name)
-	if is_mut {
-		mutable[key] = true
-	} else {
-		readonly[key] = true
-	}
+	bindings[variable_binding_key(variable_scope, name)] = true
 }
 
 fn classify_v_identifier_at(line string, start int, end int, word string, import_aliases map[string]bool) int {
