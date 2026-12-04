@@ -10623,6 +10623,57 @@ fn test_semantic_tokens_parameter_and_receiver_parameter_types() {
 	assert ctx_use.len == 1 && ctx_use[0].mod_bits == 0
 }
 
+fn test_semantic_tokens_generic_functions_methods_and_calls() {
+	content := 'fn identity[T](value T) T {\n\treturn value\n}\n\n' +
+		'fn (b Box[T]) transform[U](c U) U {\n\t_ := b.value\n\treturn c\n}\n\n' +
+		'fn (p Pair[A, B]) first() A {\n\treturn p.a\n}\n\n' +
+		"fn main() {\n\tx := identity[int](5)\n\ty := x.transform[string]('s')\n" +
+		'\t_ := y.first()\n}\n'
+	lines := content.split_into_lines()
+	tokens := tokenize_v_source(content)
+	// Generic function definition name -> function.
+	identity_def := tokens.filter(it.line == 0 && it.type_idx == sem_tok_function
+		&& lines[0][it.start..it.start + it.length] == 'identity')
+	assert identity_def.len == 1, 'generic fn def name is a function'
+	// Generic method definition name (name followed by its own [U] list) -> method.
+	transform_def := tokens.filter(it.line == 4 && it.type_idx == sem_tok_method
+		&& lines[4][it.start..it.start + it.length] == 'transform')
+	assert transform_def.len == 1, 'generic method def name is a method'
+	// The receiver of a generic method is a receiver parameter, not an ordinary parameter.
+	b_recv := tokens.filter(it.line == 4 && it.type_idx == sem_tok_receiver_parameter
+		&& lines[4][it.start..it.start + it.length] == 'b')
+	assert b_recv.len == 1, 'generic method receiver is a receiver parameter'
+	c_param := tokens.filter(it.line == 4 && it.type_idx == sem_tok_parameter
+		&& lines[4][it.start..it.start + it.length] == 'c')
+	assert c_param.len == 1, 'generic method ordinary param is a parameter'
+	// Receiver use in the body keeps the receiver type.
+	b_use := tokens.filter(it.line == 5 && it.type_idx == sem_tok_receiver_parameter
+		&& lines[5][it.start..it.start + it.length] == 'b')
+	assert b_use.len == 1, 'generic receiver use keeps receiver type'
+	// Multi-type generic receiver (Pair[A, B]) is captured cleanly as `p`.
+	p_recv := tokens.filter(it.line == 9 && it.type_idx == sem_tok_receiver_parameter
+		&& lines[9][it.start..it.start + it.length] == 'p')
+	assert p_recv.len == 1, 'multi-generic receiver is a single receiver token'
+	// Generic function call name -> function.
+	identity_call := tokens.filter(it.line == 14 && it.type_idx == sem_tok_function
+		&& lines[14][it.start..it.start + it.length] == 'identity')
+	assert identity_call.len == 1, 'generic fn call name is a function'
+	// Generic method call name -> method, not property.
+	transform_call := tokens.filter(it.line == 15 && it.type_idx == sem_tok_method
+		&& lines[15][it.start..it.start + it.length] == 'transform')
+	assert transform_call.len == 1, 'generic method call name is a method'
+	first_call := tokens.filter(it.line == 16 && it.type_idx == sem_tok_method
+		&& lines[16][it.start..it.start + it.length] == 'first')
+	assert first_call.len == 1, 'non-generic method call stays a method'
+	// A generic fn/method call must NOT be classified as a property.
+	assert !tokens.any(it.line == 15 && it.type_idx == sem_tok_property
+		&& lines[15][it.start..it.start + it.length] == 'transform'), 'generic method call is not property'
+	// Locals stay variables.
+	x_loc := tokens.filter(it.line == 14 && it.type_idx == sem_tok_variable
+		&& lines[14][it.start..it.start + it.length] == 'x')
+	assert x_loc.len == 1, 'generic call lhs local stays a variable'
+}
+
 fn test_semantic_tokens_returns_empty_object_for_empty_file() {
 	mut app := create_test_app()
 	defer {
@@ -16382,6 +16433,73 @@ fn test_cov_collect_fn_parameter_bindings_receiver() {
 	assert parameter['1:ctx'], 'method parameter is an ordinary parameter'
 	assert !('1:ctx' in receiver), 'ordinary parameter is not a receiver'
 	assert !('1:ctx' in mutable), 'immutable parameter is not mutable'
+}
+
+fn test_cov_generic_call_paren() {
+	// generic function call and definition both find the calling `(`
+	assert generic_call_paren('identity[int](5)', 8) == 13, 'generic fn call paren'
+	assert generic_call_paren('fn identity[T](value T)', 11) == 14, 'generic fn def paren'
+	assert generic_call_paren('obj.method[string](x)', 10) == 18, 'generic method call paren'
+	// plain, non-generic call still works
+	assert generic_call_paren('foo(x)', 3) == 3, 'plain call paren'
+	assert generic_call_paren('identity(6)', 8) == 8, 'inferred call paren'
+	// nested generic args stay balanced
+	assert generic_call_paren('identity[map[string]int](x)', 8) == 24, 'nested bracket type arg'
+	assert generic_call_paren('identity[map[string][]int](x)', 8) == 26, 'nested array type arg'
+	// a generic list with no following `(` is not a call
+	assert generic_call_paren('y := identity[int]', 14) == -1, 'generic fn value is not a call'
+}
+
+fn test_cov_split_top_level_commas_generics() {
+	// commas inside balanced brackets (multi-type generics) are not parameter separators
+	assert split_top_level_commas('p Pair[A, B]') == ['p Pair[A, B]'], 'comma inside brackets kept'
+	assert split_top_level_commas('a Foo[X, Y], c int') == ['a Foo[X, Y]', ' c int'], 'generic type'
+	assert split_top_level_commas('mut s State[A, B], c int') == ['mut s State[A, B]', ' c int'], 'mut generic type'
+}
+
+fn test_cov_method_name_follows_generics() {
+	// an interposed generic list after the method name is still a method (receiver case)
+	assert method_name_follows('(b Box[T]) transform[U](c U)', 9), 'generic method receiver'
+	assert method_name_follows('(mut app App) run(ctx)', 14), 'plain method receiver'
+	// a plain function parameter list is not a receiver
+	assert !method_name_follows('(a int) {', 6), 'plain fn params have no receiver'
+}
+
+fn test_cov_collect_fn_parameter_bindings_generics() {
+	mut mutable := map[string]bool{}
+	mut parameter := map[string]bool{}
+	mut receiver := map[string]bool{}
+	// generic function: value is a parameter, no receiver
+	collect_fn_parameter_bindings('fn identity[T](value T) T', 1, mut mutable, mut parameter,
+		mut receiver)
+	assert parameter['1:value'], 'generic fn param is recorded'
+	assert receiver.len == 0, 'generic fn has no receiver'
+	// generic method (receiver type generic): receiver plus ordinary method param
+	mut mutable2 := map[string]bool{}
+	mut parameter2 := map[string]bool{}
+	mut receiver2 := map[string]bool{}
+	collect_fn_parameter_bindings('fn (b Box[T]) transform[U](c U) U', 2, mut mutable2,
+		mut parameter2, mut receiver2)
+	assert receiver2['2:b'], 'generic method receiver is recorded'
+	assert parameter2['2:c'], 'generic method ordinary param is recorded'
+	assert !('2:b' in parameter2), 'receiver is not an ordinary parameter'
+	assert !('2:c' in receiver2), 'ordinary param is not the receiver'
+	// multi-type generic receiver stays one chunk (comma inside [ ] not a separator)
+	mut mutable3 := map[string]bool{}
+	mut parameter3 := map[string]bool{}
+	mut receiver3 := map[string]bool{}
+	collect_fn_parameter_bindings('fn (p Pair[A, B]) first() A', 3, mut mutable3, mut parameter3,
+		mut receiver3)
+	assert receiver3['3:p'], 'multi-generic receiver name is captured once'
+	assert !('3:A' in receiver3) && !('3:B' in receiver3), 'type args are not receivers'
+	// a generic parameter type with a comma still yields clean parameter names
+	mut mutable4 := map[string]bool{}
+	mut parameter4 := map[string]bool{}
+	mut receiver4 := map[string]bool{}
+	collect_fn_parameter_bindings('fn f(a Foo[X, Y], c int) Z', 4, mut mutable4, mut parameter4,
+		mut receiver4)
+	assert parameter4['4:a'] && parameter4['4:c'], 'both generic params recorded'
+	assert !('4:X' in parameter4) && !('4:Y' in parameter4), 'no spurious type names'
 }
 
 fn test_cov_collect_const_and_mut_variables() {

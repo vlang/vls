@@ -521,7 +521,7 @@ fn collect_fn_parameter_bindings(line string, variable_scope int, mut mutable ma
 		// A method's first paren group is the receiver when a method-name token followed
 		// by another `(` appears after it.
 		is_receiver := group_idx == 0 && method_name_follows(stripped, close)
-		for raw_parameter in stripped[open + 1..close].split(',') {
+		for raw_parameter in split_top_level_commas(stripped[open + 1..close]) {
 			parts := raw_parameter.trim_space().fields()
 			if parts.len < 2 {
 				continue
@@ -544,9 +544,52 @@ fn collect_fn_parameter_bindings(line string, variable_scope int, mut mutable ma
 	}
 }
 
+// generic_call_paren returns the column of the `(` that follows the identifier ending
+// at word_end, skipping an optional balanced generic list `[...]` and whitespace between
+// them, or -1 when the identifier is not (optionally generic-)called here.
+fn generic_call_paren(line string, word_end int) int {
+	mut i := word_end
+	for i < line.len && (line[i] == ` ` || line[i] == `\t`) {
+		i++
+	}
+	if i < line.len && line[i] == `[` {
+		// Skip a balanced [ ... ] (across nested brackets and string literal type args).
+		mut depth := 0
+		for i < line.len {
+			c := line[i]
+			if c == `'` || c == `"` {
+				quote := c
+				i++
+				for i < line.len && line[i] != quote {
+					if line[i] == `\\` {
+						i++
+					}
+					i++
+				}
+			} else if c == `[` {
+				depth++
+			} else if c == `]` {
+				depth--
+				if depth == 0 {
+					i++
+					break
+				}
+			}
+			i++
+		}
+		for i < line.len && (line[i] == ` ` || line[i] == `\t`) {
+			i++
+		}
+	}
+	if i < line.len && line[i] == `(` {
+		return i
+	}
+	return -1
+}
+
 // method_name_follows reports whether the text after a closing `)` at `close` begins
-// with an identifier (the method name) immediately followed by another `(` — i.e. this
-// `)` closes a receiver group rather than an ordinary parameter list.
+// with an identifier (the method name) followed by an optional generic list and another
+// `(` — i.e. this `)` closes a receiver group rather than an ordinary parameter list.
 fn method_name_follows(s string, close int) bool {
 	mut i := close + 1
 	for i < s.len && (s[i] == ` ` || s[i] == `\t`) {
@@ -558,10 +601,7 @@ fn method_name_follows(s string, close int) bool {
 	for i < s.len && is_ident_char(s[i]) {
 		i++
 	}
-	for i < s.len && (s[i] == ` ` || s[i] == `\t`) {
-		i++
-	}
-	return i < s.len && s[i] == `(`
+	return generic_call_paren(s, i) >= 0
 }
 
 fn variable_binding_key(variable_scope int, name string) string {
@@ -624,11 +664,7 @@ fn classify_v_identifier_at(line string, start int, end int, word string, import
 	for prev >= 0 && (line[prev] == ` ` || line[prev] == `\t`) {
 		prev--
 	}
-	mut next := end
-	for next < line.len && (line[next] == ` ` || line[next] == `\t`) {
-		next++
-	}
-	if next < line.len && line[next] == `(` {
+	if generic_call_paren(line, end) >= 0 {
 		if prev >= 0 && line[prev] == `.` {
 			receiver := identifier_before_dot(line, prev)
 			if receiver in import_aliases {
