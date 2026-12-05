@@ -1519,6 +1519,15 @@ fn assist_comment_offset(text string) int {
 			i++
 			continue
 		}
+		if c == `'` {
+			// A lifetime annotation is type syntax, not a string opener:
+			// skipping `'a` as a string would swallow the `//` after it.
+			_, life_end := lifetime_at(text, i, previous_nonspace_byte(text, i))
+			if life_end > i {
+				i = life_end
+				continue
+			}
+		}
 		if c == `"` || c == `'` || c == 96 {
 			quote = c
 			i++

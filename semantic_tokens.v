@@ -208,7 +208,16 @@ fn tokenize_v_code(line string, from int, to int, line_idx int, mut state Tokeni
 			continue
 		}
 
-		// String literals: "…" or '…'
+		// String literals: "…" or '…'. A lifetime annotation is type
+		// syntax: tokenizing `'a` as a string would paint it and shift
+		// every token after it on the line.
+		if c == `'` {
+			_, life_end := lifetime_at(line, col, previous_nonspace_byte(line, col))
+			if life_end > col {
+				col = life_end
+				continue
+			}
+		}
 		if c == `"` || c == `'` {
 			col = tokenize_v_string(line, col, n, line_idx, mut state, mut tokens)
 			continue

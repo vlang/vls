@@ -912,6 +912,18 @@ fn expression_start_before(line string, end int) int {
 			}
 			i = open
 		} else if c in [`'`, `"`, `\``] {
+			if c == `'` {
+				// A lifetime annotation is type syntax, not a string
+				// closer: jumping to an earlier quote would land the
+				// backward scan inside an unrelated string. Stop at the
+				// name instead, the same place a plain `&Bar` operand
+				// starts; the name was already consumed as identifier
+				// characters.
+				_, life_end := lifetime_at(line, i - 1, previous_nonspace_byte(line, i - 1))
+				if life_end > i - 1 {
+					break
+				}
+			}
 			open := line[..i - 1].last_index_u8(c)
 			if open < 0 {
 				break
@@ -1132,6 +1144,16 @@ fn function_literal_type(expr string) ?string {
 fn without_trailing_comment(text string) string {
 	mut i := 0
 	for i < text.len {
+		if text[i] == `'` {
+			// A lifetime annotation is type syntax, not a string opener:
+			// skipping `'a` as a string would swallow the `//` after it
+			// or misplace where the comment starts.
+			_, life_end := lifetime_at(text, i, previous_nonspace_byte(text, i))
+			if life_end > i {
+				i = life_end
+				continue
+			}
+		}
 		if text[i] in [`'`, `"`, `\``] {
 			end := string_literal_end(text[i..]) or { return text }
 			i += end

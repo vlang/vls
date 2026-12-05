@@ -954,6 +954,16 @@ fn code_only(content string) string {
 		} else if open_quotes.len > 0 && c == `}` {
 			open_braces[open_braces.len - 1]--
 		}
+		if c == `'` {
+			// A lifetime annotation is type syntax, not a string opener:
+			// masking `&'a T` as a string would also blank the braces
+			// around it and corrupt the backward brace search below.
+			_, life_end := lifetime_at(content, i, previous_nonspace_byte(content, i))
+			if life_end > i {
+				i = life_end
+				continue
+			}
+		}
 		if c == `'` || c == `"` || c == `\`` {
 			quote = c
 			raw = i > 0 && content[i - 1] == `r` && (i < 2 || !is_ident_char(content[i - 2]))

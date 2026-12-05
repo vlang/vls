@@ -846,6 +846,15 @@ fn bracket_depth(text string) int {
 	mut i := 0
 	for i < text.len {
 		c := text[i]
+		if c == `'` {
+			// A lifetime annotation is type syntax, not a string opener:
+			// skipping `'a` as a string would drop the brackets after it.
+			_, life_end := lifetime_at(text, i, previous_nonspace_byte(text, i))
+			if life_end > i {
+				i = life_end
+				continue
+			}
+		}
 		if c in [`'`, `"`, `\``] {
 			end := string_literal_end(text[i..]) or { return depth }
 			i += end

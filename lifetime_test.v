@@ -207,6 +207,43 @@ fn test_review_strings_stay_masked() {
 	assert masked_v_code(gen).contains("'a"), 'assist mask hid a lifetime'
 }
 
+// test_lifetime_audit_second_wave locks in the follow-up sweep for the same
+// bug class in every other raw quote scanner: each of these treated `'a` as
+// a string opener, hiding the code after it on the line.
+fn test_lifetime_audit_second_wave() {
+	// rename's brace mask: `&'a T` must not blank the braces around it.
+	masked := code_only("module main\n\nfn f(x &'a Foo) Bar {\n\ty := 'str'\n}\n")
+	assert masked.count('{') == 1 && masked.count('}') == 1, 'brace lost to lifetime: ${masked}'
+	assert !masked.contains('str'), 'string content leaked: ${masked}'
+
+	// call hierarchy: calls after a lifetime on the same line are found.
+	mut calls := map[string][]LSPRange{}
+	find_fn_calls_in_line("y := foo(&'a Bar) + bar(x)", 0, .utf8, mut calls)
+	assert 'foo' in calls, 'call before lifetime missed: ${calls.keys()}'
+	assert 'bar' in calls, 'call after lifetime missed: ${calls.keys()}'
+
+	// folding: braces after a lifetime still count.
+	assert line_brace_delta("f(&'a T) {") == 1, 'fold brace lost to lifetime'
+	assert line_brace_delta('s := "{ not code"') == 0, 'string brace still skipped'
+
+	// semantic tokens: a generic lifetime list is not a string.
+	stoks := tokenize_v_source("module main\n\nfn read['a, 'b](x int) int {\n\treturn x\n}\n")
+	strings := stoks.filter(it.type_idx == sem_tok_string)
+	assert strings.len == 0, 'lifetime painted as string: ${strings.str()}'
+
+	// assist comment search: the `//` after a lifetime is still found.
+	commented := "x := f(&'a T) // note"
+	assert assist_comment_offset(commented) == commented.index('//') or { -1 }, 'comment lost to lifetime'
+
+	// comment stripping and bracket depth on lifetime-bearing fragments.
+	assert without_trailing_comment("a := ['a] // done") == "a := ['a] ", 'comment kept or code eaten'
+	assert bracket_depth("x := Foo['a]{ y := 1 }") == 0, 'lifetime brackets miscounted'
+
+	// backward receiver scan: a lifetime stops at its name like a plain
+	// `&Bar` operand does, instead of jumping into an earlier string.
+	assert expression_start_before("y := 'x' + foo(&'a Bar", 18) == 17, 'receiver scan went astray'
+}
+
 // test_lifetime_after_optional_and_result_prefix covers `?'a T` and `!'a T`.
 fn test_lifetime_after_optional_and_result_prefix() {
 	typ, _ := type_at("?'a MultiBuffer", 0)

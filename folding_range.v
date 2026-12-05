@@ -159,7 +159,16 @@ fn line_brace_delta(line string) int {
 	mut col := 0
 	for col < n {
 		c := line[col]
-		// Skip string literals "…" and '…'.
+		// Skip string literals "…" and '…'. A lifetime annotation is
+		// type syntax: skipping `'a` as a string would drop the braces
+		// after it on the line from the fold computation.
+		if c == `'` {
+			_, life_end := lifetime_at(line, col, previous_nonspace_byte(line, col))
+			if life_end > col {
+				col = life_end
+				continue
+			}
+		}
 		if c == `"` || c == `'` {
 			quote := c
 			col++
