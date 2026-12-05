@@ -1905,7 +1905,7 @@ fn merge_completion_items(indexed_items []Detail, compiler_items []Detail) []Det
 fn (mut app App) indexed_completions(uri string, position Position, queries ...string) IndexedCompletionResult {
 	content := app.open_files[uri] or { os.read_file(uri_to_path(uri)) or { '' } }
 	lines := content.split_into_lines()
-	if position.line < 0 || position.line >= lines.len {
+	if position.line < 0 || position.line >= lines.len || position.char < 0 {
 		return IndexedCompletionResult{}
 	}
 	line := lines[position.line]
@@ -5997,6 +5997,9 @@ fn (app &App) get_word_at_position(uri string, line int, col int) string {
 	content := app.open_files[uri] or { os.read_file(uri_to_path(uri)) or { return '' } }
 	lines := content.split_into_lines()
 	if line < 0 || line >= lines.len {
+		return ''
+	}
+	if col < 0 {
 		return ''
 	}
 
