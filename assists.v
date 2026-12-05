@@ -814,6 +814,19 @@ fn (mut s AssistExprScan) parse_primary(level int) bool {
 		s.pos++
 		return true
 	}
+	// A lifetime annotation is type syntax, not a string opener. The mask
+	// keeps it visible (so indexing sees it) with its code context intact,
+	// so the shared check recognises it here too: stepping over the name as
+	// a neutral leaf keeps `read['a](x)` a pure call instead of refusing it
+	// or consuming across it as a string. The name is not recorded as a
+	// receiver: a lifetime is never a local binding the assist must verify.
+	if c == `'` {
+		_, life_end := lifetime_at(s.masked, s.pos, previous_nonspace_byte(s.masked, s.pos))
+		if life_end > s.pos {
+			s.pos = life_end
+			return true
+		}
+	}
 	if c == `'` || c == `"` || c == 96 {
 		return s.parse_string(c)
 	}

@@ -78,6 +78,7 @@ struct TokenizeState {
 mut:
 	in_block_comment bool
 	variable_scope   int // function scope of the current line; 0 is file level
+	prev_trailer     int // last code byte of the previous line, for a lifetime opening a continuation line
 }
 
 // tokenize_v_source returns all semantic tokens for the given V source text.
@@ -96,6 +97,12 @@ fn tokenize_v_source(content string) []SemToken {
 	for line_idx, line in lines {
 		state.variable_scope = line_scopes[line_idx]
 		tokenize_v_line(line, line_idx, mut state, mut tokens)
+		// A `'` opening a continuation line is a lifetime when the previous
+		// line ends in `[` or `,`; track the trailer so the next line knows.
+		trailer := line_trailer_byte(line)
+		if trailer >= 0 {
+			state.prev_trailer = trailer
+		}
 	}
 	return tokens
 }
@@ -210,9 +217,14 @@ fn tokenize_v_code(line string, from int, to int, line_idx int, mut state Tokeni
 
 		// String literals: "…" or '…'. A lifetime annotation is type
 		// syntax: tokenizing `'a` as a string would paint it and shift
-		// every token after it on the line.
+		// every token after it on the line. A `'` opening a continuation
+		// line falls back to the previous line's trailing delimiter.
 		if c == `'` {
-			_, life_end := lifetime_at(line, col, previous_nonspace_byte(line, col))
+			mut prev_nonspace := previous_nonspace_byte(line, col)
+			if prev_nonspace == 0 {
+				prev_nonspace = state.prev_trailer
+			}
+			_, life_end := lifetime_at(line, col, prev_nonspace)
 			if life_end > col {
 				col = life_end
 				continue
@@ -519,6 +531,16 @@ fn interpolation_end(line string, open int, to int) int {
 	mut i := open
 	for i < to {
 		c := line[i]
+		// A lifetime annotation is type syntax, not a string opener:
+		// skipping `'a` as a string would swallow the `}` that closes
+		// the interpolation.
+		if c == `'` {
+			_, life_end := lifetime_at(line, i, previous_nonspace_byte(line, i))
+			if life_end > i {
+				i = life_end
+				continue
+			}
+		}
 		if c == `'` || c == `"` {
 			i++
 			for i < to && line[i] != c {

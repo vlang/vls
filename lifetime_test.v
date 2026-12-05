@@ -244,6 +244,39 @@ fn test_lifetime_audit_second_wave() {
 	assert expression_start_before("y := 'x' + foo(&'a Bar", 18) == 17, 'receiver scan went astray'
 }
 
+// test_lifetime_audit_third_wave locks in the remaining raw quote scanners:
+// the semantic tokenizer's line loop and interpolation-end scan, the
+// structural-replace interpolation scan, and the extract-assist expression
+// parser all treated `'a` as a string opener.
+fn test_lifetime_audit_third_wave() {
+	// Multiline generic lifetimes stay code in semantic tokens: the `'` on
+	// a continuation line falls back to the previous line's `[` trailer.
+	multi := "module main\n\nfn read[\n\t'a,\n\t'b,\n\tT\n](x T) T {\n\treturn x\n}\n"
+	mstoks := tokenize_v_source(multi)
+	assert mstoks.filter(it.type_idx == sem_tok_string).len == 0, 'multiline lifetime painted as string: ${mstoks.str()}'
+
+	// A generic call inside an interpolation keeps its end: the call stays
+	// code and the string resumes after `}` instead of swallowing it.
+	interp_line := "\tprintln('\${read['a](x)} b')"
+	itoks := tokenize_v_source('module main\nfn main() {\n\tx := 1\n${interp_line}\n}\n').filter(it.line == 3)
+	assert itoks.filter(it.type_idx == sem_tok_string).len == 2, 'interpolation end lost: ${itoks.str()}'
+	x_col := (interp_line.index('(x)') or { -1 }) + 1
+	assert itoks.any(it.start == x_col && it.type_idx != sem_tok_string), 'call in interpolation not code'
+
+	// Structural replace sees through the interpolation too: the trailing
+	// string is outside it, while the call site is inside.
+	ssr_content := 'v := "\${f[\'a](x)}" + \'s\''
+	after := ssr_content.index("'s'") or { panic('fixture broken') }
+	assert ssr_in_interpolation(ssr_content, (ssr_content.index('f[') or { panic('fixture broken') }) + 2), 'call site must be inside'
+	assert !ssr_in_interpolation(ssr_content, after + 1), 'trailing string misread as interpolation'
+
+	// The extract assist keeps single-lifetime generic calls pure instead of
+	// refusing them or consuming across them as a string. Only the call's
+	// base is a receiver: the lifetime is not a local and `y` is an argument.
+	receivers := assist_pure_expression("read['a](y)") or { panic('lifetime call refused') }
+	assert receivers == ['read'], 'wrong receivers: ${receivers}'
+}
+
 // test_lifetime_after_optional_and_result_prefix covers `?'a T` and `!'a T`.
 fn test_lifetime_after_optional_and_result_prefix() {
 	typ, _ := type_at("?'a MultiBuffer", 0)

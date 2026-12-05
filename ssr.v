@@ -560,6 +560,16 @@ fn ssr_in_interpolation(content string, at int) bool {
 	for i < at {
 		c := content[i]
 		if quote == 0 {
+			// A lifetime annotation is type syntax, not a string opener:
+			// skipping `'a` as a string would hide the interpolation's
+			// braces and misreport where the offset sits.
+			if c == `'` {
+				_, life_end := lifetime_at(content, i, previous_nonspace_byte(content, i))
+				if life_end > i {
+					i = life_end
+					continue
+				}
+			}
 			if c == `'` || c == `"` {
 				quote = c
 			}
