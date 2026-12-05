@@ -16,16 +16,53 @@ fn resolve_v_compiler_exe() string {
 	if configured != '' {
 		unwrapped := resolve_wrapper_target(configured)
 		if unwrapped != '' {
-			return unwrapped
+			return normalize_compiler_path(unwrapped)
 		}
-		return configured
+		// A bare name (`v`, `v.exe`) names an executable, not a path: resolve
+		// it through PATH so `VLS_V_COMMAND=v` keeps working when `v` is on
+		// PATH but the literal string `v` is not a file. Anything with a path
+		// separator is a path and is kept as given (modulo `.exe` below).
+		if !configured.contains(os.path_separator) && !configured.contains('/') {
+			if found := os.find_abs_path_of_executable(configured) {
+				return normalize_compiler_path(found)
+			}
+			return configured
+		}
+		return normalize_compiler_path(configured)
 	}
 	found := os.find_abs_path_of_executable('v') or { 'v' }
 	unwrapped := resolve_wrapper_target(found)
 	if unwrapped != '' {
-		return unwrapped
+		return normalize_compiler_path(unwrapped)
 	}
-	return found
+	return normalize_compiler_path(found)
+}
+
+// normalize_compiler_path appends `.exe` on Windows when the candidate names a
+// path without an extension but only the `.exe` sibling exists (e.g.
+// `VLS_V_COMMAND=C:\V\v` while the file is `C:\V\v.exe`). `CreateProcessW`
+// never appends an extension to a name that already carries one, so names with
+// an extension are returned untouched. On other platforms this is identity.
+fn normalize_compiler_path(candidate string) string {
+	$if windows {
+		if candidate == '' || candidate == 'v' {
+			return candidate
+		}
+		if os.is_file(candidate) {
+			return candidate
+		}
+		lower := candidate.to_lower()
+		if lower.ends_with('.exe') || lower.ends_with('.bat') || lower.ends_with('.cmd') {
+			return candidate
+		}
+		with_exe := candidate + '.exe'
+		if os.is_file(with_exe) {
+			return with_exe
+		}
+		return candidate
+	} $else {
+		return candidate
+	}
 }
 
 // resolve_wrapper_target unwraps a Windows launcher shim (a `.bat`/`.cmd`
