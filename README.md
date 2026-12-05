@@ -122,9 +122,10 @@ identity, so they never mix with normal compilation results.
 { "ownership": true }
 ```
 
-VLS reports the detected compiler version and whether ownership is enabled in
-its log (`VLS_PERF_LOG=1`). Ownership needs a compiler with `-ownership`
-support; otherwise checks report that a newer V is needed.
+With `VLS_PERF_LOG=1`, VLS sends the detected compiler version and whether
+ownership is enabled to the client's LSP log panel (`window/logMessage`) once
+at initialize. Ownership needs a compiler with `-ownership` support; otherwise
+checks report that a newer V is needed.
 
 ### Generating tests for untested functions
 

@@ -176,6 +176,37 @@ fn test_long_word_after_bracket_is_not_a_lifetime() {
 	assert n2 == 'b' && e2 == 7
 }
 
+// test_review_strings_stay_masked locks in the exact review repros: `['hello
+// world']` and `f(x, 'hello world')` are strings in every source mask, so the
+// opening quote never stays visible as code and the closing quote never flips
+// later lines into string state. The `f('hello world')` (long name after `(`)
+// and single-letter-with-space (`['a world']`) variants pin both guards: the
+// bracket/comma length guard and the closing-quote lookahead.
+fn test_review_strings_stay_masked() {
+	for src in ["arr := ['hello world']", "f(x, 'hello world')", "f('hello world')",
+		"arr := ['a world']", "f(x, 'a world')", "arr := ['ab', 'cd']", "f('a', 'b')"] {
+		full := 'module main\n\nfn main() {\n\t${src}\n\tprintln(1)\n}\n'
+		joined := source_code_lines(full).join('\n')
+		assert joined.contains('println'), 'code hidden after string in ${src}: ${joined}'
+		assist_masked := masked_v_code(full)
+		assert assist_masked.contains('println'), 'assist mask hid code after ${src}'
+		lens_masked := v_source_code_mask(full).bytestr()
+		assert lens_masked.contains('println'), 'lens mask hid code after ${src}'
+		occ := extract_identifier_occurrences(full, .utf8)
+		for word in ['hello', 'world', 'ab', 'cd'] {
+			if src.contains(word) {
+				assert word !in occ, '${word} from a string was indexed (${src})'
+				assert !joined.contains(word), 'string leaked into import code (${src})'
+			}
+		}
+	}
+	// Genuine lifetimes still survive every mask.
+	gen := "module main\n\nfn read['a, 'b](x int) int {\n\treturn x\n}\n"
+	gjoined := source_code_lines(gen).join('\n')
+	assert gjoined.contains("'a") && gjoined.contains("'b"), 'lifetimes masked: ${gjoined}'
+	assert masked_v_code(gen).contains("'a"), 'assist mask hid a lifetime'
+}
+
 // test_lifetime_after_optional_and_result_prefix covers `?'a T` and `!'a T`.
 fn test_lifetime_after_optional_and_result_prefix() {
 	typ, _ := type_at("?'a MultiBuffer", 0)
@@ -605,6 +636,37 @@ fn test_module_completions_cache_invalidates_on_index_change() {
 	second := app.collect_module_completions(uri, dir)
 	assert second.items.any(it.label == 'helper_b')
 	assert !second.items.any(it.label == 'helper_a'), 'stale completions were served'
+}
+
+// test_module_completions_pick_up_changed_sibling_without_watchers covers the
+// review repro: with no file-watcher events, editing an unopened sibling on
+// disk (helper_a becomes helper_b in the same file) must surface on the next
+// completion once the watcherless throttle expires — a cache hit must not
+// keep serving the stale name. No explicit reindex stands in for the client.
+fn test_module_completions_pick_up_changed_sibling_without_watchers() {
+	dir := make_unique_temp_path('vls_modcomp_nochange', '/')
+	os.mkdir_all(dir) or { panic(err) }
+	defer {
+		os.rmdir_all(dir) or {}
+	}
+	file_path := os.join_path(dir, 'other.v')
+	os.write_file(file_path, 'module probe\n\nfn helper_a() {}\n') or { panic(err) }
+	uri := path_to_uri(file_path)
+	mut app := &App{
+		open_files:               map[string]string{}
+		symbol_index:             map[string]IndexEntry{}
+		module_completions_cache: map[string]ModuleCompletionsCache{}
+		indexed_dir_walk_ms:      map[string]i64{}
+		watched_files_active:     false
+	}
+	first := app.collect_module_completions(uri, dir)
+	assert first.items.any(it.label == 'helper_a'), 'helper_a missing on first pass'
+
+	os.write_file(file_path, 'module probe\n\nfn helper_b() {}\n') or { panic(err) }
+	app.indexed_dir_walk_ms[dir] = 0
+	second := app.collect_module_completions(uri, dir)
+	assert second.items.any(it.label == 'helper_b'), 'changed sibling not picked up without watchers'
+	assert !second.items.any(it.label == 'helper_a'), 'stale helper_a served on a cache hit'
 }
 
 // test_module_completions_refresh_without_watchers checks that a cached
