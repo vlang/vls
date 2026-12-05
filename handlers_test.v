@@ -2139,6 +2139,8 @@ fn test_resolve_indexed_definition_preserves_grouped_import_through_block_commen
 		return
 	}
 
+	// The alias is shadowed by `fn util()` in the same file, so definition
+	// defers to the compiler even though the module itself is resolvable.
 	location := app.resolve_indexed_definition(uri, Position{
 		line: 6
 		char: alias_col + 2
@@ -6280,6 +6282,17 @@ fn test_inlay_hint_stamp_changes_with_a_closed_file_on_disk_without_watchers() {
 	app.open_files[uri] = content
 	before := app.inlay_hint_stamp(uri, content)
 	must_write_file(other_file, "module main\n\nfn value() string {\n\treturn 'one'\n}\n")
+	// The disk fingerprint is memoized per generation with a short TTL, so a
+	// silent external edit may take up to disk_fingerprint_ttl_ms to move the
+	// stamp — inside the index's own unwatched refresh window.
+	assert app.inlay_hint_stamp(uri, content) == before
+	// A session mutation (any generation bump) plus an expired TTL refreshes
+	// it, and the new file state is visible.
+	app.index_generation++
+	root := app.generation_key(uri)
+	mut memo := app.disk_fingerprint_memo[root] or { panic('the disk memo was not stored') }
+	memo.at_ms -= disk_fingerprint_ttl_ms + 1
+	app.disk_fingerprint_memo[root] = memo
 	assert app.inlay_hint_stamp(uri, content) != before
 	app.watched_files_active = true
 	watched := app.inlay_hint_stamp(uri, content)
@@ -6615,11 +6628,12 @@ fn test_import_completions_local_module() {
 }
 
 fn parse_module_member_completions(content string, public_only bool) ParsedModuleCompletionIndex {
-	return parse_module_member_completions_from_lines(source_code_lines(content), compile_time_conditional_lines(content), public_only)
+	masked := source_code_lines(content)
+	return parse_module_member_completions_from_lines(masked, conditional_lines_from_masked(masked), public_only)
 }
 
 fn source_declaration_is_compile_time_conditional(content string, declaration_line int) bool {
-	conditional_lines := compile_time_conditional_lines(content)
+	conditional_lines := conditional_lines_from_masked(source_code_lines(content))
 	return declaration_line >= 0 && declaration_line < conditional_lines.len
 		&& conditional_lines[declaration_line] != .none
 }
@@ -16864,9 +16878,9 @@ fn test_cov_search_doc_in_vlib_dir() {
 	dir := os.join_path(app.temp_dir, 'covdoc')
 	must_mkdir_all(dir)
 	must_write_file(os.join_path(dir, 'mymod.v'), '// does things\nfn myhelper() int {\n\treturn 1\n}\n')
-	found := search_doc_in_vlib_dir(dir, 'myhelper')
+	found := app.search_doc_in_vlib_dir_cached(dir, 'myhelper')
 	assert found.contains('does things'), 'doc comment found'
-	assert search_doc_in_vlib_dir(dir, 'nosuchfn') == '', 'missing symbol finds nothing'
+	assert app.search_doc_in_vlib_dir_cached(dir, 'nosuchfn') == '', 'missing symbol finds nothing'
 }
 
 fn test_cov_receiver_rhs_helpers() {

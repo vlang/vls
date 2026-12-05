@@ -191,6 +191,50 @@ branch closed is marked; what stands is kept as it was found.
    check, first measurement being the compiler run at 97
    percent of it. A budget is still undecided.
 
+## Hover latency after the vlib doc cache (2026-11-30)
+
+Measured on this host with
+`python benchmarks/lsp_latency.py --only v --vls ./vls.exe --files 1 10`.
+The table records p50 / p95 in milliseconds before and after the change.
+
+| Operation | Before (1 / 10 siblings) | After (1 / 10 siblings) |
+| --- | --- | --- |
+| Hover | 434.52/749.80 / 235.17/362.63 | 4.73/115.78 / 4.60/74.86 |
+| Edit + hover | 359.81/444.17 / 211.16/237.45 | 4.54/4.67 / 3.81/3.96 |
+| Completion | 8.55/40.89 / 4.93/19.11 | 6.09/16.99 / 3.56/5.37 |
+| Definition | 2.65/20.17 / 2.89/66.06 | 1.49/21.08 / 1.88/3.23 |
+
+With 30 samples per configuration, hover p50/p95 was 3.89/6.14 ms (1
+sibling) and 3.92/11.63 ms (10 siblings); completion was 4.85/17.67 and
+3.94/8.54 ms. The residual p95 in the 10-sample run is the one cold sample
+that builds the doc index. Completion and definition already met the
+50 ms p95 target before this change. The remaining gap against gopls is
+cold completion (~27-47 ms after the background vlib warm-up) and type
+diagnostics, which still invoke the compiler.
+
+Large-project indexing (100 sibling files, 3000 declarations, A/B on this
+host): caching the merged module completion list keyed by an index generation
+reduced completion p50/p95 from 13.54/29.63 ms to 11.97/19.31 ms; a per-scope
+symbol lookup reduced definition p50/p95 from 15.57/34.15 ms to 7.09/10.73 ms,
+and checking that cache before the directory walk cut completion p50/p95 from
+9.31/16.54 ms to 3.50/7.18 ms. Deriving `$if` guard lines from already-masked
+source removed a second
+split-and-mask pass per file and cut first completion from ~150 ms to ~141 ms.
+
+Broad operation audit (100 files, 16 LSP methods): every warm operation
+except workspace symbols and formatting was already below the 50 ms
+target. Formatting was the outlier at 161 ms p50 because it spawned `v fmt`
+per request; caching by source hash and compiler fingerprint cut it to
+2.1-2.2 ms p50 (p95 127-873 ms, dominated by the first cold compiler run).
+A per-generation workspace-symbol cache was A/B tested and reverted: it
+did not improve p50.
+
+Language compatibility: the installed compiler is V 0.5.2 (`74b400b`) and
+uses `^a` lifetimes; there is no `.lifetime` token or `'a` spelling in it.
+VLS now recognises both spellings from one shared helper, so a compiler
+upgrade does not require a second parser rewrite. Ownership checking is
+opt-in and passes the real `-ownership` flag under a separate cache identity.
+
 ## Sources
 
 - https://go.dev/gopls/ and /features/, /workspace/, /settings/

@@ -293,10 +293,9 @@ fn make_singlefile_temp_path(temp_root string, real_path string, purpose string)
 	return os.join_path(root, 'vls_${tag}_${os.getpid()}_${time.now().unix_nano()}${safe_ext}')
 }
 
-// Argument-vector builders for the V compiler. Every value is passed as a
-// separate argv element to os.Process, so no shell metacharacter (spaces,
-// `$()`, backticks, quotes, `;`, `&`, `|`, `%`, ...) in a filename or path can
-// alter the executed command. There is no shell involved at any point.
+// build_v_check_args_single builds the check arguments for one file. Every
+// value is passed as a separate argv element to os.Process, so no shell
+// metacharacter in a path can alter the executed command.
 fn build_v_check_args_single(file_to_check string, is_library_module bool) []string {
 	return build_v_check_args(file_to_check, is_library_module)
 }
@@ -908,6 +907,7 @@ fn (mut flag CancelFlag) v3_one_shot_unsupported_reported() bool {
 	return flag.v3_one_shot_unsupported
 }
 
+// run_v_argv runs a compiler command without cancellation.
 fn run_v_argv(args []string, work_folder string) os.Result {
 	return run_v_argv_cancelled(args, work_folder, fn () bool {
 		return false
@@ -1044,7 +1044,7 @@ fn run_v_argv_cancellable(args []string, work_folder string, cancel ?&CancelFlag
 	// optional itself miscompiles (it calls a per-option wrapper that is
 	// never generated), while one over the plain pointer calls the method
 	// directly.
-	if flag := cancel {
+	if mut flag := cancel {
 		mut f := flag
 		return run_v_argv_cancelled(args, work_folder, fn [mut f] () bool {
 			return f.is_cancelled()
@@ -1062,7 +1062,7 @@ fn (app &App) line_info_cancel_fn() fn () bool {
 	// optional itself miscompiles (it calls a per-option wrapper that is
 	// never generated), while one over the plain pointer calls the method
 	// directly.
-	if flag := app.line_info_cancel {
+	if mut flag := app.line_info_cancel {
 		mut f := flag
 		return fn [mut f] () bool {
 			return f.is_cancelled()
@@ -1841,6 +1841,8 @@ fn program_overlay_root(source_path string, program_dir string) string {
 	return if path_is_within(program_dir, root) { root } else { program_dir }
 }
 
+// prepare_compilation_overlay mirrors the project of `real_path` into a
+// temporary work directory using the program root inferred from the file.
 fn (mut app App) prepare_compilation_overlay(real_path string) !CompilationOverlay {
 	return app.prepare_compilation_overlay_in(real_path, compilation_work_dir(normalize_overlay_path(real_path)))
 }
@@ -2289,12 +2291,34 @@ fn (mut app App) run_v_check(path string, text string) []JsonError {
 	// The defines a check runs with are resolved here, before the fingerprint
 	// they salt and the arguments they are appended to (see vls_config.v).
 	defines := app.check_defines(real_path)
+	ownership := app.check_ownership(real_path)
+	if ownership && !app.compiler_supports_ownership() {
+		// V 0.5.1 rejects `-ownership` with `Unknown argument`, so running
+		// the check would surface that as a confusing failure. Name the
+		// upgrade instead; the probe is memoized, so this costs no compiler
+		// spawn per keystroke.
+		return [
+			JsonError{
+				path:    real_path
+				message: ownership_unsupported_message('')
+				line_nr: 1
+				col:     1
+				len:     1
+				level:   'error'
+			},
+		]
+	}
 	mut fingerprint := compiler_fingerprint() + '\n' + app.program_content_fingerprint(overlay_root)
 	if defines.len > 0 {
 		// Other defines answer other errors for the same sources, so they are
 		// part of the fingerprint. An empty set adds nothing, which leaves
 		// every result cached before defines existed exactly as it was.
 		fingerprint += '\ndefines:${defines.join(' ')}'
+	}
+	if ownership {
+		// Ownership checking produces a different set of diagnostics for the
+		// same sources, so its result must never reuse a normal check's entry.
+		fingerprint += '\nownership:1'
 	}
 	fp_ms := time.now().unix_milli() - fp_stage_start_ms
 	mut cache_hit := ''
@@ -2431,12 +2455,16 @@ fn (mut app App) run_v_check(path string, text string) []JsonError {
 	} else {
 		module_name != '' && module_name != 'main'
 	}
+	mut check_args := if use_multifile {
+		build_v_check_args_multifile(is_library_module)
+	} else {
+		build_v_check_args_single(file_to_check, is_library_module)
+	}
+	check_args = check_args_with_defines(check_args, defines)
+	cmd_args = check_args_with_ownership(check_args, ownership)
 	if use_multifile {
-		cmd_args = check_args_with_defines(build_v_check_args_multifile(is_library_module), defines)
 		log('MULTIFILE CMD - compile_target=${compile_target} narrow=${narrow_dir != ''}): v ${cmd_args.join(' ')}')
 	} else {
-		cmd_args = check_args_with_defines(build_v_check_args_single(file_to_check, is_library_module),
-			defines)
 		log('SINGLEFILE CMD: v ${cmd_args.join(' ')}')
 	}
 
@@ -2789,8 +2817,23 @@ fn materialize_overlay_file(source_path string, target_path string, mut budget O
 	return materialize_overlay_file_with_linker(source_path, target_path, create_overlay_hard_link, mut budget)
 }
 
+// create_overlay_untracked_link links an untracked path into the overlay. On
+// Windows a symlink needs elevation, so files use hard links instead: the
+// overlay replaces a linked file with a copy before writing to it, so this
+// never writes through to the project. Directories keep the symlink path and
+// fall back to the bounded copy where the OS refuses it.
+fn create_overlay_untracked_link(source_path string, target_path string) ! {
+	$if windows {
+		if os.is_file(source_path) {
+			os.link(source_path, target_path)!
+			return
+		}
+	}
+	os.symlink(source_path, target_path)!
+}
+
 fn symlink_untracked_files(source_root string, source_module_dir string, temp_dir string, tracked_files map[string]string) ! {
-	symlink_untracked_files_with_linker(source_root, source_module_dir, temp_dir, tracked_files, create_overlay_symlink)!
+	symlink_untracked_files_with_linker(source_root, source_module_dir, temp_dir, tracked_files, create_overlay_untracked_link)!
 }
 
 fn symlink_untracked_files_with_linker(source_root string, source_module_dir string, temp_dir string, tracked_files map[string]string, link_fn OverlayLinkFn) ! {

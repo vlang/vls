@@ -37,7 +37,7 @@ fn (mut app App) completion_imports(file_path string, prefix string) ([]Importab
 	}
 	dir := os.real_path(os.dir(file_path))
 	root := app.importable_module_root(file_path)
-	key := '${root}\x00${dir}\x00${os.vmodules_paths().join('|')}\x00${find_v_dir()}'
+	key := '${root}\x00${dir}\x00${os.vmodules_paths().join('|')}\x00${app.v_dir()}'
 	if cached := app.completion_imports_cache[key] {
 		if prefix.starts_with(cached.prefix) && time.now().unix_milli() - cached.at_ms < importable_modules_ttl_ms {
 			return cached.modules, false

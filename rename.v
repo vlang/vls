@@ -768,7 +768,16 @@ fn generic_list_names(header string) []string {
 			if words.len == 0 {
 				continue
 			}
-			name := words[0]
+			mut name := words[0]
+			// Lifetime parameters (`'a`) are generic parameters too, so a
+			// rename of one must reach its references but not a string literal.
+			life_name, life_end := leading_lifetime(name)
+			if life_end > 0 {
+				if life_name.len > 0 && life_name.bytes().all(is_ident_char(it)) {
+					names << life_name
+				}
+				continue
+			}
 			if name[0].is_capital() && name.bytes().all(is_ident_char(it)) {
 				names << name
 			}
@@ -783,6 +792,13 @@ fn generic_list_names(header string) []string {
 // it, and a name in the capture list of a closure is the variable it captures.
 // Both names must change together.
 fn (mut app App) canonical_declaration(loc Location, symbol string, mut cache map[string]?Location) Location {
+	// A top-level function declared here has no other declaration to name: the
+	// compiler's gd^ on it returns this same place or nothing, so asking would
+	// spend a compiler process only to come back here. Methods and fields can
+	// canonicalize to an interface member, so they keep the general path.
+	if app.is_top_level_function_declaration(loc, symbol) {
+		return loc
+	}
 	mut current := loc
 	for _ in 0 .. 4 {
 		next := app.resolve_symbol_anchor_cached(current.uri, current.range.start.line, current.range.start.char, mut
@@ -794,6 +810,22 @@ fn (mut app App) canonical_declaration(loc Location, symbol string, mut cache ma
 		current = named
 	}
 	return current
+}
+
+// is_top_level_function_declaration reports whether `loc` is a top-level
+// function of the index with the given name. Such a declaration is already
+// canonical: unlike a method or a field, it cannot resolve to an interface
+// member, so a compiler lookup there cannot change the anchor.
+fn (mut app App) is_top_level_function_declaration(loc Location, symbol string) bool {
+	for s in app.index_doc_symbols(loc.uri) {
+		if s.kind != sym_kind_function || s.name != symbol {
+			continue
+		}
+		if same_anchor_location(Location{ uri: loc.uri, range: s.selection_range }, loc) {
+			return true
+		}
+	}
+	return false
 }
 
 // is_module_line_occurrence reports whether `loc` is part of the module name in
@@ -921,6 +953,16 @@ fn code_only(content string) string {
 			open_braces[open_braces.len - 1]++
 		} else if open_quotes.len > 0 && c == `}` {
 			open_braces[open_braces.len - 1]--
+		}
+		if c == `'` {
+			// A lifetime annotation is type syntax, not a string opener:
+			// masking `&'a T` as a string would also blank the braces
+			// around it and corrupt the backward brace search below.
+			_, life_end := lifetime_at(content, i, previous_nonspace_byte(content, i))
+			if life_end > i {
+				i = life_end
+				continue
+			}
 		}
 		if c == `'` || c == `"` || c == `\`` {
 			quote = c

@@ -277,7 +277,16 @@ fn scan_for_callers(fn_name string, file_uri string, file_content string, enc Po
 				if col + 1 < n && ch == `/` && line[col + 1] == `/` {
 					break
 				}
-				// Skip string literals (single and double quoted).
+				// Skip string literals (single and double quoted). A
+				// lifetime annotation is type syntax: skipping `'a` as a
+				// string would hide every call after it on the line.
+				if ch == `'` {
+					_, life_end := lifetime_at(line, col, previous_nonspace_byte(line, col))
+					if life_end > col {
+						col = life_end
+						continue
+					}
+				}
 				if ch == `"` || ch == `'` {
 					quote := ch
 					col++
@@ -338,7 +347,15 @@ fn find_fn_calls_in_line(line string, line_idx int, enc PositionEncoding, mut ca
 	mut col := 0
 	for col < n {
 		c := line[col]
-		// Skip string literals.
+		// Skip string literals. A lifetime annotation is type syntax:
+		// skipping `'a` as a string would hide every call after it.
+		if c == `'` {
+			_, life_end := lifetime_at(line, col, previous_nonspace_byte(line, col))
+			if life_end > col {
+				col = life_end
+				continue
+			}
+		}
 		if c == `"` || c == `'` {
 			quote := c
 			col++

@@ -114,15 +114,22 @@ mut:
 	diagnostics_enabled                         bool = true // toggled via workspace/didChangeConfiguration
 	diag_cache                                  map[string]DiagCacheEntry // Per-URI cached diagnostics
 	config_store                                &VlsConfigStore = &VlsConfigStore{} // Per-App config (P1: config leak between TCP clients)
-	diag_disk_roots                             map[string]bool          // Program roots whose disk cache merged this session
-	file_list_cache                             map[string]FileListEntry // Per-project .v listings, so a fingerprint does not re-walk the tree
-	content_memo                                map[string]ContentMemo   // Per-file content hash with the size, inode and mtime it was read at
-	open_files_generation                       int                      // Incremented on every workspace file mutation
-	project_generations                         map[string]int           // Per-project-dir revision, for scoped cache invalidation
-	cancelled_requests                          map[int]bool             // Request ids cancelled via $/cancelRequest
-	cancelled_raw_ids                           map[string]bool          // String/raw request ids cancelled via $/cancelRequest
-	current_request_raw_id                      string                   // Raw JSON id of the request being processed (echoed verbatim)
+	diag_disk_roots                             map[string]bool                // Program roots whose disk cache merged this session
+	file_list_cache                             map[string]FileListEntry       // Per-project .v listings, so a fingerprint does not re-walk the tree
+	content_memo                                map[string]ContentMemo         // Per-file content hash with the size, inode and mtime it was read at
+	disk_fingerprint_memo                       map[string]DiskFingerprintMemo // Per-root disk fingerprint for inlay-hint stamps
+	open_files_generation                       int             // Incremented on every workspace file mutation
+	project_generations                         map[string]int  // Per-project-dir revision, for scoped cache invalidation
+	cancelled_requests                          map[int]bool    // Request ids cancelled via $/cancelRequest
+	cancelled_raw_ids                           map[string]bool // String/raw request ids cancelled via $/cancelRequest
+	current_request_raw_id                      string          // Raw JSON id of the request being processed (echoed verbatim)
 	position_encoding                           PositionEncoding = .utf16 // Negotiated LSP position encoding (default UTF-16)
+	v_compiler_exe                              string // Memoized compiler path; the env and PATH it derives from are session-stable
+	v_compiler_exe_cached                       bool
+	v_dir                                       string // Memoized V home directory (holds vlib)
+	v_dir_cached                                bool
+	ownership_support_probed                    bool                         // Whether the `-ownership` probe has run this session
+	ownership_supported                         bool                         // Whether the compiler accepts `-ownership`
 	symbol_index                                map[string]IndexEntry        // Persistent per-URI symbol index (see index.v)
 	active_source_files                         map[string]ActiveSourceFiles // Saved build-file selection per directory
 	indexed_dirs                                map[string]bool              // Project dirs already walked into the index
@@ -133,6 +140,9 @@ mut:
 	index_walk_budget                           int // Test seam: file ceiling for one project walk, 0 = index_max_files
 	index_walk_byte_budget                      u64 // Test seam: total disk bytes indexed per walk, 0 = platform budget
 	vlib_fn_cache                               map[string]map[string]string // Per-vlib-module fn→return-type index (immutable during a session)
+	vlib_doc_cache                              map[string]map[string]string // Per-vlib-dir symbol→doc index, built once per directory
+	vlib_doc_warm_result                        ?chan VlibDocMap             // Builtin doc index prepared during initialize
+	vlib_doc_warm_dir                           string                       // Directory the warm result belongs to
 	expression_type_depth                       int                         // Nesting of expression_type, which a binding's declaration re-enters
 	line_info_mode                              LineInfoMode                // How the configured `v` reaches the `-line-info` checker (see interop.v)
 	line_info_probe_done                        bool                        // A line-info request completed, so later misses may run async
@@ -179,6 +189,63 @@ mut:
 	vlib_modules_cache            map[string]ImportableModulesCache // The modules of vlib, per vlib folder
 	module_imports_cache          map[string]ModuleImports          // The modules each module imports (see module_imports.v)
 	builtin_calls_cache           map[string]map[string]Detail      // V's builtin functions as completion items, per vlib/builtin folder
+	index_generation              u64 // bumps when any indexed file changes
+	module_completions_cache      map[string]ModuleCompletionsCache // merged per-directory module completions
+	definition_cache              map[string]DefinitionCache        // symbol -> declarations, per scope
+	format_cache                  map[string]FormatCacheEntry       // formatter answer by source and compiler
+	fuzzy_symbols_cache           FuzzySymbolsCache                 // prepared fuzzy keys per index generation
+	fuzzy_uri_cache               map[string]FuzzyUriSymbols        // per-file prepared keys by content fingerprint
+}
+
+// FuzzyUriSymbols are one indexed file's prepared search keys, reused while
+// its content fingerprint is unchanged.
+struct FuzzyUriSymbols {
+	fingerprint int
+	candidates  []WorkspaceSymbolCandidate
+	all         []WorkspaceSymbol
+}
+
+// WorkspaceSymbolCandidate is one declaration prepared for fuzzy search.
+struct WorkspaceSymbolCandidate {
+	name       string
+	normalized string
+	trigrams   []string
+	uri        string
+	kind       int
+	sel        LSPRange
+}
+
+// FuzzySymbolsCache holds prepared search keys computed from the index once.
+struct FuzzySymbolsCache {
+	generation  u64
+	candidates  []WorkspaceSymbolCandidate
+	all_symbols []WorkspaceSymbol
+}
+
+// FormatCacheEntry is a formatter answer for one source/compiler pair.
+struct FormatCacheEntry {
+	key       string
+	edits     []TextEdit
+	formatted string
+}
+
+// DefinitionCandidate is one declaration a definition lookup may select.
+struct DefinitionCandidate {
+	uri string
+	sym DocumentSymbol
+}
+
+// DefinitionCache is a per-scope symbol lookup, rebuilt when the index changes.
+struct DefinitionCache {
+	generation u64
+	by_symbol  map[string][]DefinitionCandidate
+}
+
+// ModuleCompletionsCache is one directory's merged completion list, valid
+// while the index generation that built it has not changed.
+struct ModuleCompletionsCache {
+	generation u64
+	result     IndexedModuleCompletionResult
 }
 
 struct JsonError {
@@ -213,6 +280,30 @@ struct DiagCacheEntry {
 // find_v_dir resolves the V home directory, meaning the directory that holds `vlib`.
 fn find_v_dir() string {
 	return find_v_dir_from_exe(resolve_v_compiler_exe())
+}
+
+// v_compiler_exe returns the session's compiler path, resolved once. The
+// environment and PATH it derives from do not change mid-session, while the
+// uncached form searches PATH and stats wrappers on every call.
+fn (mut app App) v_compiler_exe() string {
+	if app.v_compiler_exe_cached {
+		return app.v_compiler_exe
+	}
+	app.v_compiler_exe = resolve_v_compiler_exe()
+	app.v_compiler_exe_cached = true
+	return app.v_compiler_exe
+}
+
+// v_dir returns the session's V home directory, resolved once. Request paths
+// call it dozens of times per completion and hover; the uncached form walks
+// up from the compiler executable on every call.
+fn (mut app App) v_dir() string {
+	if app.v_dir_cached {
+		return app.v_dir
+	}
+	app.v_dir = find_v_dir_from_exe(app.v_compiler_exe())
+	app.v_dir_cached = true
+	return app.v_dir
 }
 
 // find_v_dir_from_exe locates the directory holding `vlib` for a given compiler
@@ -619,6 +710,13 @@ fn main() {
 		index_refresh:         new_index_refresh_scheduler()
 		v3_line_info_enabled:  true
 	}
+	// Begin indexing vlib documentation while the client sends initialize:
+	// the first hover then answers from the prepared map, not a full walk.
+	app.start_vlib_doc_warm()
+	// Build the vfmt tool in the compiler's tool cache on a worker. The first
+	// Format Document otherwise pays a one-time tool build (~2.8 s here); a
+	// real request reuses the cache entry this prepares.
+	spawn warm_vfmt_tool()
 	// os.File.read uses C fread, which waits for the entire buffer on an open
 	// pipe. LSP clients keep stdin open, so use the raw descriptor-backed pipe
 	// reader to consume each request as soon as it arrives.
@@ -1188,7 +1286,11 @@ fn (mut app App) handle_requests[T](mut reader T) {
 			log('\n\nRECV (pretty): ${content}')
 		}
 		method := Method.from_string(lsp_request.method)
-		log('method="${method}" request.method="${lsp_request.method}" ${method == .completion}')
+		// log() returns early when logging is off, but the interpolation above
+		// would still run on every request. Skip building the string at all.
+		if logging_is_enabled() {
+			log('method="${method}" request.method="${lsp_request.method}" ${method == .completion}')
+		}
 		// Enforce request/notification direction (P0-03): a message with an id
 		// sent to a notification-only method is an InvalidRequest; a message
 		// without an id sent to a request-only method is dropped rather than

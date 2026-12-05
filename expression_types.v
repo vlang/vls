@@ -318,6 +318,14 @@ fn member_receiver_type(typ string) string {
 			t = t[7..].trim_space()
 		} else if t.len > 0 && t[0] in [`&`, `?`, `!`] {
 			t = t[1..].trim_space()
+		} else if t.len > 0 && (t[0] == `'` || t[0] == `^`) {
+			// A lifetime annotation does not change the receiver's members.
+			_, life_end := leading_lifetime(t)
+			if life_end > 0 {
+				t = t[life_end..].trim_space()
+				continue
+			}
+			return t
 		} else {
 			return t
 		}
@@ -904,6 +912,18 @@ fn expression_start_before(line string, end int) int {
 			}
 			i = open
 		} else if c in [`'`, `"`, `\``] {
+			if c == `'` {
+				// A lifetime annotation is type syntax, not a string
+				// closer: jumping to an earlier quote would land the
+				// backward scan inside an unrelated string. Stop at the
+				// name instead, the same place a plain `&Bar` operand
+				// starts; the name was already consumed as identifier
+				// characters.
+				_, life_end := lifetime_at(line, i - 1, previous_nonspace_byte(line, i - 1))
+				if life_end > i - 1 {
+					break
+				}
+			}
 			open := line[..i - 1].last_index_u8(c)
 			if open < 0 {
 				break
@@ -986,6 +1006,16 @@ fn type_at(text string, start int) (string, int) {
 	begin := i
 	for i < text.len && text[i] in [`&`, `?`, `!`] {
 		i++
+	}
+	// A lifetime annotation qualifies the type that follows. Keep it verbatim
+	// in the rendered type so hover and signature help can display it.
+	_, life_end := lifetime_at(text, i, previous_nonspace_byte(text, i))
+	if life_end > i {
+		base, after := type_at(text, life_end)
+		if base != '' {
+			return text[begin..after], after
+		}
+		return text[begin..life_end], life_end
 	}
 	if i + 3 <= text.len && text[i..i + 3] == '...' {
 		i += 3
@@ -1114,6 +1144,16 @@ fn function_literal_type(expr string) ?string {
 fn without_trailing_comment(text string) string {
 	mut i := 0
 	for i < text.len {
+		if text[i] == `'` {
+			// A lifetime annotation is type syntax, not a string opener:
+			// skipping `'a` as a string would swallow the `//` after it
+			// or misplace where the comment starts.
+			_, life_end := lifetime_at(text, i, previous_nonspace_byte(text, i))
+			if life_end > i {
+				i = life_end
+				continue
+			}
+		}
 		if text[i] in [`'`, `"`, `\``] {
 			end := string_literal_end(text[i..]) or { return text }
 			i += end

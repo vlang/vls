@@ -1,9 +1,11 @@
 ## VLS - V Language Server
 
-Build with: `v .`
+Build with: `v -prod .` (or plain `v .` when `-prod` fails for your
+toolchain — the server still works, just slower).
 
 Or let the compiler install it for you: `v ls --install` (see `v help ls`
-for update and source-build options).
+for update and source-build options; the source build also tries `-prod`
+first and falls back the same way).
 
 Check the installed version with `vls --version` or `vls version`. Both print `VLS 0.0.3`
 and exit without starting the server. LSP `initialize` reports the same version in `serverInfo`.
@@ -102,6 +104,28 @@ file of its project is opened, so its switches apply before the first check rath
 The keys the file accepts are listed in [`vls.schema.json`](vls.schema.json). The defines reach
 the checks only: `v fmt`, hover, go-to-definition and completion run without them. The code inside
 `$if !flag ? { ... }` is then the one left unchecked.
+
+### Ownership checking
+
+VLS accepts both lifetime spellings when reading V source: the compiler's
+current `^a` form and the newer `'a` form. Single-quoted strings, string
+interpolation and the `^` XOR operator keep their usual meaning; lifetimes are
+recognised only where a type can begin.
+
+Ownership checking is opt-in. Set `ownership` to `true` in `vls.json`, send
+`vls.ownership` from the editor, or set `VLS_OWNERSHIP=1`. Editor settings win
+over the project file, which wins over the environment. When enabled, compiler
+checks receive the real `-ownership` flag. Its diagnostics use a separate cache
+identity, so they never mix with normal compilation results.
+
+```json
+{ "ownership": true }
+```
+
+With `VLS_PERF_LOG=1`, VLS sends the detected compiler version and whether
+ownership is enabled to the client's LSP log panel (`window/logMessage`) once
+at initialize. Ownership needs a compiler with `-ownership` support; otherwise
+checks report that a newer V is needed.
 
 ### Generating tests for untested functions
 

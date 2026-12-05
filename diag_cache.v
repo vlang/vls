@@ -44,6 +44,25 @@ struct FileListEntry {
 	valid    bool
 }
 
+// DiskFingerprintMemo is a root's disk fingerprint with the index generation
+// and the time it was taken. Any mutation the session knows about (edits,
+// saves, watcher events) bumps the generation, so a memo from the same
+// generation is current. Only an external edit no watcher reports can slip
+// through, and only for disk_fingerprint_ttl_ms, inside the index's own
+// refresh interval for unwatched files.
+struct DiskFingerprintMemo {
+mut:
+	fp         string
+	at_ms      i64
+	generation u64
+}
+
+// disk_fingerprint_ttl_ms bounds how long a disk fingerprint is trusted
+// without a generation change. It matches project_files_ttl_ms: a create or a
+// delete the watchers report bumps the generation at once, so the TTL only
+// covers silent external edits.
+const disk_fingerprint_ttl_ms = i64(2000)
+
 // compiler_fingerprint identifies the compiler a check ran with: its path,
 // size and modification time. A compiler upgrade changes the binary, so
 // cached diagnostics never survive one.
@@ -178,6 +197,18 @@ fn diag_code_sketch(content string) string {
 			out << content[i + 1]
 			i += 2
 			continue
+		}
+		// A lifetime's apostrophe is not a string quote; treating it as one
+		// would hide a trailing comment from the fingerprint sketch.
+		if c == `'` {
+			_, life_end := lifetime_at(content, i, previous_nonspace_byte(content, i))
+			if life_end > i {
+				for k in i .. life_end {
+					out << content[k]
+				}
+				i = life_end
+				continue
+			}
 		}
 		if c == `"` || c == `'` || c == 96 {
 			quote = c
