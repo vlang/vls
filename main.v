@@ -224,8 +224,8 @@ struct FuzzySymbolsCache {
 
 // FormatCacheEntry is a formatter answer for one source/compiler pair.
 struct FormatCacheEntry {
-	key       string
-	edits     []TextEdit
+	compiler  string
+	input     string
 	formatted string
 }
 

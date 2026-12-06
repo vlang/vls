@@ -121,6 +121,35 @@ fn test_perf_fn_completions_match_filtered_module_items() {
 	}
 }
 
+fn test_local_references_ignore_other_files_before_candidate_budget() {
+	root := perf_reg_tmpdir('local_references')
+	defer {
+		perf_regression_cleanup(root)
+	}
+	content := 'module main\n\nfn main() {\n\tcount := 1\n\tprintln(count)\n}\n'
+	path := os.join_path(root, 'main.v')
+	os.write_file(path, content) or { panic(err) }
+	unrelated := 'module main\n\nfn other(count int) {\n' +
+		'\tprintln(count)\n'.repeat(reference_semantic_max_candidates) + '}\n'
+	os.write_file(os.join_path(root, 'other.v'), unrelated) or { panic(err) }
+	uri := path_to_uri(path)
+	mut app := perf_reg_test_app()
+	app.capture_output = true
+	app.workspace_roots << root
+	app.open_files[uri] = content
+	scope := app.index_scope_for_uri(uri)
+	anchor := Location{
+		uri:   uri
+		range: LSPRange{
+			start: Position{ line: 3, char: 1 }
+			end:   Position{ line: 3, char: 6 }
+		}
+	}
+	refs := app.search_symbol_in_dirs_semantic('count', anchor, scope, 1, true)
+	assert refs.len == 2
+	assert refs.all(it.uri == uri)
+}
+
 // test_mem_occurrences_bounded guards the occurrence-cache bound: sweeping
 // more files than the cap must evict closed files while keeping open ones,
 // and evicted files must rebuild correctly on demand.

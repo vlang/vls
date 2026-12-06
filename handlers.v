@@ -578,12 +578,16 @@ fn (mut app App) declaration_doc(location Location) string {
 // declaration at the top level of the file starts a function.
 fn (mut app App) declares_local_at(location Location) bool {
 	content := app.index_source_for(location.uri) or { return false }
-	lines := content.split_into_lines()
-	line := location.range.start.line
+	return location_declares_local(content.split_into_lines(), location.range.start,
+		app.position_encoding)
+}
+
+fn location_declares_local(lines []string, position Position, enc PositionEncoding) bool {
+	line := position.line
 	if line < 0 || line >= lines.len {
 		return false
 	}
-	start := encoded_col_to_byte(lines[line], location.range.start.char, app.position_encoding)
+	start := encoded_col_to_byte(lines[line], position.char, enc)
 	if declares_function_at(lines, line, start) {
 		return false
 	}
@@ -621,20 +625,25 @@ fn (mut app App) source_hover_fallback_indexed(uri string, position Position) ?H
 fn (mut app App) hover_for_indexed_location(location Location) ?Hover {
 	// What declares a local or a parameter is a statement or a signature, not
 	// what it is.
-	if app.declares_local_at(location) {
+	content := app.index_source_for(location.uri) or { return none }
+	lines := content.split_into_lines()
+	position := location.range.start
+	if location_declares_local(lines, position, app.position_encoding) {
 		return none
 	}
-	declaration := app.source_declaration_at(location)
+	declaration := source_declaration_at_line(content, lines, position.line)
 	if declaration == '' {
 		return none
 	}
-	// The members of a struct or an enum are the index's to tell, from the same
-	// file the reads above have just opened.
-	content := app.index_source_for(location.uri) or { '' }
+	mut value := app.declaration_hover_value(location.uri, content, declaration)
+	doc := extract_doc_comment(lines, position.line)
+	if doc != '' && !value.contains(doc) {
+		value += '\n\n' + doc
+	}
 	return Hover{
 		contents: MarkupContent{
 			kind:  'markdown'
-			value: app.declaration_hover_value(location.uri, content, declaration)
+			value: value
 		}
 	}
 }
@@ -1542,10 +1551,7 @@ fn (mut app App) operation_at_pos_indexed(method Method, request Request) Indexe
 	if method == .completion {
 		return IndexedPhase{}
 	}
-	line_nr := params.position.line + 1
-	col := params.position.char
 	path := params.text_document.uri
-	byte_col := app.client_col_to_byte_col(path, params.position.line, col)
 
 	// Resolve declarations from the index before reaching for the
 	// compatibility compiler, matching operation_at_pos.
@@ -1588,21 +1594,11 @@ fn (mut app App) operation_at_pos_indexed(method Method, request Request) Indexe
 			}
 		}
 		if fallback := app.source_hover_fallback_indexed(path, params.position) {
-			doc := app.hover_doc_comment(path, '${line_nr}:hv^${byte_col}')
-			mut value := fallback.contents.value
-			if doc != '' && !value.contains(doc) {
-				value += '\n\n' + doc
-			}
 			return IndexedPhase{
 				done: true
 				resp: Response{
 					id:     request.id
-					result: Hover{
-						contents: MarkupContent{
-							kind:  'markdown'
-							value: value
-						}
-					}
+					result: fallback
 				}
 			}
 		}
@@ -7864,31 +7860,20 @@ fn restore_line_endings(original string, formatted string) string {
 	return formatted.replace('\n', '\r\n')
 }
 
-// format_content formats the given content via v fmt and returns the TextEdits
-// needed to replace the document with its formatted version, plus the formatted
-// text. Returns empty edits if the content is already properly formatted.
-fn (mut app App) format_content(uri string, content string) ([]TextEdit, string) {
-	// v fmt is a compiler process per call. Its answer is a pure function of
-	// the source and the compiler, so repeated Format Document / Range
-	// requests on an unchanged buffer reuse the first result.
-	cache_key := '${content.hash()}\x00${compiler_fingerprint()}'
+fn (mut app App) formatted_source(uri string, content string) ?string {
+	compiler := compiler_fingerprint()
 	if cached := app.format_cache[uri] {
-		if cached.key == cache_key {
-			return cached.edits, cached.formatted
+		if cached.compiler == compiler && cached.input == content {
+			return cached.formatted
 		}
 	}
-	// Bound the cache: a long session with many edits must not retain one
-	// formatted copy per revision indefinitely.
-	if app.format_cache.len >= 64 {
-		app.format_cache.clear()
-	}
-
-	real_path := uri_to_path(uri)
-
-	temp_file := make_unique_temp_path('vls_fmt', real_path)
+	temp_file := make_unique_temp_path('vls_fmt', uri_to_path(uri))
 	os.write_file(temp_file, content) or {
 		log('Failed to write temp file for formatting: ${err}')
-		return []TextEdit{}, ''
+		return none
+	}
+	defer {
+		os.rm(temp_file) or {}
 	}
 
 	// With -w flag, v fmt writes the formatted content back to the temp file.
@@ -7896,19 +7881,11 @@ fn (mut app App) format_content(uri string, content string) ([]TextEdit, string)
 	// unreliable on Windows MSYS2.
 	result := run_v_argv(build_v_fmt_args(temp_file), '')
 
-	mut formatted := os.read_file(temp_file) or { result.output }
-
-	os.rm(temp_file) or {
-		$if debug {
-			log('Failed to remove temp file: ${err}')
-		}
-	}
-
 	if result.exit_code != 0 {
 		$if debug {
 			log('v fmt failed with code ${result.exit_code}: ${result.output}')
 		}
-		return []TextEdit{}, ''
+		return none
 	}
 
 	// `v fmt` always writes LF, including on Windows, so a CRLF document comes
@@ -7917,14 +7894,27 @@ fn (mut app App) format_content(uri string, content string) ([]TextEdit, string)
 	// content` check below could never hold for a CRLF file, so VLS would report
 	// a change even when the code was already formatted. Put back the terminator
 	// the document already uses.
-	formatted = restore_line_endings(content, formatted)
-
-	if formatted == '' || formatted == content {
-		app.format_cache[uri] = FormatCacheEntry{
-			key:       cache_key
-			edits:     []TextEdit{}
-			formatted: ''
+	output := restore_line_endings(content, os.read_file(temp_file) or { result.output })
+	// All formatting requests can reuse the last result for each document.
+	// Bound the number of documents and the size of each cached result.
+	if output != '' && content.len + output.len <= 1024 * 1024 {
+		if app.format_cache.len >= 64 && uri !in app.format_cache {
+			app.format_cache.clear()
 		}
+		app.format_cache[uri] = FormatCacheEntry{
+			compiler:  compiler
+			input:     content
+			formatted: output
+		}
+	}
+	return output
+}
+
+// format_content returns the edit needed to replace the document with its
+// formatted version, along with the formatted text.
+fn (mut app App) format_content(uri string, content string) ([]TextEdit, string) {
+	formatted := app.formatted_source(uri, content) or { return []TextEdit{}, '' }
+	if formatted == '' || formatted == content {
 		return []TextEdit{}, ''
 	}
 
@@ -7952,13 +7942,7 @@ fn (mut app App) format_content(uri string, content string) ([]TextEdit, string)
 		}
 		new_text: formatted
 	}
-	edits := [edit]
-	app.format_cache[uri] = FormatCacheEntry{
-		key:       cache_key
-		edits:     edits
-		formatted: formatted
-	}
-	return edits, formatted
+	return [edit], formatted
 }
 
 // handle_formatting handles the LSP formatting request, returning edits to format the document.
@@ -9108,19 +9092,7 @@ fn (mut app App) collect_semantic_candidates(symbol string, scope IndexScope) []
 		occ := app.occurrences_for(uri)
 		positions := occ[symbol] or { continue }
 		for p in positions {
-			candidates << Location{
-				uri:   uri
-				range: LSPRange{
-					start: Position{
-						line: p.line
-						char: p.start_char
-					}
-					end:   Position{
-						line: p.line
-						char: p.end_char
-					}
-				}
-			}
+			candidates << p.location(uri)
 		}
 	}
 	return candidates
@@ -9351,24 +9323,6 @@ fn (mut app App) search_symbol_in_dirs_semantic(symbol string, anchor Location, 
 	started_ms := time.now().unix_milli()
 	app.ensure_index_scope(scope)
 
-	// Filter lexical candidates to the source project/module before applying the
-	// cap, so same-named occurrences in unrelated workspace roots cannot make a
-	// safe rename appear too expensive.
-	candidates := app.collect_semantic_candidates(symbol, scope)
-
-	// Too many candidates to verify one-compile-per-token without freezing the
-	// loop. References fall back to the unverified lexical occurrences (bounded,
-	// scope-unsafe but harmless); rename refuses (returns none) so it never edits
-	// unrelated same-named symbols in other scopes.
-	if candidates.len > reference_semantic_max_candidates {
-		if !allow_lexical_fallback {
-			app.send_log_message('semantic-scan symbol=${symbol} candidates=${candidates.len} exceeds cap ${reference_semantic_max_candidates}; refusing scope-unsafe resolution', 2)
-			return []Location{}
-		}
-		app.send_log_message('semantic-scan symbol=${symbol} candidates=${candidates.len} exceeds cap ${reference_semantic_max_candidates}; returning lexical occurrences', 3)
-		return candidates
-	}
-
 	mut locations := []Location{}
 	mut anchor_cache := map[string]?Location{}
 	// Anchor-side context for the compiler-free candidate decision below.
@@ -9413,6 +9367,24 @@ fn (mut app App) search_symbol_in_dirs_semantic(symbol string, anchor Location, 
 	anchor_is_unresolved := anchor_start_byte >= 0 && anchor_end_byte >= 0
 		&& semantic_anchor_is_unresolved(mut app, anchor.uri, anchor_lines,
 			anchor.range.start.line, anchor_start_byte, anchor_end_byte)
+	// Once the anchor is a local declaration, same-named identifiers in other
+	// files cannot reference it. Avoid scanning them or counting them against
+	// the semantic verification budget.
+	candidates := if anchor_is_decl && !anchor_member && !anchor_scope_unknown
+		&& !anchor_is_field_label && !anchor_is_unresolved
+		&& location_declares_local(anchor_lines, anchor.range.start, app.position_encoding) {
+		app.collect_scoped_symbol_candidates(symbol, scope, anchor)
+	} else {
+		app.collect_semantic_candidates(symbol, scope)
+	}
+	if candidates.len > reference_semantic_max_candidates {
+		if !allow_lexical_fallback {
+			app.send_log_message('semantic-scan symbol=${symbol} candidates=${candidates.len} exceeds cap ${reference_semantic_max_candidates}; refusing scope-unsafe resolution', 2)
+			return []Location{}
+		}
+		app.send_log_message('semantic-scan symbol=${symbol} candidates=${candidates.len} exceeds cap ${reference_semantic_max_candidates}; returning lexical occurrences', 3)
+		return candidates
+	}
 	mut file_snaps := map[string]SemanticFileSnapshot{}
 	mut fast_decisions := map[string]?bool{}
 	mut ambiguous := []Location{}
@@ -10010,10 +9982,8 @@ fn (mut app App) handle_range_formatting(request Request) Response {
 	// minimal changed line hunk (common prefix/suffix). We only emit an edit when
 	// that hunk is fully contained inside the requested range; otherwise we return
 	// no edits rather than risk touching text outside the requested range.
-	// format_content shares its result with Format Document, so repeated range
-	// requests on the same buffer do not spawn a compiler each time.
-	_, formatted := app.format_content(path, content)
-	if formatted == '' {
+	formatted := app.formatted_source(path, content) or { '' }
+	if formatted == '' || formatted == content {
 		return Response{
 			id:     request.id
 			result: []TextEdit{}

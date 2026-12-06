@@ -163,6 +163,22 @@ struct TokenOccurrence {
 	end_char   int
 }
 
+fn (p TokenOccurrence) location(uri string) Location {
+	return Location{
+		uri:   uri
+		range: LSPRange{
+			start: Position{
+				line: p.line
+				char: p.start_char
+			}
+			end:   Position{
+				line: p.line
+				char: p.end_char
+			}
+		}
+	}
+}
+
 // OccEntry caches the identifier occurrences of one file, keyed by content
 // fingerprint so unchanged files are not re-tokenized.
 struct OccEntry {

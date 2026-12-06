@@ -13666,6 +13666,7 @@ fn test_document_highlight_returns_reads_and_writes() {
 	assert highlights.len == 3
 	assert highlights.filter(it.kind == doc_highlight_write).len == 2
 	assert highlights.filter(it.kind == doc_highlight_read).len == 1
+	assert !app.line_info_probe_done, 'ordinary local highlighting needs no compiler query'
 }
 
 fn test_workspace_configuration_toggles_feature_behavior() {
@@ -13840,6 +13841,13 @@ fn test_range_formatting_returns_only_contained_changed_hunk() {
 	assert edits[0].range.start.line == 3
 	assert edits[0].range.end.line == 4
 	assert edits[0].new_text == '\tx := 1\n'
+	cached := app.format_cache[uri] or { panic('range formatting did not keep its result') }
+	full, formatted := app.format_content(uri, content)
+	assert full.len == 1
+	assert formatted == cached.formatted
+	edited := content.replace('x:=1', 'x:=22')
+	_, reformatted := app.format_content(uri, edited)
+	assert reformatted.contains('x := 22')
 }
 
 fn test_range_formatting_preserves_crlf_line_endings() {
