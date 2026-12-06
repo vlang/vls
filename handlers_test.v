@@ -16848,54 +16848,40 @@ fn test_cov_interpolation_end_and_string_tokens() {
 	line := 'x := "\${a}!"'
 	assert interpolation_end(line, 7, line.len) == 9, 'closing brace of interpolation'
 	assert interpolation_end('x \${a', 3, 5) == -1, 'unclosed interpolation'
-	mut toks := []SemToken{}
-	mut str_state := TokenizeState{
-		import_aliases:     map[string]bool{}
-		constant_variables: map[string]bool{}
-		mutable_variables:  map[string]bool{}
-	}
-	assert tokenize_v_string('"hi"', 0, 4, 0, mut str_state, mut toks) == 4, 'column after closing quote'
-	assert toks.len == 1 && toks[0].type_idx == sem_tok_string, 'whole literal is one string token'
-	mut interp_state := TokenizeState{
-		import_aliases:     map[string]bool{}
-		constant_variables: map[string]bool{}
-		mutable_variables:  map[string]bool{}
-	}
-	mut interp_toks := []SemToken{}
-	tokenize_v_string('"\${x}!"', 0, 7, 0, mut interp_state, mut interp_toks)
-	assert interp_toks.len == 3, 'string, code and string parts'
-	assert interp_toks[0].type_idx == sem_tok_string, 'opening quote is string'
-	assert interp_toks[1].type_idx == sem_tok_variable, 'interpolated name is code'
-	assert interp_toks[2].type_idx == sem_tok_string, 'tail is string'
+	mut toks := []LexToken{}
+	mut str_state := LexState{}
+	assert lex_v_string('"hi"', 0, 4, 0, mut str_state, mut toks) == 4, 'column after closing quote'
+	assert toks.len == 1 && toks[0].kind == .string_text, 'whole literal is one string token'
+	mut interp_state := LexState{}
+	mut interp_toks := []LexToken{}
+	lex_v_string('"\${x}!"', 0, 7, 0, mut interp_state, mut interp_toks)
+	assert interp_toks.len == 5, 'string, interpolation markers, code and tail'
+	assert interp_toks[0].kind == .string_text, 'opening quote is string'
+	assert interp_toks[1].kind == .interpolation, 'interp open delimiter'
+	assert interp_toks[2].kind == .identifier, 'interpolated name is code, not classified'
+	assert interp_toks[3].kind == .interpolation, 'closes the interpolation'
+	assert interp_toks[4].kind == .string_text, 'tail is string'
 	before := interp_toks.len
 	append_string_token(mut interp_toks, 0, 5, 5)
 	assert interp_toks.len == before, 'empty span appends nothing'
 }
 
 fn test_cov_tokenize_line_and_encode() {
-	mut state := TokenizeState{
-		import_aliases:     map[string]bool{}
-		constant_variables: map[string]bool{}
-		mutable_variables:  map[string]bool{}
-	}
-	mut toks := []SemToken{}
-	tokenize_v_line('// hi', 3, mut state, mut toks)
+	mut state := LexState{}
+	mut toks := []LexToken{}
+	lex_v_line('// hi', 3, mut state, mut toks)
 	assert toks.len == 1, 'line comment is one token'
-	assert toks[0].type_idx == sem_tok_comment, 'comment type'
-	assert toks[0].line == 3 && toks[0].start == 0 && toks[0].length == 5, 'comment span'
-	mut code_toks := []SemToken{}
-	tokenize_v_code('a := 1 // done', 0, 14, 0, mut state, mut code_toks)
-	assert code_toks.any(it.type_idx == sem_tok_number), 'number tokenised'
-	assert code_toks.any(it.type_idx == sem_tok_comment), 'trailing comment tokenised'
-	mut block_state := TokenizeState{
-		import_aliases:     map[string]bool{}
-		constant_variables: map[string]bool{}
-		mutable_variables:  map[string]bool{}
-	}
-	mut block_toks := []SemToken{}
-	tokenize_v_line('/* open', 0, mut block_state, mut block_toks)
+	assert toks[0].kind == .comment, 'comment kind'
+	assert toks[0].line == 3 && toks[0].start == 0 && toks[0].len == 5, 'comment span'
+	mut code_toks := []LexToken{}
+	lex_v_code('a := 1 // done', 0, 14, 0, mut state, mut code_toks)
+	assert code_toks.any(it.kind == .number), 'number tokenised'
+	assert code_toks.any(it.kind == .comment), 'trailing comment tokenised'
+	mut block_state := LexState{}
+	mut block_toks := []LexToken{}
+	lex_v_line('/* open', 0, mut block_state, mut block_toks)
 	assert block_state.in_block_comment, 'unclosed block comment carries over'
-	tokenize_v_line('still comment */ x := 1', 1, mut block_state, mut block_toks)
+	lex_v_line('still comment */ x := 1', 1, mut block_state, mut block_toks)
 	assert !block_state.in_block_comment, 'closing marker ends the comment'
 	raw := [SemToken{ line: 0, start: 0, length: 3, type_idx: sem_tok_keyword },
 		SemToken{ line: 0, start: 5, length: 2, type_idx: sem_tok_function }]

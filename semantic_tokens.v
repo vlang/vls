@@ -34,33 +34,26 @@ struct ByteSpan {
 }
 
 // tokenize_v_source returns all semantic tokens for the given V source text.
+// It is the thin pipeline facade: lex (stage 1), collect this file's facts,
+// classify (stage 2).
 fn tokenize_v_source(content string) []SemToken {
 	lines := content.split_into_lines()
+	lexed, _ := lex_v_source(content)
 	mut import_aliases := map[string]bool{}
 	for alias, _ in parse_import_aliases(content) {
 		import_aliases[alias] = true
 	}
 	constant_variables, mutable_variables, parameter_variables, receiver_parameter_variables, line_scopes := collect_bindings_and_scopes(lines)
-	mut state := TokenizeState{
+	mut state := ClassifyState{
 		import_aliases:               import_aliases
 		constant_variables:           constant_variables
 		mutable_variables:            mutable_variables
 		parameter_variables:          parameter_variables
 		receiver_parameter_variables: receiver_parameter_variables
 		goto_label_names:             collect_goto_label_names(lines)
+		line_scopes:                  line_scopes
 	}
-	mut tokens := []SemToken{}
-	for line_idx, line in lines {
-		state.variable_scope = line_scopes[line_idx]
-		tokenize_v_line(line, line_idx, mut state, mut tokens)
-		// A `'` opening a continuation line is a lifetime when the previous
-		// line ends in `[` or `,`; track the trailer so the next line knows.
-		trailer := line_trailer_byte(line)
-		if trailer >= 0 {
-			state.prev_trailer = trailer
-		}
-	}
-	return tokens
+	return classify_v_tokens(lines, lexed, mut state)
 }
 
 // Syntax mode keeps classifications known without interpreting identifiers.

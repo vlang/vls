@@ -2,8 +2,10 @@
 // Use of this source code is governed by a GPL license that can be found in the LICENSE file.
 module main
 
-// Stage 2b: the local classifier. Turns a span into a token type and modifier
-// bits from this file alone, with no index and no resolution.
+// Stage 2 of the semantic-token pipeline: the local classifier.
+// `classify_v_tokens` turns the lexer's token stream into semantic tokens,
+// and the helpers below turn one span into a token type and modifier bits
+// from this file alone, with no index and no resolution.
 
 // Semantic token type indices — must match the order returned by semantic_token_types().
 const sem_tok_keyword = 0
@@ -23,6 +25,223 @@ const sem_tok_attribute = 13
 const sem_mod_constant = 1 << 1
 const sem_mod_mutable = 1 << 2
 const sem_mod_default_library = 1 << 3
+
+// ClassifyState carries the file facts stage 2 classifies with: the same
+// line-based collectors the old interleaved lexer used (phase 2 replaces them
+// with a FileFacts scope tree). `line_scopes` maps a line to the function
+// scope in effect there; `variable_scope` is that value for the token being
+// classified.
+struct ClassifyState {
+	import_aliases               map[string]bool
+	constant_variables           map[string]bool
+	mutable_variables            map[string]bool
+	parameter_variables          map[string]bool
+	receiver_parameter_variables map[string]bool
+	// goto_label_names holds every identifier that a `goto <name>` in the file
+	// names. A `name:` that matches one is a goto label declaration, not a
+	// struct-literal field key.
+	goto_label_names map[string]bool
+	line_scopes      []int
+mut:
+	variable_scope int // function scope of the current token's line; 0 is file level
+}
+
+// classify_v_tokens is stage 2 of the semantic-token pipeline: it turns the
+// lexical token stream into semantic tokens using only this file's facts. It
+// never re-lexes text — spans come from the LexTokens — and never asks the
+// compiler or the index anything.
+fn classify_v_tokens(lines []string, lexed []LexToken, mut state ClassifyState) []SemToken {
+	mut tokens := []SemToken{}
+	// Attribute bookkeeping re-derived from the stream: `@[`/`[`/`]` delimiters
+	// mark the attribute depth, punct parens inside it (and outside any
+	// interpolation body) mark the argument list, exactly as the old scanner
+	// tracked them while lexing.
+	mut attribute_depth := 0
+	mut attribute_parens := 0
+	mut interpolation_depth := 0
+	for t in lexed {
+		line := lines[t.line]
+		end := t.start + t.len
+		state.variable_scope = state.line_scopes[t.line]
+		match t.kind {
+			.identifier, .keyword {
+				word := line[t.start..end]
+				mut tok_type := classify_v_identifier_at(line, t.start, end, word, state.import_aliases)
+				// A `name:` occurrence is either a struct-literal field key (`Foo{ name: x }`,
+				// the named arguments of a `[params]`-struct call) or a `goto` statement label
+				// (`name:`). A goto label is the target of a `goto <name>` elsewhere in the
+				// file. Neither is a local binding: a field key is a property, a goto label is
+				// a bare variable, and both must not inherit the token type or modifier of a
+				// same-named mutable/parameter/receiver binding.
+				is_field_label := occurrence_is_field_label(line, end) && word !in v_keywords
+				is_goto_label := is_field_label && word in state.goto_label_names
+				if is_goto_label {
+					// A goto label declaration stays a plain `variable` with no binding
+					// annotations (it is not a struct property).
+				} else if is_field_label {
+					tok_type = sem_tok_property
+				} else if tok_type == sem_tok_variable
+					&& variable_binding_key(state.variable_scope, word) in state.receiver_parameter_variables {
+					tok_type = sem_tok_receiver_parameter
+				}
+				if tok_type == sem_tok_variable
+					&& !is_field_label
+					&& variable_binding_key(state.variable_scope, word) in state.parameter_variables {
+					tok_type = sem_tok_parameter
+				}
+				if tok_type >= 0 {
+					mut mod_bits := 0
+					// A field label or goto label has no scope-keyed binding, so it never
+					// matches a mutable variable, parameter or receiver — its mutability is
+					// decided by the struct definition or the label itself, which a
+					// line-based scanner cannot see. Keep it unmodified.
+					if !is_field_label && (tok_type == sem_tok_variable || tok_type == sem_tok_property
+						|| tok_type == sem_tok_parameter || tok_type == sem_tok_receiver_parameter) {
+						// A binding at the current function scope shadows a same-named
+						// module-level mutable, so only its own mutability applies.
+						local_key := variable_binding_key(state.variable_scope, word)
+						if local_key in state.mutable_variables {
+							mod_bits |= sem_mod_mutable
+						} else if !is_receiver_or_parameter_at(state, word)
+							&& variable_binding_key(0, word) in state.mutable_variables {
+							// No function-scope shadow: a module-level mutable applies.
+							mod_bits |= sem_mod_mutable
+						}
+					}
+					// constant is global-only. A mutable local that shadows a global const
+					// name is mutable, not constant.
+					if tok_type == sem_tok_variable && !is_field_label && mod_bits & sem_mod_mutable == 0
+						&& variable_binding_key(0, word) in state.constant_variables {
+						mod_bits |= sem_mod_constant
+					}
+					// Builtin types and functions come from the default library
+					// unless they are used as a member (after a `.`).
+					if previous_nonspace_byte(line, t.start) != `.`
+						&& ((tok_type == sem_tok_type && word in v_builtin_types)
+							|| (tok_type == sem_tok_function && word in v_builtins)) {
+						mod_bits |= sem_mod_default_library
+					}
+					tokens << SemToken{
+						line:     t.line
+						start:    t.start
+						length:   t.len
+						type_idx: tok_type
+						mod_bits: mod_bits
+					}
+				}
+			}
+			.number {
+				tokens << SemToken{
+					line:     t.line
+					start:    t.start
+					length:   t.len
+					type_idx: sem_tok_number
+				}
+			}
+			.macro {
+				// A compile-time construct: `$name` always, `@name` only when
+				// the lexer folded a known `@`-comptime variable. An `@`-comptime
+				// variable is also a default-library constant.
+				tokens << SemToken{
+					line:     t.line
+					start:    t.start
+					length:   t.len
+					type_idx: sem_tok_macro
+					mod_bits: if line[t.start] == `@` {
+						sem_mod_constant | sem_mod_default_library
+					} else {
+						0
+					}
+				}
+			}
+			.string_text, .rune {
+				tokens << SemToken{
+					line:     t.line
+					start:    t.start
+					length:   t.len
+					type_idx: sem_tok_string
+				}
+			}
+			.comment {
+				tokens << SemToken{
+					line:     t.line
+					start:    t.start
+					length:   t.len
+					type_idx: sem_tok_comment
+				}
+			}
+			.interpolation {
+				// `${` … `}` delimit the interpolated code: not tokens, but they
+				// bracket the body, so a `(` inside it must not count towards
+				// the enclosing attribute's argument list.
+				if line[t.start] == `$` {
+					interpolation_depth++
+				} else {
+					interpolation_depth--
+				}
+			}
+			.lifetime {
+				// Type syntax, never highlighted on its own.
+			}
+			.punct {
+				if attribute_depth > 0 && interpolation_depth == 0 {
+					if line[t.start] == `(` {
+						attribute_parens++
+					} else if line[t.start] == `)` && attribute_parens > 0 {
+						attribute_parens--
+					}
+				}
+			}
+			.attribute {
+				first := line[t.start]
+				if first == `@` {
+					attribute_depth = 1
+					tokens << SemToken{
+						line:     t.line
+						start:    t.start
+						length:   t.len
+						type_idx: sem_tok_attribute
+					}
+				} else if first == `[` {
+					attribute_depth++
+					tokens << SemToken{
+						line:     t.line
+						start:    t.start
+						length:   t.len
+						type_idx: sem_tok_attribute
+					}
+				} else if first == `]` {
+					attribute_depth--
+					tokens << SemToken{
+						line:     t.line
+						start:    t.start
+						length:   t.len
+						type_idx: sem_tok_attribute
+					}
+				} else if attribute_parens > 0 && occurrence_is_field_label(line, end) {
+					// A `name:` key inside a function-call-style argument list
+					// (`@[attr(name: 1, other: 'x')]`) is a named argument, so it
+					// is a property — just like struct-init and `[params]`-call
+					// field keys.
+					tokens << SemToken{
+						line:     t.line
+						start:    t.start
+						length:   t.len
+						type_idx: sem_tok_property
+					}
+				} else {
+					tokens << SemToken{
+						line:     t.line
+						start:    t.start
+						length:   t.len
+						type_idx: sem_tok_attribute
+					}
+				}
+			}
+		}
+	}
+	return tokens
+}
 
 // call_paren_follows reports whether the identifier ending at `word_end` is invoked as a
 // call — i.e. it is followed (optionally after a balanced generic list `[...]` and
@@ -107,7 +326,7 @@ fn is_operator_symbol_char(c u8) bool {
 // is_receiver_or_parameter_at reports whether `word` is bound as a receiver or
 // parameter at the current function scope. Such a binding shadows a same-named
 // module-level mutable, so the module-level mutable must not apply to it.
-fn is_receiver_or_parameter_at(state TokenizeState, word string) bool {
+fn is_receiver_or_parameter_at(state ClassifyState, word string) bool {
 	key := variable_binding_key(state.variable_scope, word)
 	return key in state.receiver_parameter_variables || key in state.parameter_variables
 }
