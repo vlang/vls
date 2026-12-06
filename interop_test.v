@@ -115,6 +115,119 @@ fn test_resolve_v_compiler_exe_unwraps_configured_wrapper() {
 	assert find_v_dir() == os.dir(os.real_path(target))
 }
 
+fn test_resolve_v_compiler_exe_falls_back_for_unknown_bare_name() {
+	old_command := os.getenv('VLS_V_COMMAND')
+	defer {
+		if old_command == '' {
+			os.unsetenv('VLS_V_COMMAND')
+		} else {
+			os.setenv('VLS_V_COMMAND', old_command, true)
+		}
+	}
+	// A bare name with no PATH hit is kept as given so the missing-compiler
+	// message still names what the user configured.
+	bare := 'vls-no-such-compiler-${os.getpid()}'
+	os.setenv('VLS_V_COMMAND', bare, true)
+	assert resolve_v_compiler_exe() == bare
+}
+
+fn test_resolve_v_compiler_exe_resolves_bare_name_via_path() {
+	old_command := os.getenv('VLS_V_COMMAND')
+	old_path := os.getenv('PATH')
+	defer {
+		if old_command == '' {
+			os.unsetenv('VLS_V_COMMAND')
+		} else {
+			os.setenv('VLS_V_COMMAND', old_command, true)
+		}
+		os.setenv('PATH', old_path, true)
+	}
+	base := os.join_path(os.temp_dir(), 'vls_bare_path_${os.getpid()}')
+	interop_test_must_mkdir_all(base)
+	defer {
+		os.rmdir_all(base) or {}
+	}
+	$if windows {
+		target := os.join_path(base, 'vls-probe-v.exe')
+		interop_test_must_write_file(target, '')
+		os.setenv('PATH', base + ';' + old_path, true)
+		os.setenv('VLS_V_COMMAND', 'vls-probe-v', true)
+		assert resolve_v_compiler_exe() == target
+	} $else {
+		target := os.join_path(base, 'vls-probe-v')
+		interop_test_must_write_file(target, '#!/bin/sh\nexit 0\n')
+		os.chmod(target, 0o755) or {}
+		os.setenv('PATH', base + ':' + old_path, true)
+		os.setenv('VLS_V_COMMAND', 'vls-probe-v', true)
+		assert resolve_v_compiler_exe() == target
+	}
+}
+
+fn test_normalize_compiler_path_keeps_existing_file() {
+	base := os.join_path(os.temp_dir(), 'vls_normalize_${os.getpid()}')
+	interop_test_must_mkdir_all(base)
+	defer {
+		os.rmdir_all(base) or {}
+	}
+	target := os.join_path(base, 'v')
+	interop_test_must_write_file(target, '')
+	assert normalize_compiler_path(target) == target
+	assert normalize_compiler_path('v') == 'v'
+	assert normalize_compiler_path('/nonexistent/vls-v') == '/nonexistent/vls-v'
+}
+
+fn test_normalize_compiler_path_appends_exe_sibling_on_windows() {
+	$if windows {
+		base := os.join_path(os.temp_dir(), 'vls_normalize_exe_${os.getpid()}')
+		interop_test_must_mkdir_all(base)
+		defer {
+			os.rmdir_all(base) or {}
+		}
+		with_exe := os.join_path(base, 'v.exe')
+		interop_test_must_write_file(with_exe, '')
+		bare := os.join_path(base, 'v')
+		assert normalize_compiler_path(bare) == with_exe
+		assert normalize_compiler_path(with_exe) == with_exe
+	}
+}
+
+fn test_vls_cache_dir_respects_override() {
+	old := os.getenv('VLS_DIAG_CACHE_DIR')
+	defer {
+		if old == '' {
+			os.unsetenv('VLS_DIAG_CACHE_DIR')
+		} else {
+			os.setenv('VLS_DIAG_CACHE_DIR', old, true)
+		}
+	}
+	os.setenv('VLS_DIAG_CACHE_DIR', os.join_path(os.temp_dir(), 'vls-cache-override'), true)
+	assert diag_cache_base_dir() == os.getenv('VLS_DIAG_CACHE_DIR')
+}
+
+fn test_vls_cache_dir_default_layout() {
+	old := os.getenv('VLS_DIAG_CACHE_DIR')
+	defer {
+		if old == '' {
+			os.unsetenv('VLS_DIAG_CACHE_DIR')
+		} else {
+			os.setenv('VLS_DIAG_CACHE_DIR', old, true)
+		}
+	}
+	os.unsetenv('VLS_DIAG_CACHE_DIR')
+	base := diag_cache_base_dir()
+	assert base.ends_with(os.join_path('vls', 'check-diag')), 'default cache is <vls>/check-diag, got ${base}'
+	$if windows {
+		assert base.contains('vls'), 'windows cache names vls, got ${base}'
+	} $else $if macos {
+		home := os.home_dir().trim_space()
+		if home != '' {
+			assert base == os.join_path(home, 'Library', 'Caches', 'vls', 'check-diag'), 'macos cache is ~/Library/Caches/vls, got ${base}'
+		}
+	} $else {
+		assert base.contains(os.join_path('vls', 'check-diag')), 'unix cache names vls/check-diag, got ${base}'
+	}
+}
+
 // --- uri_to_path tests ---
 
 fn test_uri_to_path_unix_style() {
@@ -4055,7 +4168,7 @@ fn test_cov_diag_cache_base_dir_override_and_default() {
 	os.setenv('VLS_DIAG_CACHE_DIR', custom, true)
 	assert diag_cache_base_dir() == custom, 'an override wins'
 	os.unsetenv('VLS_DIAG_CACHE_DIR')
-	assert diag_cache_base_dir() == os.join_path(os.cache_dir(), 'vls', 'check-diag'), 'the default joins the cache dir'
+	assert diag_cache_base_dir() == os.join_path(vls_cache_dir(), 'check-diag'), 'the default joins the OS cache dir'
 }
 
 fn test_cov_code_lens_complete_utf8_prefix_len_boundaries() {
