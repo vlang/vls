@@ -1155,7 +1155,14 @@ fn param_name_spans(line string, open int, close int) []ByteSpan {
 					}
 				}
 				at_segment_start = false
+				continue
 			}
+			// A type sigil (`&`, `?`, `!`, `[`, `*`) opens this segment's type
+			// before its name, as the return tuple `(&Foo, int)` does. Skip the
+			// sigil and keep looking for the segment's first identifier. Without
+			// this advance the loop never terminates on such a segment, which
+			// hangs tokenization of any `fn` signature that has one.
+			i++
 			continue
 		}
 		i++
