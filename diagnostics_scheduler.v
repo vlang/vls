@@ -829,6 +829,7 @@ fn (mut scheduler DiagnosticsScheduler) publish_partial(job DiagnosticsJob, uri 
 	mut writer := App{
 		open_files:          job.open_files
 		open_files_versions: versions
+		config_store:        job.config_store
 		position_encoding:   job.position_encoding
 		write_mutex:         job.write_mutex
 		tcp_conn:            job.tcp_conn

@@ -217,7 +217,8 @@ fn test_pull_diagnostic_applies_the_cap_helper_of_the_push() {
 }
 
 // A document no check has answered for answers an empty list with a result id,
-// never an error.
+// never an error. The unused bindings in this open buffer must not cause the
+// pull fallback to invent supplemental findings before anything is published.
 fn test_pull_diagnostic_of_a_document_never_checked_answers_empty() {
 	dir, uri, text := pd_project('pd_never_checked', pd_main_source)
 	defer {
@@ -524,18 +525,42 @@ fn test_pull_diagnostics_use_the_last_generation_checked_publish() {
 		write_mutex:        app.write_mutex
 	}
 	fast := app.diagnostics_notification_for(uri, content, pd_errors(2))
-	assert scheduler.publish_if_current(mut app, job, fast)
-	assert pd_report(pd_pull(mut app, uri, '')).items.len == 2
+	fast_published := scheduler.publish_if_current(mut app, job, fast)
+	assert fast_published
+	fast_report := pd_report(pd_pull(mut app, uri, ''))
+	assert fast_report.items.len == 2
+	assert json2.encode(fast_report.items) == json2.encode(fast.params.diagnostics)
 
-	// A clean slow check replaces the fast errors; it is not an absent cache.
+	// A slow check without compiler errors replaces the fast errors with the
+	// supplemental unused-local warnings. Pulls return that exact publication.
 	clean := app.diagnostics_notification_for(uri, content, []JsonError{})
-	assert scheduler.publish_if_current(mut app, job, clean)
-	assert pd_report(pd_pull(mut app, uri, '')).items.len == 0
+	clean_published := scheduler.publish_if_current(mut app, job, clean)
+	assert clean_published
+	clean_report := pd_report(pd_pull(mut app, uri, ''))
+	assert clean_report.items.len == 2
+	assert clean_report.items.all((it.code or { '' }) == 'unused_variable' && it.severity == 2)
+	assert json2.encode(clean_report.items) == json2.encode(clean.params.diagnostics)
+	assert uri in scheduler.diag_cache, 'the completed publication remains visible to workspace pulls'
+
+	// An explicit clearing publication is authoritative even while the open
+	// source contains inspectable bindings; an empty result is still cached.
+	clearing := Notification{
+		method: 'textDocument/publishDiagnostics'
+		params: PublishDiagnosticsParams{ uri: uri, diagnostics: [] }
+	}
+	clearing_published := scheduler.publish_if_current(mut app, job, clearing)
+	assert clearing_published
+	cleared_report := pd_report(pd_pull(mut app, uri, ''))
+	assert cleared_report.items.len == 0
 	assert uri in scheduler.diag_cache, 'empty reports remain visible to workspace pulls'
 
 	// The next edit invalidates the old generation before the replacement job.
 	_ = scheduler.begin_project_schedule(uri, project_key)
-	assert !scheduler.publish_if_current(mut app, job, fast)
-	assert pd_report(pd_pull(mut app, uri, '')).items.len == 0
+	before_stale := app.captured_output.len
+	stale_published := scheduler.publish_if_current(mut app, job, fast)
+	assert !stale_published
+	assert app.captured_output.len == before_stale
+	after_stale := pd_report(pd_pull(mut app, uri, ''))
+	assert after_stale.items.len == 0
 	assert uri !in scheduler.diag_cache, 'an old worker cannot repopulate the cache'
 }

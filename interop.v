@@ -697,7 +697,7 @@ fn program_diagnostic_place(lines []string, words []string, keywords []string) (
 }
 
 fn diagnostic_source_path_is_valid(path string, source_dir string) bool {
-	if !path.ends_with('.v') && !path.ends_with('.vsh') {
+	if !path.ends_with('.v') && !path.ends_with('.vsh') && !path.ends_with('.vv') {
 		return false
 	}
 	if source_dir == '' {
@@ -3550,6 +3550,7 @@ fn (mut app App) line_info_snapshot(cancel &CancelFlag) &App {
 		temp_dir:                os.temp_dir()
 		line_info_cancel:        cancel
 		overlay_cache_store:     app.overlay_cache_store
+		vdoc_index:              app.vdoc_index
 		cancelled_requests:      map[int]bool{}
 		cancelled_raw_ids:       map[string]bool{}
 		line_info_cancels:       map[string]&CancelFlag{}

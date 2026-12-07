@@ -50,6 +50,7 @@ fn json_response_result(result ResponseResult) string {
 // join waits out the compiler timeout. Every teardown uses this one order.
 fn (mut app App) cancel_session_work() {
 	app.cancel_all_scheduled_diagnostics()
+	app.stop_vdocindex_sync()
 	app.cancel_and_join_line_info_workers()
 }
 
@@ -181,20 +182,28 @@ mut:
 	write_mutex                    &sync.Mutex = sync.new_mutex() // Serializes worker and request-loop writes
 	// What the compiler's answer cost, per document and method: below the budget
 	// in answer_budget.v the answer is waited for instead of answered twice.
-	compiler_answer_ms            map[string]i64
-	completion_imports_scan       ?CompletionImportsScan
-	completion_imports_cache      map[string]ImportableModulesCache
-	completion_imports_generation u64
-	importable_modules_cache      map[string]ImportableModulesCache // Modules a file can import, per project root (see module_imports.v)
-	vlib_modules_cache            map[string]ImportableModulesCache // The modules of vlib, per vlib folder
-	module_imports_cache          map[string]ModuleImports          // The modules each module imports (see module_imports.v)
-	builtin_calls_cache           map[string]map[string]Detail      // V's builtin functions as completion items, per vlib/builtin folder
-	index_generation              u64 // bumps when any indexed file changes
-	module_completions_cache      map[string]ModuleCompletionsCache // merged per-directory module completions
-	definition_cache              map[string]DefinitionCache        // symbol -> declarations, per scope
-	format_cache                  map[string]FormatCacheEntry       // formatter answer by source and compiler
-	fuzzy_symbols_cache           FuzzySymbolsCache                 // prepared fuzzy keys per index generation
-	fuzzy_uri_cache               map[string]FuzzyUriSymbols        // per-file prepared keys by content fingerprint
+	compiler_answer_ms                  map[string]i64
+	completion_imports_scan             ?CompletionImportsScan
+	completion_imports_cache            map[string]ImportableModulesCache
+	completion_imports_generation       u64
+	importable_modules_cache            map[string]ImportableModulesCache // Modules a file can import, per project root (see module_imports.v)
+	vlib_modules_cache                  map[string]ImportableModulesCache // The modules of vlib, per vlib folder
+	module_imports_cache                map[string]ModuleImports          // The modules each module imports (see module_imports.v)
+	builtin_calls_cache                 map[string]map[string]Detail      // V's builtin functions as completion items, per vlib/builtin folder
+	index_generation                    u64 // bumps when any indexed file changes
+	module_completions_cache            map[string]ModuleCompletionsCache // merged per-directory module completions
+	definition_cache                    map[string]DefinitionCache        // symbol -> declarations, per scope
+	format_cache                        map[string]FormatCacheEntry       // formatter answer by source and compiler
+	fuzzy_symbols_cache                 FuzzySymbolsCache                 // prepared fuzzy keys per index generation
+	fuzzy_uri_cache                     map[string]FuzzyUriSymbols        // per-file prepared keys by content fingerprint
+	semantic_token_snapshots            map[string]SemanticTokenSnapshot
+	semantic_token_sequence             u64
+	presentation_options                PresentationOptions
+	supports_workspace_configuration    bool
+	configuration_request_id            string
+	configuration_dirty                 bool
+	did_request_workspace_configuration bool
+	vdoc_index                          &VDocIndexCache = &VDocIndexCache{}
 }
 
 // FuzzyUriSymbols are one indexed file's prepared search keys, reused while
@@ -470,6 +479,9 @@ fn main() {
 	if is_version_request(os.args) {
 		println('VLS ${vls_version}')
 		return
+	}
+	if code := run_maintenance_command(os.args) {
+		exit(code)
 	}
 
 	log('VLS started. Reading from stdin...')
@@ -1356,7 +1368,7 @@ fn (mut app App) handle_requests[T](mut reader T) {
 				}
 				app.write_response_or_cancelled(lsp_request.id, resp)
 			}
-			.signature_help, .definition, .hover, .declaration, .type_definition, .implementation {
+			.signature_help, .definition, .hover, .declaration {
 				phased := app.operation_at_pos_indexed(method, lsp_request)
 				if phased.done {
 					app.write_response_or_cancelled(lsp_request.id, phased.resp)
@@ -1374,6 +1386,36 @@ fn (mut app App) handle_requests[T](mut reader T) {
 			.references {
 				resp := app.find_references(lsp_request)
 				app.write_response_or_cancelled(lsp_request.id, resp)
+			}
+			.type_definition {
+				app.write_response_or_cancelled(lsp_request.id, app.handle_type_definition(lsp_request))
+			}
+			.implementation {
+				app.write_response_or_cancelled(lsp_request.id, app.handle_implementation(lsp_request))
+			}
+			.typehierarchy_prepare {
+				app.write_response_or_cancelled(lsp_request.id, app.handle_prepare_type_hierarchy(lsp_request))
+			}
+			.typehierarchy_supertypes {
+				app.write_response_or_cancelled(lsp_request.id, app.handle_type_hierarchy_supertypes(lsp_request))
+			}
+			.typehierarchy_subtypes {
+				app.write_response_or_cancelled(lsp_request.id, app.handle_type_hierarchy_subtypes(lsp_request))
+			}
+			.completion_resolve {
+				app.write_response_or_cancelled(lsp_request.id, app.handle_completion_resolve(lsp_request))
+			}
+			.workspace_symbol_resolve {
+				app.write_response_or_cancelled(lsp_request.id, app.handle_workspace_symbol_resolve(lsp_request))
+			}
+			.inlay_hint_resolve {
+				app.write_response_or_cancelled(lsp_request.id, app.handle_inlay_hint_resolve(lsp_request))
+			}
+			.inline_completion {
+				app.write_response_or_cancelled(lsp_request.id, app.handle_inline_completion(lsp_request))
+			}
+			.semantic_tokens_delta {
+				app.write_response_or_cancelled(lsp_request.id, app.handle_semantic_tokens_delta(lsp_request))
 			}
 			.rename {
 				resp := app.rename_request(lsp_request) or {
@@ -1426,11 +1468,8 @@ fn (mut app App) handle_requests[T](mut reader T) {
 					id:     lsp_request.id
 					result: Capabilities{
 						capabilities: Capability{
-							// NOTE: Placeholder/stub capabilities are intentionally NOT
-							// advertised (P1-07 / Stage 0): on-type formatting (always
-							// empty), file-operation hooks (no-ops), and willSave
-							// (never dispatched). Advertising only working features
-							// gives a better editor experience than broken UI.
+							// On-type formatting remains unadvertised until it can
+							// produce useful edits. File operations are implemented.
 							text_document_sync:                 TextDocumentSyncOptions{
 								open_close:           true
 								change:               2 // Incremental
@@ -1442,9 +1481,10 @@ fn (mut app App) handle_requests[T](mut reader T) {
 							}
 							completion_provider:                CompletionProvider{
 								trigger_characters: ['.']
+								resolve_provider:   true
 							}
 							signature_help_provider:            SignatureHelpOptions{
-								trigger_characters: ['(', ',']
+								trigger_characters: ['(', ',', '{']
 							}
 							definition_provider:                true
 							declaration_provider:               true
@@ -1457,16 +1497,17 @@ fn (mut app App) handle_requests[T](mut reader T) {
 							}
 							document_formatting_provider:       true
 							document_symbol_provider:           true
-							workspace_symbol_provider:          true
-							inlay_hint_provider:                true
+							workspace_symbol_provider:          ResolveProviderOptions{ resolve_provider: true }
+							inlay_hint_provider:                ResolveProviderOptions{ resolve_provider: true }
 							code_action_provider:               true
 							execute_command_provider:           ExecuteCommandOptions{
-								commands: ['vls.runFile', 'vls.runTests', 'vls.generateTest']
+								commands: ['vls.runFile', 'vls.runTests', 'vls.generateTest',
+									'vls.showReferences', 'vls.showImplementations', 'vls.showFields',
+									'vls.showInheritors', 'vls.showSuperinterfaces']
 							}
-							code_lens_provider:                 CodeLensOptions{}
-							// Inline values are the type the literal on the right of a
-							// `:=` gives the variable; linked editing is the occurrence
-							// set a rename would edit. Neither is a placeholder.
+							code_lens_provider:                 CodeLensOptions{ resolve_provider: true }
+							// A paused debugger receives scoped variable lookups;
+							// linked editing follows the rename occurrence set.
 							inline_value_provider:              true
 							linked_editing_range_provider:      true
 							semantic_tokens_provider:           SemanticTokensOptions{
@@ -1474,14 +1515,16 @@ fn (mut app App) handle_requests[T](mut reader T) {
 									token_types:     semantic_token_types()
 									token_modifiers: semantic_token_modifiers()
 								}
-								full:   true
+								full:   SemanticTokensFullOptions{ delta: true }
 								range:  true
 							}
 							folding_range_provider:             true
 							call_hierarchy_provider:            true
+							type_hierarchy_provider:            true
+							inline_completion_provider:         true
 							document_highlight_provider:        true
 							selection_range_provider:           true
-							// Pull diagnostics: a pull answers for one document, no workspace pull.
+							// Both document and workspace diagnostic pulls are supported.
 							diagnostic_provider:                DiagnosticOptions{
 								inter_file_dependencies: false
 								workspace_diagnostics:   true
@@ -1496,6 +1539,7 @@ fn (mut app App) handle_requests[T](mut reader T) {
 							document_link_provider:             DocumentLinkOptions{}
 							position_encoding:                  position_encoding_string(app.position_encoding)
 							workspace:                          WorkspaceCapability{
+								file_operations:   v_file_operations_capability()
 								workspace_folders: WorkspaceFoldersServerCapability{
 									supported:            true
 									change_notifications: true
@@ -1648,15 +1692,21 @@ fn (mut app App) handle_requests[T](mut reader T) {
 				app.write_response_or_cancelled(lsp_request.id, resp)
 			}
 			.inline_value {
-				resp := app.handle_inline_value(lsp_request)
+				resp := app.handle_presentation_inline_value(lsp_request)
 				app.write_response_or_cancelled(lsp_request.id, resp)
 			}
 			.linked_editing_range {
 				resp := app.handle_linked_editing_range(lsp_request)
 				app.write_response_or_cancelled(lsp_request.id, resp)
 			}
-			.will_create_files, .will_rename_files, .will_delete_files {
-				// Return null — vls has no pre-operation file mutations to apply.
+			.will_rename_files {
+				app.write_response_or_cancelled(lsp_request.id, app.handle_will_rename_files(lsp_request))
+			}
+			.did_create_files, .did_rename_files, .did_delete_files {
+				app.on_did_file_operations(method, lsp_request)
+			}
+			.will_create_files, .will_delete_files {
+				// Creating and deleting files require no preparatory text edits.
 				app.write_response(Response{
 					id:     lsp_request.id
 					result: 'null'
@@ -2011,6 +2061,7 @@ fn is_client_response_message(content string) bool {
 // error (the client rejected registration) or a mismatched id leaves the
 // watcher-less refresh fallback on, since no watcher notifications will arrive.
 fn (mut app App) note_server_request_response(content string) {
+	if app.note_workspace_configuration_response(content) { return }
 	if app.watched_files_registration_id == '' || app.watched_files_active {
 		return
 	}
@@ -2287,6 +2338,11 @@ fn method_requires_response(method Method) bool {
 		.will_delete_files, .on_type_formatting, .diagnostic, .workspace_diagnostic {
 			true
 		}
+		.completion_resolve, .workspace_symbol_resolve, .inlay_hint_resolve,
+		.semantic_tokens_delta, .typehierarchy_prepare, .typehierarchy_supertypes,
+		.typehierarchy_subtypes, .inline_completion {
+			true
+		}
 		else {
 			false
 		}
@@ -2301,7 +2357,7 @@ fn method_is_notification_only(method Method) bool {
 	return match method {
 		.initialized, .did_open, .did_change, .did_close, .did_save, .did_change_watched_files,
 		.workspace_did_change_configuration, .workspace_did_change_workspace_folders, .set_trace,
-		.cancel_request, .will_save {
+		.cancel_request, .will_save, .did_create_files, .did_rename_files, .did_delete_files {
 			true
 		}
 		else {
@@ -2428,6 +2484,9 @@ fn make_internal_error_response(id int, message string) ErrorResponse {
 }
 
 fn validate_request_params(method Method, params_json string) ?string {
+	if error := validate_parity_request_params(method, params_json) {
+		return error
+	}
 	match method {
 		.initialize {
 			params := json2.decode[InitializeParams](params_json) or {
@@ -2643,6 +2702,9 @@ fn validate_request_params(method Method, params_json string) ?string {
 }
 
 fn validate_notification_params(method Method, params_json string) ?string {
+	if error := validate_file_operation_params(method, params_json) {
+		return error
+	}
 	match method {
 		.did_open {
 			params := json2.decode[DidOpenTextDocumentParams](params_json) or {
@@ -2796,6 +2858,10 @@ fn (mut app App) end_progress(token string, message string) {
 // on_initialized handles the initialized notification by registering dynamic
 // file-watcher capabilities with the client.
 fn (mut app App) on_initialized(_ Request) {
+	if !app.did_request_workspace_configuration {
+		app.request_workspace_configuration()
+	}
+	app.ensure_indexed_for_request(app.index_query_dirs())
 	if !app.supports_dynamic_watched_files_registration {
 		log('VLS: client does not support dynamic watched-files registration; skipping watcher registration')
 		return
@@ -2816,6 +2882,9 @@ fn (mut app App) on_initialized(_ Request) {
 						watchers: [
 							FileSystemWatcher{
 								glob_pattern: '**/*.v'
+							},
+							FileSystemWatcher{
+								glob_pattern: '**/*.vsh'
 							},
 						]
 					}

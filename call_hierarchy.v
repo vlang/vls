@@ -19,6 +19,10 @@ fn (mut app App) handle_prepare_call_hierarchy(request Request) Response {
 		}
 	}
 	uri := params.text_document.uri
+	options := app.call_hierarchy_options_for_uri(uri)
+	if !options.incoming && !options.outgoing {
+		return Response{ id: request.id, result: []CallHierarchyItem{} }
+	}
 	content := app.open_files[uri] or { os.read_file(uri_to_path(uri)) or { '' } }
 	lines := content.split_into_lines()
 	if params.position.line < 0 || params.position.line >= lines.len {
@@ -74,6 +78,9 @@ fn (mut app App) handle_call_hierarchy_incoming(request Request) Response {
 			result: []CallHierarchyIncomingCall{}
 		}
 	}
+	if !app.call_hierarchy_options_for_uri(params.item.uri).incoming {
+		return Response{ id: request.id, result: []CallHierarchyIncomingCall{} }
+	}
 	fn_name := extract_simple_fn_name(params.item.name)
 	if fn_name == '' {
 		return Response{
@@ -85,9 +92,14 @@ fn (mut app App) handle_call_hierarchy_incoming(request Request) Response {
 	search_dirs := app.workspace_search_dirs(working_dir)
 	mut results := []CallHierarchyIncomingCall{}
 	mut processed := map[string]bool{}
+	is_script := uri_to_path(params.item.uri).ends_with('.vsh')
 
 	// Scan in-memory open files first.
 	for uri, fc in app.open_files {
+		if (is_script && uri != params.item.uri)
+			|| (!is_script && uri_to_path(uri).ends_with('.vsh')) {
+			continue
+		}
 		if request.id in app.cancelled_requests {
 			return Response{
 				id:     request.id
@@ -105,7 +117,13 @@ fn (mut app App) handle_call_hierarchy_incoming(request Request) Response {
 		if dir == '' || dir == '/' || !os.is_dir(dir) {
 			continue
 		}
-		for f in os.walk_ext(dir, '.v') {
+		mut files := []string{}
+		collect_v_files(dir, app.project_walk_budget(), mut files)
+		for f in files {
+			if (is_script && normalized_index_path(f) != normalized_index_path(uri_to_path(params.item.uri)))
+				|| (!is_script && f.ends_with('.vsh')) {
+				continue
+			}
 			if request.id in app.cancelled_requests {
 				return Response{
 					id:     request.id
@@ -144,10 +162,14 @@ fn (mut app App) handle_call_hierarchy_outgoing(request Request) Response {
 	}
 	item := params.item
 	uri := item.uri
+	if !app.call_hierarchy_options_for_uri(uri).outgoing {
+		return Response{ id: request.id, result: []CallHierarchyOutgoingCall{} }
+	}
 	content := app.open_files[uri] or { os.read_file(uri_to_path(uri)) or { '' } }
 	lines := content.split_into_lines()
 	start_line := item.range.start.line
 	end_line := find_fn_body_end(lines, start_line)
+	code_lines := v_source_code_mask(content).bytestr().split_into_lines()
 
 	// Collect all function-call names and their source ranges within the body.
 	mut call_map := map[string][]LSPRange{}
@@ -155,7 +177,7 @@ fn (mut app App) handle_call_hierarchy_outgoing(request Request) Response {
 		if li >= lines.len {
 			break
 		}
-		find_fn_calls_in_line(lines[li], li, app.position_encoding, mut call_map)
+		find_fn_calls_in_line(code_lines[li], li, app.position_encoding, mut call_map, lines[li])
 	}
 
 	working_dir := os.dir(uri_to_path(uri))
@@ -169,7 +191,10 @@ fn (mut app App) handle_call_hierarchy_outgoing(request Request) Response {
 		if called_name == self_name {
 			continue // skip direct recursion
 		}
-		callee := app.find_fn_declaration(called_name, search_dirs, uri.ends_with('_test.v'))
+		mut callee := find_fn_in_content(called_name, content, uri, app.position_encoding)
+		if callee.name == '' {
+			callee = app.find_fn_declaration(called_name, search_dirs, uri.ends_with('_test.v'))
+		}
 		if callee.name == '' {
 			continue
 		}
@@ -255,6 +280,7 @@ fn (mut app App) find_fn_declaration(fn_name string, search_dirs []string, inclu
 // String literals and line comments are skipped to avoid false positives.
 fn scan_for_callers(fn_name string, file_uri string, file_content string, enc PositionEncoding, mut results []CallHierarchyIncomingCall) {
 	file_lines := file_content.split_into_lines()
+	code_lines := v_source_code_mask(file_content).bytestr().split_into_lines()
 	syms := encode_document_symbols(parse_document_symbols(file_content), file_lines, enc)
 
 	// For each function symbol, scan its body for calls to fn_name.
@@ -262,13 +288,13 @@ fn scan_for_callers(fn_name string, file_uri string, file_content string, enc Po
 		if sym.kind != sym_kind_function && sym.kind != sym_kind_method {
 			continue
 		}
-		body_end := find_fn_body_end(file_lines, sym.range.start.line)
+		body_end := find_fn_body_end_in_code(code_lines, sym.range.start.line)
 		mut call_ranges := []LSPRange{}
 		for li in sym.range.start.line .. body_end + 1 {
 			if li >= file_lines.len {
 				break
 			}
-			line := file_lines[li]
+			line := code_lines[li]
 			n := line.len
 			mut col := 0
 			for col < n {
@@ -310,8 +336,13 @@ fn scan_for_callers(fn_name string, file_uri string, file_content string, enc Po
 					col = abs_idx + 1
 					continue
 				}
-				start_char := byte_to_encoded_col(line, abs_idx, enc)
-				end_char := byte_to_encoded_col(line, abs_idx + fn_name.len, enc)
+				start_char := byte_to_encoded_col(file_lines[li], abs_idx, enc)
+				end_char := byte_to_encoded_col(file_lines[li], abs_idx + fn_name.len, enc)
+				if li == sym.selection_range.start.line && start_char == sym.selection_range.start.char
+					&& end_char == sym.selection_range.end.char {
+					col = abs_idx + fn_name.len + 1
+					continue
+				}
 				call_ranges << LSPRange{
 					start: Position{
 						line: li
@@ -342,7 +373,15 @@ fn scan_for_callers(fn_name string, file_uri string, file_content string, enc Po
 
 // find_fn_calls_in_line scans a single source line for `identifier(` patterns
 // and adds them to `call_map` keyed by the unqualified callee name.
-fn find_fn_calls_in_line(line string, line_idx int, enc PositionEncoding, mut call_map map[string][]LSPRange) {
+fn find_fn_calls_in_line(line string, line_idx int, enc PositionEncoding, mut call_map map[string][]LSPRange, raw_lines ...string) {
+	if raw_lines.len > 0 {
+		find_fn_calls_in_code_line(line, raw_lines[0], line_idx, enc, mut call_map)
+	} else {
+		find_fn_calls_in_code_line(v_source_code_mask(line).bytestr(), line, line_idx, enc, mut call_map)
+	}
+}
+
+fn find_fn_calls_in_code_line(line string, raw_line string, line_idx int, enc PositionEncoding, mut call_map map[string][]LSPRange) {
 	n := line.len
 	mut col := 0
 	for col < n {
@@ -393,8 +432,8 @@ fn find_fn_calls_in_line(line string, line_idx int, enc PositionEncoding, mut ca
 				parts := word.split('.')
 				simple := parts.last()
 				if simple.len > 0 && simple !in v_keywords {
-					start_char := byte_to_encoded_col(line, start, enc)
-					end_char := byte_to_encoded_col(line, col, enc)
+					start_char := byte_to_encoded_col(raw_line, start, enc)
+					end_char := byte_to_encoded_col(raw_line, col, enc)
 					cr := LSPRange{
 						start: Position{
 							line: line_idx

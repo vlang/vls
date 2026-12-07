@@ -502,6 +502,19 @@ fn explicit_map_init_offenders(files []string) []string {
 					search = start + 1
 					continue
 				}
+				// An optional return type has `) ?map[...]`. Only skip
+				// the question mark when it follows the parameter list;
+				// `value := ?map[...] {...}` is still a map initializer.
+				if b >= 0 && code[b] == `?` {
+					mut before_option := b - 1
+					for before_option >= 0 && code[before_option].is_space() {
+						before_option--
+					}
+					if before_option >= 0 && code[before_option] == `)` {
+						search = start + 1
+						continue
+					}
+				}
 				if b >= 0 && code[b].is_letter() {
 					mut w := b
 					for w >= 0 && (code[w].is_letter() || code[w] == `_`) {
@@ -587,6 +600,60 @@ fn test_explicit_map_init_scan_catches_banned_form() {
 	assert offenders.len == 2
 	assert offenders[0].contains('bad.v')
 	assert offenders[1].contains('bad.v')
+}
+
+fn test_explicit_map_init_scan_accepts_optional_map_return_declarations() {
+	temp_dir := os.join_path(os.temp_dir(), 'vls_map_returns_${os.getpid()}_${time.now().unix_nano()}')
+	os.mkdir_all(temp_dir) or { panic(err) }
+	defer { os.rmdir_all(temp_dir) or {} }
+	path := os.join_path(temp_dir, 'returns.v')
+	source := [
+		'module main',
+		'struct Entry {}',
+		'struct Reader {}',
+		'fn entries() map[string][]Entry {',
+		'\treturn {}',
+		'}',
+		'fn optional_entries(raw string) ?map[string][]Entry {',
+		'\treturn none',
+		'}',
+		'fn result_entries(raw string) !map[string][]Entry {',
+		'\treturn {}',
+		'}',
+		'fn (reader Reader) read() ?map[string][]Entry { return none }',
+		'pub fn generic_entries[T]() ?map[string][]T { return none }',
+		'fn multiline(',
+		'\traw string',
+		') ?map[string][]Entry {',
+		'\treturn none',
+		'}',
+		'fn main() {',
+		'\tcallback := fn () ?map[string][]Entry { return none }',
+		'\t_ = callback',
+		'}',
+	].join('\n') + '\n'
+	os.write_file(path, source) or { panic(err) }
+	assert explicit_map_init_offenders([path]).len == 0
+}
+
+fn test_explicit_map_init_scan_still_checks_optional_function_bodies_and_literals() {
+	temp_dir := os.join_path(os.temp_dir(), 'vls_map_option_literals_${os.getpid()}_${time.now().unix_nano()}')
+	os.mkdir_all(temp_dir) or { panic(err) }
+	defer { os.rmdir_all(temp_dir) or {} }
+	path := os.join_path(temp_dir, 'bad_optional.v')
+	source := [
+		'module main',
+		"fn bad_return() ?map[string]int { return map[string]int{'a': 1} }",
+		'fn main() {',
+		"\tvalue := ?map[string]int{'b': 2}",
+		'\t_ = value',
+		'}',
+	].join('\n') + '\n'
+	os.write_file(path, source) or { panic(err) }
+	offenders := explicit_map_init_offenders([path])
+	assert offenders.len == 2
+	assert offenders[0].starts_with('${path}:2:')
+	assert offenders[1].starts_with('${path}:4:')
 }
 
 fn test_mcp_hover_without_result_returns_null_contents() {

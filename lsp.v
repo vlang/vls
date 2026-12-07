@@ -117,6 +117,12 @@ type ResponseResult = string
 	| []InlineValueText
 	| LinkedEditingRanges
 	| DocumentDiagnosticReport
+	| SemanticTokensDelta
+	| Detail
+	| WorkspaceSymbol
+	| InlayHint
+	| []PresentationInlineCompletionItem
+	| []PresentationInlineValue
 
 // WorkspaceSymbol represents a symbol found across the workspace.
 struct WorkspaceSymbol {
@@ -177,13 +183,19 @@ struct PublishDiagnosticsParams {
 
 // LSPDiagnostic represents a diagnostic, such as a compiler error or warning.
 struct LSPDiagnostic {
-	range            LSPRange
-	message          string
-	severity         int
-	source           ?string          @[json: 'source'] // diagnostic source identifier, e.g. 'vlang'
-	code             ?string          @[json: 'code']   // optional diagnostic code, e.g. 'unused_variable'
-	code_description ?CodeDescription @[json: 'codeDescription']
-	tags             ?[]int           @[json: 'tags'] // 1 = unnecessary, 2 = deprecated
+	range               LSPRange
+	message             string
+	severity            int
+	source              ?string                         @[json: 'source'] // diagnostic source identifier, e.g. 'vlang'
+	code                ?string                         @[json: 'code']   // optional diagnostic code, e.g. 'unused_variable'
+	code_description    ?CodeDescription                @[json: 'codeDescription']
+	tags                ?[]int                          @[json: 'tags'] // 1 = unnecessary, 2 = deprecated
+	related_information ?[]DiagnosticRelatedInformation @[json: 'relatedInformation']
+}
+
+struct DiagnosticRelatedInformation {
+	location Location
+	message  string
 }
 
 struct CodeDescription {
@@ -282,6 +294,7 @@ struct Detail {
 	deprecated         ?bool   @[json: 'deprecated']       // legacy deprecated flag
 	// edits applied when the item is accepted, e.g. the `import` line of a module
 	additional_text_edits ?[]TextEdit @[json: 'additionalTextEdits']
+	data                  ?CompletionResolveData
 }
 
 // Capabilities describes the server's capabilities.
@@ -328,6 +341,9 @@ struct WorkspaceFileOperations {
 	will_create ?FileOperationRegistrationOptions @[json: 'willCreate']
 	will_rename ?FileOperationRegistrationOptions @[json: 'willRename']
 	will_delete ?FileOperationRegistrationOptions @[json: 'willDelete']
+	did_create  ?FileOperationRegistrationOptions @[json: 'didCreate']
+	did_rename  ?FileOperationRegistrationOptions @[json: 'didRename']
+	did_delete  ?FileOperationRegistrationOptions @[json: 'didDelete']
 }
 
 // WorkspaceFoldersServerCapability advertises support for workspace folders
@@ -357,9 +373,7 @@ struct DocumentLinkOptions {
 }
 
 // DiagnosticOptions advertises pull diagnostics (LSP 3.17 DiagnosticOptions).
-// interFileDependencies is false because a pull answers for the one document it
-// is asked about, and workspaceDiagnostics is false because
-// workspace/diagnostic is not served.
+// Document pulls and bounded workspace pulls share the current diagnostic cache.
 struct DiagnosticOptions {
 	inter_file_dependencies bool @[json: 'interFileDependencies']
 	workspace_diagnostics   bool @[json: 'workspaceDiagnostics']
@@ -382,8 +396,8 @@ struct Capability {
 	document_range_formatting_provider bool                     @[json: 'documentRangeFormattingProvider']
 	document_link_provider             ?DocumentLinkOptions     @[json: 'documentLinkProvider']
 	document_symbol_provider           bool                     @[json: 'documentSymbolProvider']
-	workspace_symbol_provider          bool                     @[json: 'workspaceSymbolProvider']
-	inlay_hint_provider                bool                     @[json: 'inlayHintProvider']
+	workspace_symbol_provider          BoolOrResolveOptions     @[json: 'workspaceSymbolProvider']
+	inlay_hint_provider                BoolOrResolveOptions     @[json: 'inlayHintProvider']
 	code_action_provider               bool                     @[json: 'codeActionProvider']
 	code_lens_provider                 ?CodeLensOptions         @[json: 'codeLensProvider']
 	inline_value_provider              bool                     @[json: 'inlineValueProvider']
@@ -392,6 +406,8 @@ struct Capability {
 	semantic_tokens_provider           SemanticTokensOptions    @[json: 'semanticTokensProvider']
 	folding_range_provider             bool                     @[json: 'foldingRangeProvider']
 	call_hierarchy_provider            bool                     @[json: 'callHierarchyProvider']
+	type_hierarchy_provider            bool                     @[json: 'typeHierarchyProvider']
+	inline_completion_provider         bool                     @[json: 'inlineCompletionProvider']
 	document_highlight_provider        bool                     @[json: 'documentHighlightProvider']
 	selection_range_provider           bool                     @[json: 'selectionRangeProvider']
 	workspace                          WorkspaceCapability
@@ -414,7 +430,7 @@ struct SemanticTokensLegend {
 // SemanticTokensOptions advertises semantic token support in server capabilities.
 struct SemanticTokensOptions {
 	legend SemanticTokensLegend
-	full   bool
+	full   SemanticTokensFull
 	range  bool
 }
 
@@ -626,6 +642,7 @@ struct DidChangeWatchedFilesClientCapabilities {
 
 // WorkspaceClientCapabilities carries the workspace section of client capabilities.
 struct WorkspaceClientCapabilities {
+	configuration            bool
 	did_change_watched_files ?DidChangeWatchedFilesClientCapabilities @[json: 'didChangeWatchedFiles']
 }
 
@@ -812,6 +829,7 @@ struct CompletionItemCapability {
 // CompletionProvider describes completion trigger characters and options.
 struct CompletionProvider {
 	trigger_characters []string @[json: 'triggerCharacters']
+	resolve_provider   bool     @[json: 'resolveProvider']
 }
 
 // SaveOptions configures whether the server wants file text included in
@@ -907,6 +925,7 @@ struct InlayHint {
 	kind         int  @[json: 'kind']
 	padding_left bool @[json: 'paddingLeft']
 	tooltip      ?string // e.g. why a struct field is flagged as out of order
+	data         ?HintResolveData
 }
 
 // CodeAction represents a code action (e.g., quick fix) for the client.
@@ -1038,6 +1057,7 @@ enum Method {
 	type_definition
 	implementation
 	completion
+	completion_resolve
 	signature_help
 	hover
 	references
@@ -1046,13 +1066,19 @@ enum Method {
 	formatting
 	document_symbols
 	workspace_symbol
+	workspace_symbol_resolve
 	inlay_hint
+	inlay_hint_resolve
 	code_action
 	semantic_tokens
+	semantic_tokens_delta
 	folding_range
 	callhierarchy_prepare
 	callhierarchy_incoming
 	callhierarchy_outgoing
+	typehierarchy_prepare
+	typehierarchy_supertypes
+	typehierarchy_subtypes
 	workspace_did_change_configuration
 	workspace_did_change_workspace_folders
 	document_highlight
@@ -1067,10 +1093,14 @@ enum Method {
 	code_lens_resolve
 	execute_command
 	inline_value
+	inline_completion
 	linked_editing_range
 	will_create_files
 	will_rename_files
 	will_delete_files
+	did_create_files
+	did_rename_files
+	did_delete_files
 	on_type_formatting
 	diagnostic
 	workspace_diagnostic
@@ -1192,6 +1222,7 @@ fn Method.from_string(s string) Method {
 		'textDocument/typeDefinition' { .type_definition }
 		'textDocument/implementation' { .implementation }
 		'textDocument/completion' { .completion }
+		'completionItem/resolve' { .completion_resolve }
 		'textDocument/signatureHelp' { .signature_help }
 		'textDocument/hover' { .hover }
 		'textDocument/references' { .references }
@@ -1200,13 +1231,19 @@ fn Method.from_string(s string) Method {
 		'textDocument/formatting' { .formatting }
 		'textDocument/documentSymbol' { .document_symbols }
 		'workspace/symbol' { .workspace_symbol }
+		'workspaceSymbol/resolve' { .workspace_symbol_resolve }
 		'textDocument/inlayHint' { .inlay_hint }
+		'inlayHint/resolve' { .inlay_hint_resolve }
 		'textDocument/codeAction' { .code_action }
 		'textDocument/semanticTokens/full' { .semantic_tokens }
+		'textDocument/semanticTokens/full/delta' { .semantic_tokens_delta }
 		'textDocument/foldingRange' { .folding_range }
 		'textDocument/prepareCallHierarchy' { .callhierarchy_prepare }
 		'callHierarchy/incomingCalls' { .callhierarchy_incoming }
 		'callHierarchy/outgoingCalls' { .callhierarchy_outgoing }
+		'textDocument/prepareTypeHierarchy' { .typehierarchy_prepare }
+		'typeHierarchy/supertypes' { .typehierarchy_supertypes }
+		'typeHierarchy/subtypes' { .typehierarchy_subtypes }
 		'workspace/didChangeConfiguration' { .workspace_did_change_configuration }
 		'workspace/didChangeWorkspaceFolders' { .workspace_did_change_workspace_folders }
 		'textDocument/documentHighlight' { .document_highlight }
@@ -1221,10 +1258,14 @@ fn Method.from_string(s string) Method {
 		'codeLens/resolve' { .code_lens_resolve }
 		'workspace/executeCommand' { .execute_command }
 		'textDocument/inlineValue' { .inline_value }
+		'textDocument/inlineCompletion' { .inline_completion }
 		'textDocument/linkedEditingRange' { .linked_editing_range }
 		'workspace/willCreateFiles' { .will_create_files }
 		'workspace/willRenameFiles' { .will_rename_files }
 		'workspace/willDeleteFiles' { .will_delete_files }
+		'workspace/didCreateFiles' { .did_create_files }
+		'workspace/didRenameFiles' { .did_rename_files }
+		'workspace/didDeleteFiles' { .did_delete_files }
 		'textDocument/onTypeFormatting' { .on_type_formatting }
 		'textDocument/diagnostic' { .diagnostic }
 		'workspace/diagnostic' { .workspace_diagnostic }
@@ -1248,6 +1289,7 @@ fn (m Method) str() string {
 		.type_definition { 'textDocument/typeDefinition' }
 		.implementation { 'textDocument/implementation' }
 		.completion { 'textDocument/completion' }
+		.completion_resolve { 'completionItem/resolve' }
 		.signature_help { 'textDocument/signatureHelp' }
 		.hover { 'textDocument/hover' }
 		.references { 'textDocument/references' }
@@ -1256,13 +1298,19 @@ fn (m Method) str() string {
 		.formatting { 'textDocument/formatting' }
 		.document_symbols { 'textDocument/documentSymbol' }
 		.workspace_symbol { 'workspace/symbol' }
+		.workspace_symbol_resolve { 'workspaceSymbol/resolve' }
 		.inlay_hint { 'textDocument/inlayHint' }
+		.inlay_hint_resolve { 'inlayHint/resolve' }
 		.code_action { 'textDocument/codeAction' }
 		.semantic_tokens { 'textDocument/semanticTokens/full' }
+		.semantic_tokens_delta { 'textDocument/semanticTokens/full/delta' }
 		.folding_range { 'textDocument/foldingRange' }
 		.callhierarchy_prepare { 'textDocument/prepareCallHierarchy' }
 		.callhierarchy_incoming { 'callHierarchy/incomingCalls' }
 		.callhierarchy_outgoing { 'callHierarchy/outgoingCalls' }
+		.typehierarchy_prepare { 'textDocument/prepareTypeHierarchy' }
+		.typehierarchy_supertypes { 'typeHierarchy/supertypes' }
+		.typehierarchy_subtypes { 'typeHierarchy/subtypes' }
 		.workspace_did_change_configuration { 'workspace/didChangeConfiguration' }
 		.workspace_did_change_workspace_folders { 'workspace/didChangeWorkspaceFolders' }
 		.document_highlight { 'textDocument/documentHighlight' }
@@ -1277,10 +1325,14 @@ fn (m Method) str() string {
 		.code_lens_resolve { 'codeLens/resolve' }
 		.execute_command { 'workspace/executeCommand' }
 		.inline_value { 'textDocument/inlineValue' }
+		.inline_completion { 'textDocument/inlineCompletion' }
 		.linked_editing_range { 'textDocument/linkedEditingRange' }
 		.will_create_files { 'workspace/willCreateFiles' }
 		.will_rename_files { 'workspace/willRenameFiles' }
 		.will_delete_files { 'workspace/willDeleteFiles' }
+		.did_create_files { 'workspace/didCreateFiles' }
+		.did_rename_files { 'workspace/didRenameFiles' }
+		.did_delete_files { 'workspace/didDeleteFiles' }
 		.on_type_formatting { 'textDocument/onTypeFormatting' }
 		.diagnostic { 'textDocument/diagnostic' }
 		.workspace_diagnostic { 'workspace/diagnostic' }

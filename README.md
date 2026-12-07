@@ -151,6 +151,26 @@ the build, so its coverage cannot be reported at all.
 
 ### Features
 
+VLS provides completion and completion resolve, hover documentation, definition and type
+navigation, signature help, references, rename, call and type hierarchies, formatting, semantic
+tokens with delta updates, diagnostics, and workspace symbol search.
+
+Editor presentation includes configurable inlay hints, debugger variable lookups, local-name inline
+completion, reference and implementation lenses, interface hierarchy lenses, and struct field
+counts. Code actions generate constructors, interfaces and `str()` methods, fill enum match arms,
+convert supported if/else chains to match, and assist with imports, visibility and mutability.
+
+Workspace file notifications keep the index and unsaved buffers current. Moving a whole module
+within its project offers versioned import and module-declaration edits while preserving aliases.
+Optional [VDocIndex documentation](docs/vdocindex.md) augments native hover and completion.
+
+For large projects, [index settings](docs/indexing.md) describe optional parallel parsing and a
+persistent source-index cache. Both are opt-in, and open editor buffers remain authoritative.
+
+See [feature details and limits](FEATURES.md) and [editor setup](EDITORS.md), including command
+mappings for navigation lenses. Some features require corresponding support in the editor.
+The [feature settings guide](docs/feature-settings.md) lists per-project and editor switches.
+
 #### Instant errors
 
 ![image](https://github.com/user-attachments/assets/a842e103-b3c2-427f-956f-fffff07970dc)
@@ -171,41 +191,22 @@ https://github.com/user-attachments/assets/fb4ee6ff-4765-46b7-a21e-267691253d8e
 
 ![image](https://github.com/user-attachments/assets/478bfd20-201a-476f-88cd-583fad52d6cc)
 
+### Maintenance commands
+
+```sh
+vls init [directory]          # Create vls.json without replacing an existing file
+vls doctor [directory]       # Check compiler, configuration and cache setup
+vls clear-cache              # Remove recognized diagnostic and source-index cache entries
+vls check-updates            # Compare this version with the latest GitHub release
+```
+
+These commands accept `--json` for machine-readable output and `--help` for usage.
+`clear-cache` preserves unrelated files and does not clear a running session's in-memory caches.
+`check-updates` reports release versions. It does not install anything or compare unreleased
+commits.
+
 ### Zed
 
-> NOTE: the Zed editor lacks first-party support for the V programming language.
-
-1. Build VLS with `v .` and place the resulting `vls` binary in your `PATH`.
-2. Open `Zed > Open Settings File` and add this to your settings file:
-
-```json
-{
-  "languages": {
-    "V": {
-      "formatter": {
-        "external": {
-          "command": "vls",
-          "arguments": ["-"]
-        }
-      }
-    }
-  }
-}
-```
-
-or alternatively if the `vls` binary is NOT in your `PATH`:
-
-```json
-{
-  "languages": {
-    "V": {
-      "formatter": {
-        "external": {
-          "command": "/absolute/path/to/vls",
-          "arguments": ["-"]
-        }
-      }
-    }
-  }
-}
-```
+Use a V language extension with an LSP server registration. See the
+[Zed setup instructions](EDITORS.md#zed) for the supported extension workflow and configuration.
+VLS formatting is exposed through LSP; the server is not a stdin-to-stdout formatter command.

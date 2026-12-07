@@ -5992,8 +5992,23 @@ fn test_handle_inlay_hints_error_result_fn() {
 	response := app.handle_inlay_hints(request)
 	if response.result is []InlayHint {
 		hints := response.result
-		assert hints.len == 1
-		assert hints[0].label == ': string'
+		assert hints.len == 2
+		// Unwrapping !string keeps the variable's type hint, and the error
+		// branch receives its own hint for the implicit err binding.
+		data_hints := hints.filter(it.label == ': string')
+		assert data_hints.len == 1
+		assert data_hints[0].kind == inlay_hint_kind_type
+		assert data_hints[0].position == Position{ line: 3, char: 5 }
+		error_hints := hints.filter(it.label == ' err: IError')
+		assert error_hints.len == 1
+		assert error_hints[0].kind == inlay_hint_kind_type
+		assert error_hints[0].position == Position{ line: 3, char: 25 }
+		tooltip := error_hints[0].tooltip or { panic('Expected implicit error tooltip') }
+		assert tooltip.contains('err') && tooltip.contains('IError')
+		resolve_data := error_hints[0].data or { panic('Expected implicit error resolve data') }
+		assert resolve_data.uri == uri
+		assert resolve_data.position == error_hints[0].position
+		assert resolve_data.category == 'implicitErrors'
 	} else {
 		assert false, 'Expected []InlayHint'
 	}
@@ -10581,6 +10596,11 @@ fn test_semantic_tokens_range_filters_by_character() {
 
 // ── code lens ────────────────────────────────────────────────────────────────
 
+fn is_run_code_lens(lens CodeLens) bool {
+	command := lens.command or { return false }
+	return command.command in ['vls.runFile', 'vls.runTests']
+}
+
 fn test_code_lens_returns_run_lens_for_main() {
 	mut app := create_test_app()
 	defer {
@@ -10604,7 +10624,7 @@ fn test_code_lens_returns_run_lens_for_main() {
 
 	assert resp.id == 810
 	assert resp.result is []CodeLens
-	lenses := resp.result as []CodeLens
+	lenses := (resp.result as []CodeLens).filter(is_run_code_lens(it))
 	assert lenses.len == 1
 	command := lenses[0].command or {
 		assert false, 'expected Run Main command'
@@ -10639,7 +10659,7 @@ fn test_code_lens_range_uses_negotiated_position_encoding() {
 		app.position_encoding = encoding
 		resp := app.handle_code_lens(request)
 		assert resp.result is []CodeLens
-		lenses := resp.result as []CodeLens
+		lenses := (resp.result as []CodeLens).filter(is_run_code_lens(it))
 		assert lenses.len == 1
 		assert lenses[0].range.start == Position{
 			line: 2
@@ -10680,7 +10700,7 @@ fn test_code_lens_returns_test_lens_for_test_fn() {
 
 	assert resp.id == 811
 	assert resp.result is []CodeLens
-	lenses := resp.result as []CodeLens
+	lenses := (resp.result as []CodeLens).filter(is_run_code_lens(it))
 	assert lenses.len == 2
 	file_command := lenses[0].command or {
 		assert false, 'expected Run File command'
@@ -10721,7 +10741,7 @@ fn test_code_lens_ignores_declarations_in_comments_and_non_test_files() {
 	})
 
 	assert resp.result is []CodeLens
-	assert (resp.result as []CodeLens).len == 0
+	assert (resp.result as []CodeLens).filter(is_run_code_lens(it)).len == 0
 }
 
 fn test_code_lens_resolve_returns_same_lens() {
@@ -16173,7 +16193,7 @@ fn test_cov_is_fn_parameter_highlight() {
 // Coverage for semantic_tokens.v.
 
 fn test_cov_semantic_token_modifiers_legend() {
-	assert semantic_token_modifiers() == ['declaration', 'readonly'], 'modifier legend'
+	assert semantic_token_modifiers() == ['declaration', 'readonly', 'defaultLibrary'], 'modifier legend'
 }
 
 fn test_cov_variable_binding_key_and_mark() {
@@ -17816,14 +17836,14 @@ fn test_inlay_hint_toggles_cover_all_configuration_shapes() {
 	assert !app.inlay_hint_toggles().variable_types, 'the nested shape applies variableTypes'
 	assert app.inlay_hint_toggles().parameter_names, 'the nested shape applies parameterNames'
 	assert app.diagnostics_enabled, 'a sibling diagnostics shape still applies'
-	// The flat boolean master switch keeps working and leaves sub-options alone.
+	// A complete flat snapshot resets omitted sub-options to their defaults.
 	app.on_did_change_configuration(Request{
 		method: 'workspace/didChangeConfiguration'
 		params: '{"settings":{"vls":{"inlayHints":false}}}'
 	})
 	assert !app.inlay_hints_enabled, 'the flat master switch still disables hints'
-	assert !app.inlay_hint_toggles().variable_types, 'the flat master switch leaves variableTypes alone'
-	assert app.inlay_hint_toggles().parameter_names, 'the flat master switch leaves parameterNames alone'
+	assert app.inlay_hint_toggles().variable_types, 'omitted variableTypes returns to its default'
+	assert app.inlay_hint_toggles().parameter_names, 'omitted parameterNames returns to its default'
 }
 
 fn test_filter_inlay_hints_by_toggles_keeps_unknown_kinds() {

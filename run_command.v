@@ -337,7 +337,8 @@ fn preserve_code_lens_overlay_dir(overlay CompilationOverlay, temp_dir string,
 			preserve_code_lens_overlay_dir(overlay, temp_path, open_sources)!
 			continue
 		}
-		if !os.is_file(temp_path) || (!temp_path.ends_with('.v') && !temp_path.ends_with('.vsh')) {
+		if !os.is_file(temp_path) || (!temp_path.ends_with('.v') && !temp_path.ends_with('.vsh')
+			&& !temp_path.ends_with('.vv')) {
 			continue
 		}
 		rel_path := overlay_relative_path(temp_path, overlay.temp_root) or { continue }

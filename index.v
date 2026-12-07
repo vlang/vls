@@ -586,6 +586,12 @@ fn path_is_under_removed_root(path string, active_roots []string, removed_roots 
 // Disk-backed entries obey the same file-size and total-entry limits as workspace
 // walks, including when this function is reached through file-watcher events.
 fn (mut app App) reindex_uri(uri string, symbol_filter ...string) {
+	if uri !in app.open_files && (source_index_cache_enabled() || source_index_workers() > 1) {
+		if open_uri := app.open_index_uris_by_path()[normalized_index_path(uri_to_path(uri))] {
+			app.reindex_uri(open_uri)
+			return
+		}
+	}
 	mut content := ''
 	if open_content := app.open_files[uri] {
 		// Open buffers bypass the disk size gate below; apply it here so a
@@ -637,7 +643,16 @@ fn (mut app App) reindex_uri(uri string, symbol_filter ...string) {
 			return
 		}
 	}
-	app.symbol_index[uri] = build_index_entry(content, app.position_encoding, fp)
+	if uri !in app.open_files && source_index_cache_enabled() {
+		entry := source_index_cached_disk_entry(uri_to_path(uri), content, app.position_encoding) or {
+			app.drop_index_uri(uri)
+			app.index_skipped_uris[uri] = true
+			return
+		}
+		app.symbol_index[uri] = entry
+	} else {
+		app.symbol_index[uri] = build_index_entry(content, app.position_encoding, fp)
+	}
 	app.index_generation++
 }
 
@@ -689,7 +704,11 @@ const index_max_file_bytes = u64(2 * 1024 * 1024)
 const index_windows_walk_max_bytes = u64(48 * 1024 * 1024)
 const index_other_walk_max_bytes = u64(256 * 1024 * 1024)
 const index_excluded_dirs = ['.git', '.svn', '.hg', 'node_modules', '.vmodules', 'thirdparty',
-	'_build', 'build', 'target', '.cache']
+	'_build', 'build', 'target', '.cache', 'vls-source-index-v1']
+
+fn source_index_file_name(name string) bool {
+	return name.ends_with('.v') || name.ends_with('.vsh')
+}
 
 // find_project_root walks up from `dir` looking for a `v.mod` file and returns
 // the directory that contains it, or '' if none is found before the filesystem
@@ -806,7 +825,7 @@ fn collect_v_files_rec(dir string, canonical_root string, max_files int, mut acc
 			if !collect_v_files_rec(full, canonical_root, max_files, mut acc, mut visited, mut entries_seen) {
 				return false
 			}
-		} else if entry.ends_with('.v') {
+		} else if source_index_file_name(entry) {
 			// Directory containment is not enough: an in-tree file symlink can
 			// point outside the workspace. Resolve every candidate and retain it
 			// only when its canonical target remains under the canonical root.
@@ -879,6 +898,11 @@ fn (mut app App) ensure_dirs_indexed(dirs []string) {
 			continue
 		}
 		if dir in app.indexed_dirs && !app.index_dir_needs_refresh(dir) {
+			continue
+		}
+		if source_index_workers() > 1 || source_index_cache_enabled() {
+			mut result := app.run_recursive_index_refresh(app.index_refresh_job(dir))
+			app.merge_index_refresh(mut result)
 			continue
 		}
 		mut files := []string{}
@@ -995,7 +1019,7 @@ fn (mut app App) ensure_dir_shallow_indexed(dir string, filters ...ShallowIndexF
 	mut bytes_seen := u64(0)
 	byte_budget := app.project_index_byte_budget()
 	for entry in entries {
-		if !entry.ends_with('.v') {
+		if !source_index_file_name(entry) {
 			continue
 		}
 		full := os.join_path(dir, entry)
@@ -1193,6 +1217,11 @@ struct IndexRefreshJob {
 	removed_roots     []string
 	generation        int // open/disk mutation counter when the walk was requested
 	started_ms        i64
+	position_encoding PositionEncoding
+	walk_budget       int
+	parse_workers     int = 1
+	cache_directory   string
+	parser_version    string
 }
 
 // IndexRefreshResult is what one refresh walk decided. Nothing in it refers to
@@ -1209,6 +1238,9 @@ mut:
 	skipped_files int                   // files whose fingerprint was unchanged
 	incomplete    bool
 	walk_ms       i64
+	source_states map[string]SourceIndexSourceState
+	cache_hits    int
+	parse_workers int = 1
 }
 
 // IndexRefreshScheduler owns the single background index worker. It mirrors
@@ -1417,6 +1449,19 @@ fn (app &App) index_refresh_job(dir string) IndexRefreshJob {
 		removed_roots:     app.removed_workspace_roots.clone()
 		generation:        app.open_files_generation
 		started_ms:        time.now().unix_milli()
+		position_encoding: app.position_encoding
+		walk_budget:       app.project_walk_budget()
+		parse_workers:     source_index_workers()
+		cache_directory:   if source_index_cache_enabled() {
+			source_index_cache_base_dir()
+		} else {
+			''
+		}
+		parser_version:    if source_index_cache_enabled() {
+			source_index_parser_version()
+		} else {
+			''
+		}
 	}
 }
 
@@ -1450,7 +1495,11 @@ fn (mut app App) run_recursive_index_refresh(job IndexRefreshJob) IndexRefreshRe
 		walk_ms:    time.now().unix_milli()
 	}
 	mut files := []string{}
-	walk_complete := collect_v_files(job.dir, app.project_walk_budget(), mut files)
+	walk_complete := collect_v_files(job.dir, if job.walk_budget > 0 {
+		job.walk_budget
+	} else {
+		index_max_files
+	}, mut files)
 	result.incomplete = !walk_complete
 	mut entries := map[string]IndexEntry{}
 	mut present := map[string]bool{}
@@ -1470,6 +1519,10 @@ fn (mut app App) run_recursive_index_refresh(job IndexRefreshJob) IndexRefreshRe
 				result.deletions << uri
 			}
 		}
+	}
+	if job.parse_workers > 1 || job.cache_directory != '' {
+		run_source_index_pipeline(job, files, mut result)
+		return result
 	}
 	mut bytes_seen := u64(0)
 	for f in files {
@@ -1529,7 +1582,7 @@ fn (mut app App) index_refresh_file(uri string, job IndexRefreshJob, mut result 
 		result.skipped << uri
 		return true, bs
 	}
-	entries[uri] = build_index_entry(content, app.position_encoding, fingerprint)
+	entries[uri] = build_index_entry(content, job.position_encoding, fingerprint)
 	result.reindexed++
 	return false, bs
 }
@@ -1571,9 +1624,24 @@ fn (mut app App) merge_index_refresh(mut result IndexRefreshResult) {
 		// Pre-size once, for the same reason ensure_dirs_indexed does.
 		app.symbol_index.reserve(u32(index_reserve_target(app.symbol_index.len, result.entries.len)))
 	}
+	open_paths := if result.source_states.len > 0 {
+		app.open_index_uris_by_path()
+	} else {
+		map[string]string{}
+	}
+	mut stale_sources := false
 	for uri, entry in result.entries {
 		if uri in app.open_files {
 			continue // the request thread indexes open buffers itself
+		}
+		if state := result.source_states[uri] {
+			if state.path in open_paths { continue }
+			if !source_index_state_is_current(state) {
+				app.drop_index_uri(uri)
+				result.incomplete = true
+				stale_sources = true
+				continue
+			}
 		}
 		app.symbol_index[uri] = entry
 		app.index_generation++
@@ -1596,6 +1664,10 @@ fn (mut app App) merge_index_refresh(mut result IndexRefreshResult) {
 	if result.walk_ms > 0 {
 		app.indexed_dir_walk_ms[dir] = result.walk_ms
 	}
+	if stale_sources {
+		app.indexed_dirs.delete(dir)
+		app.indexed_dir_walk_ms.delete(dir)
+	}
 	if result.incomplete {
 		app.index_incomplete_scopes[scope] = true
 	} else {
@@ -1603,7 +1675,7 @@ fn (mut app App) merge_index_refresh(mut result IndexRefreshResult) {
 	}
 	if os.getenv('VLS_PERF_LOG') != '' {
 		elapsed_ms := time.now().unix_milli() - result.started_ms
-		app.send_log_message('index-refresh scope=${scope} indexed=${result.reindexed} skipped=${result.skipped_files} deleted=${result.deletions.len} elapsed_ms=${elapsed_ms}',
+		app.send_log_message('index-refresh scope=${scope} indexed=${result.reindexed} cache_hits=${result.cache_hits} workers=${result.parse_workers} skipped=${result.skipped_files} deleted=${result.deletions.len} elapsed_ms=${elapsed_ms}',
 			4)
 	}
 }
@@ -1716,12 +1788,15 @@ fn (app &App) index_is_complete() bool {
 // completions from unrelated indexed projects into each other. The index must
 // already cover the relevant files.
 fn (app &App) query_module_fn_completions(module_name string, exclude_uri string, dir string) []Detail {
+	// A .vsh script is a standalone program, not another file in this module.
+	// Its own declarations are completed directly from the current document.
+	if exclude_uri.ends_with('.vsh') { return []Detail{} }
 	d := dir.replace('\\', '/').trim_right('/')
 	mut items := []Detail{}
 	mut uris := app.symbol_index.keys()
 	uris.sort()
 	for uri in uris {
-		if uri == exclude_uri || uri.ends_with('_test.v') {
+		if uri == exclude_uri || uri.ends_with('_test.v') || uri.ends_with('.vsh') {
 			continue
 		}
 		if d != '' && os.dir(uri_to_path(uri)).replace('\\', '/').trim_right('/') != d {
@@ -1811,8 +1886,8 @@ fn (mut app App) ensure_loose_file_dirs_shallow_indexed() {
 }
 
 // query_workspace_symbols returns indexed symbols matching `query`,
-// ranked by trigram overlap first and by exact/prefix/substring/subsequence
-// preference second (see fuzzy_index.v). An empty query lists every indexed
+// ranked by exact/prefix/word-boundary/substring/subsequence preference and
+// trigram overlap within each class (see fuzzy_index.v). An empty query lists every indexed
 // symbol, including struct fields and enum members as `Parent.child`. The
 // index must already be populated.
 fn (mut app App) query_workspace_symbols(query string) []WorkspaceSymbol {
@@ -1956,7 +2031,7 @@ fn add_prepared_symbol(mut candidates []WorkspaceSymbolCandidate, mut all []Work
 fn (app &App) find_indexed_doc_in_scope(name string, cur_dir string, scope_root string, preferred_dir string) string {
 	cd := cur_dir.replace('\\', '/').trim_right('/')
 	pd := preferred_dir.replace('\\', '/').trim_right('/')
-	mut uris := app.symbol_index.keys()
+	mut uris := app.symbol_index.keys().filter(!it.ends_with('.vsh'))
 	uris.sort()
 	mut uri_dirs := map[string]string{}
 	for uri in uris {
@@ -2030,7 +2105,7 @@ fn uri_within_any(uri string, dirs []string) bool {
 // directories, so a same-named function in an unrelated indexed root is not
 // returned (P1-04) — the global index can span multiple workspace roots.
 fn (app &App) find_indexed_fn(name string, include_tests bool, dirs []string) ?(string, DocumentSymbol) {
-	mut uris := app.symbol_index.keys()
+	mut uris := app.symbol_index.keys().filter(!it.ends_with('.vsh'))
 	uris.sort()
 	for uri in uris {
 		if !include_tests && uri.ends_with('_test.v') {
