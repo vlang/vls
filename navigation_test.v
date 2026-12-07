@@ -267,6 +267,58 @@ fn test_implementation_supports_multiline_signatures_and_callback_parameter_name
 	assert locations[0].range.start.line == 7
 }
 
+fn navigation_check_callback_type_prefix(prefix string) {
+	other_prefix := if prefix == 'chan' { 'thread' } else { 'chan' }
+	source := [
+		'module main',
+		'interface UnnamedCallback {',
+		'\tapply(callback fn (${prefix} int) bool) int',
+		'}',
+		'interface NamedCallback {',
+		'\tapply(callback fn (value ${prefix} int) bool) int',
+		'}',
+		'struct GoodNamed {}',
+		'fn (g GoodNamed) apply(cb fn (value ${prefix} int) bool) int { return 0 }',
+		'struct GoodUnnamed {}',
+		'fn (g GoodUnnamed) apply(cb fn (${prefix} int) bool) int { return 0 }',
+		'struct WrongScalar {}',
+		'fn (w WrongScalar) apply(cb fn (int) bool) int { return 0 }',
+		'struct WrongWrapper {}',
+		'fn (w WrongWrapper) apply(cb fn (${other_prefix} int) bool) int { return 0 }',
+		'struct WrongElement {}',
+		'fn (w WrongElement) apply(cb fn (${prefix} string) bool) int { return 0 }',
+	].join('\n') + '\n'
+	mut app, dir := navigation_fixture({
+		'main.v': source
+	})
+	defer { os.rmdir_all(dir) or {} }
+	uri := path_to_uri(os.join_path(dir, 'main.v'))
+	for name in ['UnnamedCallback', 'NamedCallback'] {
+		position := navigation_test_position(source, name, 2, app.position_encoding)
+		locations := app.implementation_locations_at(uri, position)
+		assert locations.map(it.range.start.line) == [7, 9]
+		assert locations.all(it.uri == uri)
+		iface := app.navigation_named_type(uri, source, name) or { panic('missing interface') }
+		response := app.handle_type_hierarchy_subtypes(Request{
+			id:     95
+			params: json2.encode(TypeHierarchyParams{
+				item: navigation_item(iface, app.position_encoding)
+			})
+		})
+		assert response.result is []CallHierarchyItem
+		items := response.result as []CallHierarchyItem
+		assert items.map(it.name) == ['GoodNamed', 'GoodUnnamed']
+	}
+}
+
+fn test_implementation_and_hierarchy_preserve_channel_callback_types() {
+	navigation_check_callback_type_prefix('chan')
+}
+
+fn test_implementation_and_hierarchy_preserve_thread_callback_types() {
+	navigation_check_callback_type_prefix('thread')
+}
+
 fn test_navigation_keeps_scripts_in_standalone_type_and_method_scopes() {
 	script := '#!/usr/bin/env -S v\ninterface Readable {\n\tread() int\n}\nstruct Local {}\nfn (l Local) read() int { return 1 }\nfn inspect(value Local) {\n\tprintln(value)\n}\n'
 	other := 'interface Readable {\n\tread() int\n}\nstruct Local {}\nfn (l Local) read() string { return "" }\nstruct Other {}\nfn (o Other) read() int { return 1 }\n'

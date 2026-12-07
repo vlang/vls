@@ -142,6 +142,79 @@ fn test_velvet_actions_interface_reads_siblings_and_refuses_foreign_alias() {
 		'Extract interface SpeakerInterface') == none
 }
 
+fn test_velvet_actions_module_refactors_ignore_standalone_script_declarations() {
+	content := 'module main\nstruct Speaker {\n\tvolume int\n}\n' +
+		'pub fn (s Speaker) local_method() int { return s.volume }\n'
+	mut app := velvet_action_test_app(content)
+	for uri, text in {
+		'file:///vls-parity/other.v':   'module main\npub fn (s Speaker) module_method() {}\n'
+		'file:///vls-parity/build.vsh': 'struct Speaker {}\n' +
+			'pub fn (s Speaker) script_method() {}\n' +
+			'pub fn (s Speaker) str() string { return "script" }\n' +
+			'fn new_speaker() Speaker { return Speaker{} }\n'
+	} {
+		app.open_files[uri] = text
+		app.symbol_index[uri] = build_index_entry(text, .utf16, text.hash())
+	}
+	action := velvet_action_test_find(mut app, content, 'struct Speaker',
+		'Extract interface SpeakerInterface') or { panic('interface action missing') }
+	result := velvet_action_test_apply(content, action)
+	assert result.contains('\tlocal_method() int\n')
+	assert result.contains('\tmodule_method()\n')
+	assert !result.contains('\tscript_method()')
+	assert !result.contains('\tstr() string')
+	constructor := velvet_action_test_find(mut app, content, 'struct Speaker',
+		'Generate constructor for Speaker')
+	assert constructor != none, 'a standalone script must not collide with a module constructor'
+	str_action := velvet_action_test_find(mut app, content, 'struct Speaker', 'Generate str() for Speaker')
+	assert str_action != none, 'a standalone script must not supply a module method'
+}
+
+fn test_velvet_actions_script_refactors_only_use_the_current_script() {
+	uri := 'file:///vls-parity/build.vsh'
+	content := 'struct Speaker {\n\tvolume int\n}\n' +
+		'pub fn (s Speaker) local_method() int { return s.volume }\n'
+	module_source := 'module main\nstruct Speaker {}\n' +
+		'pub fn (s Speaker) module_method() {}\n' +
+		'fn new_speaker() Speaker { return Speaker{} }\n'
+	mut app := velvet_action_test_app(module_source)
+	for other, text in {
+		uri:                             content
+		'file:///vls-parity/deploy.vsh': 'struct Speaker {}\n' +
+			'pub fn (s Speaker) other_script_method() {}\n' +
+			'pub fn (s Speaker) str() string { return "other script" }\n'
+	} {
+		app.open_files[other] = text
+		app.symbol_index[other] = build_index_entry(text, .utf16, text.hash())
+	}
+	actions := app.build_velvet_parity_actions(uri, content,
+		velvet_action_test_cursor(content, 'struct Speaker'), [])
+	titles := actions.map(it.title)
+	assert 'Generate constructor for Speaker' in titles
+	assert 'Generate str() for Speaker' in titles
+	mut interface_text := ''
+	for action in actions {
+		if action.title == 'Extract interface SpeakerInterface' {
+			edit := action.edit or { panic('missing interface edit') }
+			interface_text = edit.changes[uri].map(it.new_text).join('')
+		}
+	}
+	assert interface_text.contains('\tlocal_method() int\n')
+	assert !interface_text.contains('module_method')
+	assert !interface_text.contains('other_script_method')
+	assert !interface_text.contains('\tstr() string')
+
+	// Filtering neighboring files must retain actual declarations in this script.
+	updated := content + 'fn new_speaker() Speaker { return Speaker{} }\n' +
+		'pub fn (s Speaker) str() string { return "local script" }\n'
+	app.open_files[uri] = updated
+	updated_actions := app.build_velvet_parity_actions(uri, updated,
+		velvet_action_test_cursor(updated, 'struct Speaker'), [])
+	updated_titles := updated_actions.map(it.title)
+	assert 'Generate constructor for Speaker' !in updated_titles
+	assert 'Generate str() for Speaker' !in updated_titles
+}
+
 fn test_velvet_actions_attributes_are_idempotent_and_use_crlf() {
 	content := 'module main\r\n@[heap]\r\nstruct Point {\r\n\tx int\r\n}\r\n'
 	mut app := velvet_action_test_app(content)

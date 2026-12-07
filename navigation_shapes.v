@@ -59,7 +59,8 @@ fn (mut app App) navigation_method_signature(uri string, content string, raw str
 			arg = arg.all_after(' ').trim_space()
 		}
 		first := first_word(arg)
-		if first != '' && first != 'fn' && first !in builtin_receiver_types
+		// Unnamed callback parameters can start with these multiword type prefixes.
+		if first != '' && first !in ['fn', 'chan', 'thread'] && first !in builtin_receiver_types
 			&& is_valid_v_identifier_name(first) && first[0] >= `a` && first[0] <= `z`
 			&& arg.len > first.len {
 			arg = arg[first.len..].trim_space()
