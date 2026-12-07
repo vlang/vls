@@ -654,7 +654,7 @@ const hover_member_cap = 20
 
 // declaration_hover_value is the markdown a hover on a declaration shows: the
 // declaration as the source writes it, and — inside the same fence — the members
-// the index knows of a struct or an enum, so hovering the type shows its shape.
+// the index knows of a struct, interface, or enum, so hovering the type shows its shape.
 fn (mut app App) declaration_hover_value(uri string, content string, declaration string) string {
 	mut body := declaration
 	name := declaration_type_name(declaration)
@@ -669,7 +669,7 @@ fn (mut app App) declaration_hover_value(uri string, content string, declaration
 	return '```v\n${body}\n```'
 }
 
-// declaration_type_name returns the name the type of a `struct` or an `enum`
+// declaration_type_name returns the name of a struct, interface, or enum
 // declaration header declares, without the type parameters a generic one writes
 // after it (`Pair[T]` gives `Pair`), or '' for any other declaration.
 fn declaration_type_name(declaration string) string {
@@ -681,6 +681,8 @@ fn declaration_type_name(declaration string) string {
 		'struct '
 	} else if text.starts_with('enum ') {
 		'enum '
+	} else if text.starts_with('interface ') {
+		'interface '
 	} else {
 		return ''
 	}
@@ -698,20 +700,27 @@ fn declaration_type_name(declaration string) string {
 
 // hover_type_member_lines lists what the index knows of the type `typ` for a
 // hover: the fields of a struct as `name Type`, as the source writes the type,
-// or the variants of an enum as their names, both in declaration order and both
-// capped at hover_member_cap with a tail that says how many were left out.
+// the declared methods/fields of an interface, or known enum numeric values.
+// Members stay in declaration order and are capped at hover_member_cap with
+// a tail that says how many were left out.
 // Empty when the index names no members of it, which is what makes a hover fall
 // back to the declaration alone.
 fn (mut app App) hover_type_member_lines(uri string, content string, typ string) []string {
-	members := app.type_members(uri, content, typ)
 	mut listed := []string{}
-	if members.field_declared_types.len > 0 {
-		for name, declared in members.field_declared_types {
-			listed << '${name} ${declared}'
-		}
-	} else if variants := app.indexed_enum_members(uri, content, typ) {
-		for variant in variants {
-			listed << variant.label
+	if interface_lines := native_hover_interface_lines(content, typ) {
+		listed << interface_lines
+	} else if enum_lines := native_hover_enum_lines(content, typ) {
+		listed << enum_lines
+	} else {
+		members := app.type_members(uri, content, typ)
+		if members.field_declared_types.len > 0 {
+			for name, declared in members.field_declared_types {
+				listed << '${name} ${declared}'
+			}
+		} else if variants := app.indexed_enum_members(uri, content, typ) {
+			for variant in variants {
+				listed << variant.label
+			}
 		}
 	}
 	if listed.len == 0 {
@@ -1453,6 +1462,7 @@ fn (mut app App) declared_binding_type(uri string, content string, lines []strin
 }
 
 fn (mut app App) source_signature_fallback(uri string, position Position) ?SignatureHelp {
+	if signature := app.source_struct_literal_signature(uri, position) { return signature }
 	content := app.index_source_for(uri) or { return none }
 	target := source_call_target(content, position, app.position_encoding) or {
 		return none
@@ -1473,6 +1483,7 @@ fn (mut app App) source_signature_fallback(uri string, position Position) ?Signa
 // compiler. Unresolved calls defer to the async worker instead of blocking
 // the request loop on a compiler lookup the worker would repeat.
 fn (mut app App) source_signature_fallback_indexed(uri string, position Position) ?SignatureHelp {
+	if signature := app.source_struct_literal_signature(uri, position) { return signature }
 	content := app.index_source_for(uri) or { return none }
 	target := source_call_target(content, position, app.position_encoding) or {
 		return none
@@ -1521,6 +1532,23 @@ struct IndexedPhase {
 // falls back to the compiler (synchronously or on a worker). Completion stays
 // on the synchronous path and is never dispatched here.
 fn (mut app App) operation_at_pos_indexed(method Method, request Request) IndexedPhase {
+	if method == .hover {
+		if response := app.attribute_response_at(request) {
+			return IndexedPhase{ done: true, resp: response }
+		}
+	}
+	phased := app.operation_at_pos_indexed_native(method, request)
+	if !phased.done { return phased }
+	return IndexedPhase{ done: true, resp: app.enrich_position_response(method, request, phased.resp) }
+}
+
+fn (mut app App) operation_at_pos_indexed_native(method Method, request Request) IndexedPhase {
+	if method == .type_definition {
+		return IndexedPhase{ done: true, resp: app.handle_type_definition(request) }
+	}
+	if method == .implementation {
+		return IndexedPhase{ done: true, resp: app.handle_implementation(request) }
+	}
 	params := json2.decode[TextDocumentPositionParams](request.params) or {
 		return IndexedPhase{
 			done: true
@@ -1555,7 +1583,7 @@ fn (mut app App) operation_at_pos_indexed(method Method, request Request) Indexe
 
 	// Resolve declarations from the index before reaching for the
 	// compatibility compiler, matching operation_at_pos.
-	if method in [.definition, .declaration, .type_definition, .implementation] {
+	if method in [.definition, .declaration] {
 		if location := app.resolve_indexed_definition(path, params.position) {
 			return IndexedPhase{
 				done: true
@@ -1621,6 +1649,20 @@ fn (mut app App) operation_at_pos_indexed(method Method, request Request) Indexe
 
 // operation_at_pos handles LSP requests at a given position (completion, hover, signature, definition).
 fn (mut app App) operation_at_pos(method Method, request Request) Response {
+	if method == .hover {
+		if response := app.attribute_response_at(request) { return response }
+	}
+	response := app.operation_at_pos_native(method, request)
+	return app.enrich_position_response(method, request, response)
+}
+
+fn (mut app App) operation_at_pos_native(method Method, request Request) Response {
+	if method == .type_definition {
+		return app.handle_type_definition(request)
+	}
+	if method == .implementation {
+		return app.handle_implementation(request)
+	}
 	params := json2.decode[TextDocumentPositionParams](request.params) or {
 		$if debug {
 			log('Failed to decode TextDocumentPositionParams: ${err}')
@@ -1662,7 +1704,7 @@ fn (mut app App) operation_at_pos(method Method, request Request) Response {
 		.signature_help {
 			'${line_nr}:fn^${byte_col}'
 		}
-		.definition, .declaration, .type_definition, .implementation {
+		.definition, .declaration {
 			'${line_nr}:gd^${byte_col}'
 		}
 		else {
@@ -1702,7 +1744,7 @@ fn (mut app App) operation_at_pos(method Method, request Request) Response {
 				id:     request.id
 				result: CompletionList{
 					is_incomplete: truncated || indexed.imports_pending
-					items:         budgeted
+					items:         completion_items_with_resolve_data(path, params.position, budgeted)
 				}
 			}
 		}
@@ -1722,7 +1764,7 @@ fn (mut app App) operation_at_pos(method Method, request Request) Response {
 				id:     request.id
 				result: CompletionList{
 					is_incomplete: truncated_filtered || indexed.imports_pending
-					items:         budgeted_filtered
+					items:         completion_items_with_resolve_data(path, params.position, budgeted_filtered)
 				}
 			}
 		}
@@ -1731,7 +1773,7 @@ fn (mut app App) operation_at_pos(method Method, request Request) Response {
 			id:     request.id
 			result: CompletionList{
 				is_incomplete: truncated_indexed || indexed.imports_pending
-				items:         budgeted_indexed
+				items:         completion_items_with_resolve_data(path, params.position, budgeted_indexed)
 			}
 		}
 	}
@@ -1740,7 +1782,7 @@ fn (mut app App) operation_at_pos(method Method, request Request) Response {
 	// for a compiler `-line-info` query. Free functions and top-level declarations
 	// do not require receiver type inference, so this path is both deterministic
 	// and aware of unsaved files.
-	if method in [.definition, .declaration, .type_definition, .implementation] {
+	if method in [.definition, .declaration] {
 		if location := app.resolve_indexed_definition(path, params.position) {
 			return Response{
 				id:     request.id
@@ -5226,6 +5268,7 @@ fn (mut app App) on_did_close(request Request) {
 		app.bump_generation(uri)
 	}
 	app.inlay_hint_cache.delete(uri)
+	app.semantic_token_snapshots.delete(uri)
 	if uri in app.open_files_versions {
 		app.open_files_versions.delete(uri)
 	}
@@ -5313,6 +5356,8 @@ fn (mut app App) diagnostics_notification_for(uri string, content string, v_erro
 		// the client's negotiated encoding (P0-01).
 		diagnostics << app.encode_diagnostic_range(v_error_to_lsp_diagnostic(v_err), lines)
 	}
+	diagnostics = add_duplicate_diagnostic_related_information(uri, content, diagnostics, app.position_encoding)
+	diagnostics = app.supplement_source_inspections(uri, content, diagnostics)
 	// Cap what reaches the editor, keeping the first diagnostics in the order
 	// the compiler reported them (position order), so a cascade never buries
 	// its first, real error under its own fallout. The marker is appended so
@@ -7690,7 +7735,7 @@ fn (mut app App) find_doc_comment_for_symbol(symbol string, current_lines []stri
 			return app.search_doc_in_vlib_dir_cached(module_dir, symbol)
 		}
 		return ''
-	} else {
+	} else if !current_file_uri.ends_with('.vsh') {
 		indexed_doc := app.find_indexed_doc_in_scope(symbol, cur_dir, scope_root, '')
 		if indexed_doc != '' {
 			return indexed_doc
@@ -8164,9 +8209,10 @@ fn (mut app App) handle_inlay_hints(request Request) Response {
 	// Both paths report the same two LSP kinds, so the granular toggles filter
 	// either answer without invalidating the compiler cache.
 	if compiler_hints := app.compiler_inlay_hints(uri, content) {
+		hints := app.presentation_inlay_hints(uri, content, params.range, compiler_hints)
 		return Response{
 			id:     request.id
-			result: filter_inlay_hints_by_toggles(compiler_hints.filter(it.position.line >= start_line
+			result: filter_inlay_hints_by_toggles(hints.filter(it.position.line >= start_line
 				&& it.position.line <= end_line), app.inlay_hint_toggles())
 		}
 	}
@@ -8286,7 +8332,8 @@ fn (mut app App) handle_inlay_hints(request Request) Response {
 
 	return Response{
 		id:     request.id
-		result: filter_inlay_hints_by_toggles(hints, app.inlay_hint_toggles())
+		result: filter_inlay_hints_by_toggles(app.presentation_inlay_hints(uri, content, params.range,
+			hints), app.inlay_hint_toggles())
 	}
 }
 
@@ -9453,6 +9500,7 @@ fn (mut app App) handle_code_action(request Request) Response {
 	lines := content.split_into_lines()
 	diagnostics := params.context.diagnostics
 	only := params.context.only or { []string{} }
+	action_options := app.code_action_options_for_uri(uri)
 
 	mut actions := []CodeAction{}
 
@@ -9548,8 +9596,10 @@ fn (mut app App) handle_code_action(request Request) Response {
 		if action := app.build_add_import_action(uri, content, params.range) {
 			actions << action
 		}
-		if action := app.build_implement_members_action(uri, content, params.range) {
-			actions << action
+		if action_options.implement_interface {
+			if action := app.build_implement_members_action(uri, content, params.range) {
+				actions << action
+			}
 		}
 	}
 
@@ -9579,6 +9629,10 @@ fn (mut app App) handle_code_action(request Request) Response {
 	if code_action_kind_wanted(only, code_action_kind_quickfix) {
 		source_path := normalize_overlay_path(os.abs_path(uri_to_path(uri)))
 		actions << app.build_untested_test_actions(uri, source_path, params.range)
+	}
+	actions << app.build_velvet_parity_actions(uri, content, params.range, only)
+	if action_options.remove_unused_imports {
+		actions << app.build_unused_import_actions(uri, content, params.range, params.context.diagnostics, only)
 	}
 
 	return Response{
@@ -10125,22 +10179,31 @@ fn (mut app App) handle_selection_range(request Request) Response {
 //   vls.inlayHints.parameterNames – enable or disable the parameter hints (kind 2)
 //   vls.diagnostics – enable or disable live compile-time diagnostics
 fn (mut app App) on_did_change_configuration(request Request) {
-	resolved := resolve_workspace_settings(request.params)
+	if app.configuration_notification_needs_pull(request.params) {
+		app.request_workspace_configuration()
+		return
+	}
+	// A newer explicit snapshot supersedes an outstanding pull response.
+	app.configuration_request_id = ''
+	app.configuration_dirty = false
+	app.apply_received_configuration(request.params)
+}
+
+fn (mut app App) apply_received_configuration(params_json string) {
+	app.apply_vdocindex_settings(params_json)
+	resolved := resolve_workspace_settings(params_json)
+	mut toggles := InlayHintToggles{}
+	if variable_types := resolved.variable_types { toggles.variable_types = variable_types }
+	if parameter_names := resolved.parameter_names { toggles.parameter_names = parameter_names }
+	app.set_inlay_hint_toggles(toggles)
 	if resolved.has_variable_types || resolved.has_parameter_names {
-		mut toggles := app.inlay_hint_toggles()
-		if variable_types := resolved.variable_types {
-			toggles.variable_types = variable_types
-		}
-		if parameter_names := resolved.parameter_names {
-			toggles.parameter_names = parameter_names
-		}
-		app.set_inlay_hint_toggles(toggles)
 		log('VLS: inlay_hint_toggles=variableTypes:${toggles.variable_types},parameterNames:${toggles.parameter_names}')
 	}
 	// Layered configuration updates the feature switches and worker cache
 	// coherently; don't mutate the booleans before it captures their old
 	// values or toggling diagnostics off will fail to clear published errors.
-	app.apply_editor_configuration(request.params)
+	app.apply_editor_configuration(params_json)
+	app.start_vdocindex_sync()
 }
 
 struct ResolvedWorkspaceSettings {
@@ -10326,6 +10389,12 @@ fn (mut app App) on_initialize(request Request) ?string {
 		log('VLS: client supports dynamic watched-files registration')
 	}
 	app.supports_work_done_progress = client_supports_work_done_progress(params)
+	if capabilities := params.capabilities {
+		if workspace := capabilities.workspace {
+			app.supports_workspace_configuration = workspace.configuration
+		}
+	}
+	app.apply_initialization_configuration(request.params)
 	if app.supports_work_done_progress {
 		log('VLS: client supports workDoneProgress')
 	}
@@ -10337,6 +10406,7 @@ fn (mut app App) on_initialize(request Request) ?string {
 	log('VLS: negotiated positionEncoding=${position_encoding_string(app.position_encoding)}')
 	app.log_effective_config(roots)
 	app.start_vlib_doc_warm()
+	app.start_vdocindex_sync()
 	return none
 }
 
@@ -10576,6 +10646,7 @@ fn (mut app App) on_did_change_workspace_folders(request Request) {
 		app.drop_overlays_under(path)
 	}
 	// Add newly opened folders.
+	mut added_roots := []string{}
 	for folder in params.event.added {
 		path := uri_to_path(folder.uri).trim_space()
 		if path == '' || path == '/' {
@@ -10598,9 +10669,17 @@ fn (mut app App) on_did_change_workspace_folders(request Request) {
 		}
 		if !already_active {
 			app.workspace_roots << path
+			added_roots << path
 		}
 	}
 	log('VLS: workspace roots updated to ${app.workspace_roots}')
+	// The next request must see the folders this notification added, even if
+	// the background worker is busy refreshing an older root. Bootstrap only
+	// genuinely new roots here, using the normal file/byte bounds. Routine
+	// refreshes of existing roots remain asynchronous.
+	app.ensure_dirs_indexed(added_roots)
+	app.ensure_indexed_for_request(app.index_query_dirs())
+	app.start_vdocindex_sync()
 }
 
 // code_lens_fn_name returns the name of a free-function declaration on one line.
@@ -10638,7 +10717,7 @@ fn code_lens_range(line int, raw_line string, encoding PositionEncoding) LSPRang
 }
 
 // handle_code_lens handles textDocument/codeLens requests.
-// It returns Run Main for main and Run File plus Run Test for test functions.
+// Run and test commands are immediate; navigation counts resolve on demand.
 fn (mut app App) handle_code_lens(request Request) Response {
 	params := json2.decode[CodeLensParams](request.params) or {
 		$if debug {
@@ -10650,6 +10729,8 @@ fn (mut app App) handle_code_lens(request Request) Response {
 		}
 	}
 	uri := params.text_document.uri
+	options := app.code_lens_options_for_uri(uri)
+	if !options.enabled { return Response{ id: request.id, result: []CodeLens{} } }
 	content := app.open_files[uri] or { os.read_file(uri_to_path(uri)) or { '' } }
 	lines := content.split_into_lines()
 	mut lenses := []CodeLens{}
@@ -10658,7 +10739,7 @@ fn (mut app App) handle_code_lens(request Request) Response {
 	for i, raw_line in lines {
 		code := source_line_import_code(raw_line, mut scan_state)
 		fn_name := code_lens_fn_name(code)
-		if fn_name == 'main' {
+		if options.run && fn_name == 'main' {
 			lenses << CodeLens{
 				range:   code_lens_range(i, raw_line, app.position_encoding)
 				command: Command{
@@ -10668,7 +10749,7 @@ fn (mut app App) handle_code_lens(request Request) Response {
 				}
 			}
 		}
-		if is_test_file && fn_name.starts_with('test_') {
+		if options.tests && is_test_file && fn_name.starts_with('test_') {
 			lenses << CodeLens{
 				range:   code_lens_range(i, raw_line, app.position_encoding)
 				command: Command{
@@ -10687,6 +10768,7 @@ fn (mut app App) handle_code_lens(request Request) Response {
 			}
 		}
 	}
+	lenses << app.presentation_code_lenses(uri, content)
 	return Response{
 		id:     request.id
 		result: lenses
@@ -10694,7 +10776,7 @@ fn (mut app App) handle_code_lens(request Request) Response {
 }
 
 // handle_code_lens_resolve handles codeLens/resolve.
-// The lens is already fully resolved at creation time so this is a pass-through.
+// Run lenses pass through; navigation lenses are computed from the current index.
 fn (mut app App) handle_code_lens_resolve(request Request) Response {
 	lens := json2.decode[CodeLens](request.params) or {
 		$if debug {
@@ -10707,7 +10789,7 @@ fn (mut app App) handle_code_lens_resolve(request Request) Response {
 	}
 	return Response{
 		id:     request.id
-		result: lens
+		result: app.resolve_presentation_code_lens(lens)
 	}
 }
 
@@ -10735,7 +10817,7 @@ fn (app &App) code_lens_command_target(arguments []string) (string, string, stri
 	if !is_open && !os.is_file(path) {
 		return '', '', 'file does not exist: ${path}'
 	}
-	if !path.ends_with('.v') && !path.ends_with('.vsh') {
+	if !path.ends_with('.v') && !path.ends_with('.vsh') && !path.ends_with('.vv') {
 		return '', '', 'not a V source file: ${path}'
 	}
 	return uri, path, ''
@@ -10753,6 +10835,13 @@ fn (mut app App) handle_execute_command(request Request) Response {
 		}
 	}
 	match params.command {
+		'vls.showReferences', 'vls.showImplementations', 'vls.showFields', 'vls.showInheritors',
+		'vls.showSuperinterfaces' {
+			return Response{
+				id:     request.id
+				result: app.presentation_lens_locations(params.command, params.arguments or { []string{} })
+			}
+		}
 		'vls.runFile' {
 			args := params.arguments or { [] }
 			uri, path, path_error := app.code_lens_command_target(args)

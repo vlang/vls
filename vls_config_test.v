@@ -14,6 +14,57 @@ import time
 // not matter to VLS: find_project_root only asks whether the file is there.
 const config_test_vmod = "Module {\n\tname: 'configtest'\n\tdescription: ''\n\tversion: '0.0.1'\n\tlicense: 'MIT'\n}\n"
 
+fn test_config_presentation_options_merge_per_field_and_do_not_leak_between_roots() {
+	first := config_test_project('presentation_first')
+	second := config_test_project('presentation_second')
+	defer {
+		os.rmdir_all(first) or {}
+		os.rmdir_all(second) or {}
+	}
+	config_test_write(os.join_path(first, 'vls.json'),
+		'{"presentation":{"enumValues":false,"referenceLenses":false}}')
+	config_test_write(os.join_path(second, 'vls.json'),
+		'{"presentation":{"constantTypes":false}}')
+	mut app := config_test_app(first)
+	first_uri := path_to_uri(os.join_path(first, 'main.v'))
+	second_uri := path_to_uri(os.join_path(second, 'main.v'))
+	a := app.presentation_options_for_uri(first_uri)
+	b := app.presentation_options_for_uri(second_uri)
+	assert !a.enum_values && !a.reference_lenses && a.constant_types
+	assert b.enum_values && b.reference_lenses && !b.constant_types
+	assert app.presentation_options.enum_values && app.presentation_options.constant_types
+	app.apply_editor_configuration('{"settings":{"vls":{"presentation":{"enumValues":true}}}}')
+	a_editor := app.presentation_options_for_uri(first_uri)
+	b_editor := app.presentation_options_for_uri(second_uri)
+	assert a_editor.enum_values && !a_editor.reference_lenses
+	assert b_editor.enum_values && !b_editor.constant_types
+	// A complete settings snapshot with the override removed restores the
+	// project tier, rather than keeping a setting from the preceding snapshot.
+	app.apply_editor_configuration('{"settings":{}}')
+	assert !app.presentation_options_for_uri(first_uri).enum_values
+	assert app.presentation_options_for_uri(second_uri).enum_values
+}
+
+fn test_config_presentation_change_invalidates_cached_project_and_controls_handlers() {
+	root := config_test_project('presentation_reload')
+	defer { os.rmdir_all(root) or {} }
+	path := os.join_path(root, 'vls.json')
+	uri := path_to_uri(os.join_path(root, 'main.v'))
+	content := 'module main\nenum Color {\n\tred\n}\n'
+	config_test_write(path, '{"presentation":{"enumValues":false,"referenceLenses":false}}')
+	mut app := config_test_app(root)
+	app.open_files[uri] = content
+	rng := LSPRange{ start: Position{}, end: Position{ line: 4, char: 0 } }
+	assert app.presentation_inlay_hints(uri, content, rng, []InlayHint{}).len == 0
+	assert app.presentation_code_lenses(uri, content).len == 0
+	before := config_signature(app.project_config_for_root(root))
+	config_test_write(path, '{"presentation":{"enumValues":true,"referenceLenses":true}}')
+	app.forget_config_file(path)
+	assert app.presentation_inlay_hints(uri, content, rng, []InlayHint{}).len == 1
+	assert app.presentation_code_lenses(uri, content).len == 1
+	assert config_signature(app.project_config_for_root(root)) != before
+}
+
 // config_test_project returns a fresh project root under the system temp dir.
 fn config_test_project(tag string) string {
 	root := os.join_path(os.temp_dir(), 'vls_config_${tag}_${os.getpid()}_${time.now().unix_nano()}')

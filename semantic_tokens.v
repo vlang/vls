@@ -16,7 +16,14 @@ const sem_tok_method = 6
 const sem_tok_property = 7
 const sem_tok_variable = 8
 const sem_tok_namespace = 9
+const sem_tok_macro = 10
 const sem_mod_readonly = 1 << 1
+const sem_mod_default_library = 1 << 2
+
+const semantic_comptime_variables = ['VROOT', 'VMODROOT', 'VEXEROOT', 'FN', 'METHOD', 'MOD', 'STRUCT',
+	'VEXE', 'FILE', 'DIR', 'LINE', 'COLUMN', 'VHASH', 'VCURRENTHASH', 'VMOD_FILE', 'VMODHASH',
+	'FILE_LINE', 'LOCATION', 'BUILD_DATE', 'BUILD_TIME', 'BUILD_TIMESTAMP', 'OS', 'CCOMPILER',
+	'BACKEND', 'PLATFORM']
 
 // vfmt off
 const digit_chars = [`0`, `1`, `2`, `3`, `4`, `5`, `6`, `7`, `8`, `9`]!
@@ -55,12 +62,12 @@ const identifier_chars = [
 // the server's SemanticTokensLegend. Indices must match the sem_tok_* constants.
 fn semantic_token_types() []string {
 	return ['keyword', 'comment', 'string', 'number', 'type', 'function', 'method', 'property',
-		'variable', 'namespace']
+		'variable', 'namespace', 'macro']
 }
 
 // semantic_token_modifiers returns the ordered list of modifier names.
 fn semantic_token_modifiers() []string {
-	return ['declaration', 'readonly']
+	return ['declaration', 'readonly', 'defaultLibrary']
 }
 
 // SemToken holds the absolute position and classification of one semantic token.
@@ -103,6 +110,19 @@ fn tokenize_v_source(content string) []SemToken {
 		if trailer >= 0 {
 			state.prev_trailer = trailer
 		}
+	}
+	return tokens
+}
+
+// Syntax mode keeps classifications known without interpreting identifiers.
+// The legend stays stable across modes, so an existing delta can clear or
+// replace tokens after a configuration change.
+fn tokenize_v_source_for_mode(content string, mode string) []SemToken {
+	if mode == 'none' { return []SemToken{} }
+	tokens := tokenize_v_source(content)
+	if mode == 'syntax' {
+		return tokens.filter(it.type_idx in [sem_tok_keyword, sem_tok_comment, sem_tok_string,
+			sem_tok_number, sem_tok_macro])
 	}
 	return tokens
 }
@@ -255,6 +275,25 @@ fn tokenize_v_code(line string, from int, to int, line_idx int, mut state Tokeni
 			continue
 		}
 
+		// Compile-time constructs include their sigil. Escaped identifiers such
+		// as @type are not compile-time variables and retain normal tokenization.
+		if c in [`$`, `@`] && col + 1 < n && line[col + 1] in identifier_start_chars {
+			mut end := col + 1
+			for end < n && line[end] in identifier_chars { end++ }
+			name := line[col + 1..end]
+			if c == `$` || name in semantic_comptime_variables {
+				tokens << SemToken{
+					line:     line_idx
+					start:    col
+					length:   end - col
+					type_idx: sem_tok_macro
+					mod_bits: if c == `@` { sem_mod_readonly | sem_mod_default_library } else { 0 }
+				}
+				col = end
+				continue
+			}
+		}
+
 		// Identifier, keyword, type, or builtin function name.
 		if c in identifier_start_chars {
 			start := col
@@ -269,18 +308,23 @@ fn tokenize_v_code(line string, from int, to int, line_idx int, mut state Tokeni
 			word := line[start..col]
 			tok_type := classify_v_identifier_at(line, start, col, word, state.import_aliases)
 			if tok_type >= 0 {
+				mut modifiers := 0
+				if tok_type == sem_tok_variable
+					&& (variable_binding_key(state.variable_scope, word) in state.readonly_variables
+						|| variable_binding_key(0, word) in state.readonly_variables) {
+					modifiers |= sem_mod_readonly
+				}
+				if previous_nonspace_byte(line, start) != `.`
+					&& ((tok_type == sem_tok_type && word in v_builtin_types)
+						|| (tok_type == sem_tok_function && word in v_builtins)) {
+					modifiers |= sem_mod_default_library
+				}
 				tokens << SemToken{
 					line:     line_idx
 					start:    start
 					length:   col - start
 					type_idx: tok_type
-					mod_bits: if tok_type == sem_tok_variable
-						&& (variable_binding_key(state.variable_scope, word) in state.readonly_variables
-							|| variable_binding_key(0, word) in state.readonly_variables) {
-						sem_mod_readonly
-					} else {
-						0
-					}
+					mod_bits: modifiers
 				}
 			}
 			continue
@@ -641,24 +685,24 @@ fn (mut app App) handle_semantic_tokens(request Request) Response {
 		}
 	}
 	uri := params.text_document.uri
+	mode := app.semantic_tokens_mode_for_uri(uri)
+	if mode == 'none' {
+		return Response{ id: request.id, result: app.remember_semantic_tokens(uri, []) }
+	}
 	content := app.open_files[uri] or { os.read_file(uri_to_path(uri)) or { '' } }
 	if content == '' {
 		// An empty document has an empty token set, not a null result (P2-01).
 		return Response{
 			id:     request.id
-			result: SemanticTokens{
-				data: []
-			}
+			result: app.remember_semantic_tokens(uri, [])
 		}
 	}
 	lines := content.split_into_lines()
-	raw_tokens := convert_tokens_to_encoding(tokenize_v_source(content), lines, app.position_encoding)
+	raw_tokens := convert_tokens_to_encoding(tokenize_v_source_for_mode(content, mode), lines, app.position_encoding)
 	encoded := encode_semantic_tokens(raw_tokens)
 	return Response{
 		id:     request.id
-		result: SemanticTokens{
-			data: encoded
-		}
+		result: app.remember_semantic_tokens(uri, encoded)
 	}
 }
 
@@ -676,6 +720,10 @@ fn (mut app App) handle_semantic_tokens_range(request Request) Response {
 		}
 	}
 	uri := params.text_document.uri
+	mode := app.semantic_tokens_mode_for_uri(uri)
+	if mode == 'none' {
+		return Response{ id: request.id, result: SemanticTokens{ data: [] } }
+	}
 	content := app.open_files[uri] or { os.read_file(uri_to_path(uri)) or { '' } }
 	if content == '' {
 		return Response{
@@ -686,7 +734,7 @@ fn (mut app App) handle_semantic_tokens_range(request Request) Response {
 		}
 	}
 	lines := content.split_into_lines()
-	raw_tokens := convert_tokens_to_encoding(tokenize_v_source(content), lines, app.position_encoding)
+	raw_tokens := convert_tokens_to_encoding(tokenize_v_source_for_mode(content, mode), lines, app.position_encoding)
 	start_line := params.range.start.line
 	start_char := params.range.start.char
 	end_line := params.range.end.line
