@@ -163,6 +163,38 @@ fn test_resolve_v_compiler_exe_resolves_bare_name_via_path() {
 	}
 }
 
+fn test_resolve_v_compiler_exe_unwraps_bare_name_resolved_to_wrapper() {
+	$if windows {
+		old_command := os.getenv('VLS_V_COMMAND')
+		old_path := os.getenv('PATH')
+		defer {
+			restore_v_command(old_command)
+			os.setenv('PATH', old_path, true)
+		}
+		base := os.join_path(os.temp_dir(), 'vls_bare_wrapper_${os.getpid()}')
+		bin := os.join_path(base, 'bin')
+		interop_test_must_mkdir_all(bin)
+		defer {
+			os.rmdir_all(base) or {}
+		}
+		target := os.join_path(base, 'v.exe')
+		interop_test_must_write_file(target, '')
+		// A real V installation holds vlib next to the compiler; without it the
+		// walk-up has no V home to find.
+		interop_test_must_mkdir_all(os.join_path(base, 'vlib'))
+		wrapper := os.join_path(bin, 'vls-probe-v.bat')
+		interop_test_must_write_file(wrapper, '@echo off\n"${target}" %*\n')
+		os.setenv('PATH', bin + ';' + old_path, true)
+		os.setenv('VLS_V_COMMAND', 'vls-probe-v', true)
+		// A bare configured name names an executable, so PATH may resolve it to
+		// a launcher shim. It must be unwrapped like any other wrapper, or the
+		// batch file is spawned and the shim's ancestors are searched for vlib.
+		resolved := resolve_v_compiler_exe()
+		assert resolved == target, 'bare configured name resolved to wrapper `${resolved}`, want `${target}`'
+		assert find_v_dir() == os.dir(os.real_path(target))
+	}
+}
+
 fn test_normalize_compiler_path_keeps_existing_file() {
 	base := os.join_path(os.temp_dir(), 'vls_normalize_${os.getpid()}')
 	interop_test_must_mkdir_all(base)

@@ -24,6 +24,12 @@ fn resolve_v_compiler_exe() string {
 		// separator is a path and is kept as given (modulo `.exe` below).
 		if !configured.contains(os.path_separator) && !configured.contains('/') {
 			if found := os.find_abs_path_of_executable(configured) {
+				// PATH may resolve the name to a launcher shim, exactly like
+				// the no-override path below: unwrap it before normalizing.
+				path_unwrapped := resolve_wrapper_target(found)
+				if path_unwrapped != '' {
+					return normalize_compiler_path(path_unwrapped)
+				}
 				return normalize_compiler_path(found)
 			}
 			return configured
