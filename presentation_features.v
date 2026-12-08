@@ -805,30 +805,67 @@ fn (mut app App) presentation_code_lenses(uri string, content string) []CodeLens
 	return lenses
 }
 
+const navigation_lens_max_index_files = 64
+
+// Editors resolve visible lenses without user input. Use small, ready scopes
+// for counts so inspecting an imported file never triggers a recursive walk on
+// the request loop. The command still runs the full lookup when clicked.
+fn (mut app App) navigation_lens_index(uri string) ?[]string {
+	if app.workspace_roots.len > 0 && app.workspace_root_containing(uri_to_path(uri)) == '' {
+		return none
+	}
+	scope := app.index_scope_for_uri(uri)
+	app.ensure_index_scope_for_request(scope)
+	if (scope.recursive && (scope.dir !in app.indexed_dirs || app.index_dir_needs_refresh(scope.dir)))
+		|| !app.index_is_complete_for_scope(scope) {
+		return none
+	}
+	mut uris := []string{}
+	for indexed_uri, _ in app.symbol_index {
+		if uri_is_in_index_scope(indexed_uri, scope) {
+			if uris.len == navigation_lens_max_index_files {
+				return none
+			}
+			uris << indexed_uri
+		}
+	}
+	uris.sort()
+	return uris
+}
+
 fn (mut app App) resolve_presentation_code_lens(lens CodeLens) CodeLens {
 	data_text := lens.data or { return lens }
 	data := json2.decode[PresentationLensData](data_text) or { return lens }
 	if data.kind !in ['references', 'implementations', 'inheritors', 'superinterfaces'] || data.uri == '' {
 		return lens
 	}
+	if data.kind == 'references' {
+		matches := if uris := app.navigation_lens_index(data.uri) {
+			app.reference_lens_matches(data, lens.range, uris)
+		} else {
+			none
+		}
+		return CodeLens{
+			...lens
+			command: app.reference_lens_command(data, matches)
+		}
+	}
 	command := match data.kind {
-		'references' { 'vls.showReferences' }
 		'inheritors' { 'vls.showInheritors' }
 		'superinterfaces' { 'vls.showSuperinterfaces' }
 		else { 'vls.showImplementations' }
 	}
 	args := [data.uri, data.position.line.str(), data.position.char.str()]
-	locations := app.presentation_lens_locations(command, args)
-	if data.kind == 'references' {
-		return CodeLens{
-			...lens
-			command: app.reference_lens_command(data, args, locations)
-		}
+	title := if _ := app.navigation_lens_index(data.uri) {
+		locations := app.presentation_lens_locations(command, args)
+		'${locations.len} ${data.kind}'
+	} else {
+		'Find ${data.kind}'
 	}
 	return CodeLens{
 		...lens
 		command: Command{
-			title:     '${locations.len} ${data.kind}'
+			title:     title
 			command:   command
 			arguments: args.map(json2.Any(it))
 		}

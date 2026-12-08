@@ -2,18 +2,53 @@ module main
 
 import json2
 
-fn (app &App) reference_lens_command(data PresentationLensData, args []string, locations []Location) Command {
-	title := if locations.len == 1 { '1 reference' } else { '${locations.len} references' }
-	if app.client_name == 'Sublime Text LSP' {
-		// Reuse the LSP encodings of Position and Location for Sublime's picker.
-		uri := json2.encode(data.uri)
-		position := json2.encode(data.position)
-		matches := json2.encode(locations)
-		if arguments := json2.decode[[]json2.Any]('[${uri},${position},${matches}]') {
-			return Command{
-				title:     title
-				command:   'editor.action.showReferences'
-				arguments: arguments
+fn (mut app App) reference_lens_matches(data PresentationLensData, range LSPRange, uris []string) ?[]Location {
+	// The lens already identifies the declaration, including method declarations
+	// for which an ordinary definition lookup might have to ask the compiler.
+	symbol := app.get_word_at_position(data.uri, data.position.line, data.position.char)
+	if symbol == '' || data.position != range.start {
+		return none
+	}
+	anchor := Location{ uri: data.uri, range: range }
+	mut snapshots := map[string]SemanticFileSnapshot{}
+	mut matches := []Location{}
+	mut candidates := 0
+	for uri in uris {
+		occurrences := app.occurrences_for(uri)[symbol] or { continue }
+		for occurrence in occurrences {
+			candidate := occurrence.location(uri)
+			if candidate == anchor {
+				continue
+			}
+			candidates++
+			if candidates > reference_semantic_max_candidates {
+				return none
+			}
+			matched := app.semantic_candidate_fast(symbol, anchor, map[string]int{}, false,
+				false, -1, candidate, mut snapshots, false) or { return none }
+			if matched {
+				matches << candidate
+			}
+		}
+	}
+	return matches
+}
+
+fn (app &App) reference_lens_command(data PresentationLensData, locations ?[]Location) Command {
+	mut title := 'Find references'
+	if matches := locations {
+		title = if matches.len == 1 { '1 reference' } else { '${matches.len} references' }
+		if app.client_name == 'Sublime Text LSP' {
+			// Reuse the LSP encodings of Position and Location for Sublime's picker.
+			uri := json2.encode(data.uri)
+			position := json2.encode(data.position)
+			encoded_matches := json2.encode(matches)
+			if arguments := json2.decode[[]json2.Any]('[${uri},${position},${encoded_matches}]') {
+				return Command{
+					title:     title
+					command:   'editor.action.showReferences'
+					arguments: arguments
+				}
 			}
 		}
 	}
@@ -24,7 +59,8 @@ fn (app &App) reference_lens_command(data PresentationLensData, args []string, l
 		} else {
 			'vls.showReferences'
 		}
-		arguments: args.map(json2.Any(it))
+		arguments: [json2.Any(data.uri), json2.Any(data.position.line.str()),
+			json2.Any(data.position.char.str())]
 	}
 }
 

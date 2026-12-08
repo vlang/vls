@@ -3384,6 +3384,74 @@ fn test_integration_reference_code_lens_opens_usages() {
 	}
 }
 
+fn test_integration_package_jumps_with_visible_navigation_lenses() {
+	mut app, project_dir := create_integration_test_env()
+	defer { cleanup_integration_test_env(app, project_dir) }
+	root := os.dir(project_dir)
+	integration_test_must_write_file(os.join_path(root, 'v.mod'), "Module { name: 'nav' }\n")
+	source := 'import drawing\nimport randomizer\n\nfn main() { drawing.paint() }\n'
+	main_path := os.join_path(project_dir, 'main.v')
+	integration_test_must_write_file(main_path, source)
+	main_uri := path_to_uri(main_path)
+	output_root := json2.encode(path_to_uri(project_dir))
+	mut messages := [
+		integration_parity_request(1, 'initialize', '{"rootUri":${output_root},"clientInfo":{"name":"Sublime Text LSP"},"capabilities":{"window":{"showDocument":{"support":true}}},"initializationOptions":{"diagnostics":false}}'),
+		integration_parity_notification('textDocument/didOpen', '{"textDocument":{"uri":${json2.encode(main_uri)},"languageId":"v","version":1,"text":${json2.encode(source)}}}'),
+	]
+	mut target_uris := []string{}
+	for i, name in ['drawing', 'randomizer'] {
+		dir := os.join_path(root, name)
+		integration_test_must_mkdir_all(dir)
+		path := os.join_path(dir, '${name}.v')
+		content := 'module ${name}\n\npub struct Item {}\n\npub fn paint() {}\n'
+		integration_test_must_write_file(path, content)
+		uri := path_to_uri(path)
+		target_uris << uri
+		messages << integration_parity_request(2 + i * 2, 'textDocument/definition',
+			integration_parity_document_position(main_uri, Position{ line: i, char: 8 }))
+		messages << integration_parity_notification('textDocument/didOpen', '{"textDocument":{"uri":${json2.encode(uri)},"languageId":"v","version":1,"text":${json2.encode(content)}}}')
+		messages << integration_parity_request(3 + i * 2, 'textDocument/codeLens', '{"textDocument":{"uri":${json2.encode(uri)}}}')
+	}
+	initial := integration_run_frames(mut app, project_dir, 'package_jumps', messages)
+	mut resolves := []string{}
+	mut id := 10
+	mut paint_id := -1
+	for i, uri in target_uris {
+		assert integration_parity_result[Location](initial, 2 + i * 2).uri == uri
+		for lens in integration_parity_result[[]CodeLens](initial, 3 + i * 2) {
+			if lens.data == none { continue }
+			if i == 0 && lens.range.start.line == 4 {
+				paint_id = id
+			}
+			resolves << integration_parity_request(id, 'codeLens/resolve', json2.encode(lens))
+			id++
+		}
+	}
+	resolves << integration_parity_request(id, 'textDocument/definition',
+		integration_parity_document_position(main_uri, Position{ char: 8 }))
+	app.captured_output.clear()
+	resolved := integration_run_frames(mut app, project_dir, 'package_lenses', resolves)
+	mut commands := []Command{}
+	for lens_id in 10 .. id {
+		lens := integration_parity_result[CodeLens](resolved, lens_id)
+		commands << (lens.command or { panic('Missing package navigation command') })
+	}
+	assert commands.any(it.command == 'vls.pickReferences' && it.title == 'Find references')
+	assert commands.any(it.command == 'vls.showSuperinterfaces' && it.title == 'Find superinterfaces')
+	assert app.indexed_dirs.len == 0, 'Opening a package must not index its enclosing project to count lenses'
+	assert integration_parity_result[Location](resolved, id).uri == target_uris[0]
+
+	assert paint_id >= 10
+	app.captured_output.clear()
+	clicked := integration_run_frames(mut app, project_dir, 'package_references', [
+		integration_parity_request(id + 1, 'workspace/executeCommand',
+			json2.encode(commands[paint_id - 10])),
+	])
+	opened := clicked.filter(it.contains('"method":"window/showDocument"'))
+	assert opened.len == 1, clicked.str()
+	assert opened[0].contains('"uri":${json2.encode(main_uri)}')
+}
+
 fn test_integration_parity_feature_requests_resolve_over_transport() {
 	mut app, project_dir := create_integration_test_env()
 	defer {

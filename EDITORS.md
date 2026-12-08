@@ -138,10 +138,10 @@ set `v.vls.command` to the binary and `v.executablePath` to V if their paths are
 In Sublime, install the **V** syntax and **LSP** packages, then add a server with
 `"command": ["vls"]` and `"selector": "source.v"` to its server configurations.
 
-Click a reference count to open Sublime Text's reference picker or jump directly to a
-single result. VS Code presents the reference locations as choices and opens the selected
-location. The native **Find References** and **Go to Implementation** actions also work
-through standard LSP requests.
+Click a reference count or **Find references** to open the locations. Sublime Text LSP
+2.10 and later open their native reference picker for a counted lens, or jump directly
+to a single result. VS Code opens a list of choices through the language client. An
+extension can use the mapping below to open VS Code's inline Peek References view.
 
 ## Kate
 
@@ -215,11 +215,11 @@ client to look up live variables; VLS does not execute code to obtain those valu
 
 ## Custom navigation lenses
 
-VLS resolves reference and implementation lenses on demand. Sublime Text uses its native
-reference picker. Other clients advertising `window.showDocument` receive a location picker
-through `window/showMessageRequest`, or a direct jump when there is a single result.
-Clients without that capability can map `vls.showReferences` to their own navigation UI.
-The following commands expose locations to client mappings:
+VLS displays counts when it can compute them from a small, ready index. When opening a
+dependency or when a lookup needs more work, the lens shows **Find references** and starts
+the full search on click. Clients advertising `window.showDocument` receive a location
+picker through `window/showMessageRequest`, or a direct jump for a single result. Clients
+can also map the following commands to their own navigation UI.
 
 | Command | Result |
 | --- | --- |
@@ -264,34 +264,34 @@ end
 
 ### VS Code extension mapping
 
-An extension owning a running `vscode-languageclient` instance named `client` can register
-the handlers below. This is extension code, not a user `settings.json` entry.
+An extension using `vscode-languageclient` can pass this middleware in its language client
+options. Here, `client` is the extension's language client instance. The middleware routes
+clicks on reference lenses to VS Code's inline Peek References view.
 
 ```typescript
 import * as vscode from 'vscode';
-import type { Location as LspLocation } from 'vscode-languageclient/node';
+import type { Middleware, Location as LspLocation } from 'vscode-languageclient/node';
 
-for (const command of [
-  'vls.showReferences', 'vls.showImplementations', 'vls.showFields',
-  'vls.showInheritors', 'vls.showSuperinterfaces',
-]) {
-  context.subscriptions.push(vscode.commands.registerCommand(
-    command,
-    async (uri: string, line: string, character: string) => {
-      const locations = await client.sendRequest<LspLocation[]>(
-        'workspace/executeCommand', {
-          command, arguments: [uri, line, character],
-        }
-      );
-      await vscode.commands.executeCommand(
-        'editor.action.showReferences',
-        vscode.Uri.parse(uri),
-        new vscode.Position(Number(line), Number(character)),
-        await client.protocol2CodeConverter.asLocations(locations)
-      );
+const middleware: Middleware = {
+  async executeCommand(command, args, next) {
+    if (command !== 'vls.pickReferences' && command !== 'vls.showReferences') {
+      return next(command, args);
     }
-  ));
-}
+    const [uri, line, character] = args ?? [];
+    const locations = await client.sendRequest<LspLocation[]>('workspace/executeCommand', {
+      command: 'vls.showReferences', arguments: args,
+    });
+    if (locations.length === 0) {
+      return vscode.window.showInformationMessage('No references found.');
+    }
+    return vscode.commands.executeCommand(
+      'editor.action.showReferences',
+      client.protocol2CodeConverter.asUri(uri),
+      new vscode.Position(Number(line), Number(character)),
+      locations.map(location => client.protocol2CodeConverter.asLocation(location)),
+    );
+  },
+};
 ```
 
 Map the same request and result through other clients' command hooks. Disable the
