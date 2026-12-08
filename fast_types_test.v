@@ -9,6 +9,16 @@ fn test_fast_type_uses_find_bare_arguments_without_guessing_at_bindings() {
 	assert uses == [FastValueUse{ name: 'missing', line: 2, col: 10 }]
 }
 
+fn test_fast_type_uses_preserve_lines_after_an_escaped_newline() {
+	for newline in ['\n', '\r\n', '\r'] {
+		content := ['module main', 'fn main() {', "\t_ := 'first\\", "second'", '',
+			' '.repeat(59) + 'println(foo)', '}'].join(newline)
+		code := v_source_code_mask(content).bytestr()
+		uses := fast_type_uses(content, content.split_into_lines(), code.split_into_lines())
+		assert uses == [FastValueUse{ name: 'foo', line: 5, col: 67 }]
+	}
+}
+
 fn test_fast_return_types_only_checks_explicit_scalar_returns() {
 	content := "module main\nfn number() int {\n\treturn 'wrong' // detail\n}\nfn pick() bool {\n\treturn true\n}\nfn compare() bool {\n\treturn 0x1==0x1\n}\nfn nested() int {\n\tf := fn () string {\n\t\treturn 'ok'\n\t}\n\treturn f().len\n}\n"
 	errors := fast_return_types('/source.v', content.split('\n'),

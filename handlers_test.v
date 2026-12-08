@@ -3540,6 +3540,43 @@ fn test_definition_indexes_implicit_main_and_breakout_style_calls() {
 	assert unrelated_uri in app.symbol_index
 }
 
+fn test_import_definition_keeps_the_same_native_source_when_it_is_opened() {
+	mut app := create_test_app()
+	defer {
+		cleanup_test_app(app)
+	}
+	module_dir := os.join_path(app.temp_dir, 'drawing')
+	must_mkdir_all(module_dir)
+	for name in ['a_test.v', 'b.js.v', 'helper.v'] {
+		must_write_file(os.join_path(module_dir, name), 'module drawing\n')
+	}
+	target := os.join_path(module_dir, 'drawing.v')
+	must_write_file(target, 'module drawing\n')
+	target_uri := path_to_uri(target)
+	uri := path_to_uri(os.join_path(app.temp_dir, 'main.v'))
+	app.open_files[uri] = 'import drawing\n'
+	request := Request{
+		id:     1
+		params: '{"textDocument":{"uri":"${uri}"},"position":{"line":0,"character":9}}'
+	}
+	for i, expected_line in [0, 2] {
+		expected_col := [7, 10][i]
+		if i == 1 {
+			app.open_files[target_uri] = '/*\nmodule drawing\n*/ module drawing // header\n'
+			// The module location follows changes to the open buffer before reindexing.
+			app.invalidate_index_uri(target_uri)
+		}
+		response := app.operation_at_pos_indexed(.definition, request)
+		assert response.done
+		result := response.resp.result
+		assert result is Location
+		location := result as Location
+		assert location.uri == target_uri
+		assert location.range.start == Position{ line: expected_line, char: expected_col }
+		assert location.range.end == Position{ line: expected_line, char: expected_col + 'drawing'.len }
+	}
+}
+
 fn test_definition_indexes_unqualified_builtin_function() {
 	mut app := create_test_app()
 	defer {

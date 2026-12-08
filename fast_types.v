@@ -52,11 +52,10 @@ fn fast_call_open(code string) int {
 // Let the compiler resolve it together with its scope.
 fn fast_type_uses(content string, lines []string, code_lines []string) []FastValueUse {
 	mut uses := []FastValueUse{}
-	mut line_start := 0
+	starts := line_start_offsets(content)
 	mut checked := 0
 	for line, code in code_lines {
-		start := line_start
-		line_start += code.len + 1
+		start := starts[line]
 		open := fast_call_open(code)
 		if open < 0 {
 			continue
@@ -293,8 +292,8 @@ fn (app &App) fast_type_errors(uri string, content string, mut scheduler Diagnos
 	if code.contains_any('$#@') {
 		return []
 	}
-	lines := content.split('\n')
-	code_lines := code.split('\n')
+	lines := content.split_into_lines()
+	code_lines := code.split_into_lines()
 	mut errors := fast_return_types(path, lines, code_lines)
 	uses := fast_type_uses(content, lines, code_lines)
 	if uses.len == 0 || os.getenv('VFLAGS').contains('-builtin')

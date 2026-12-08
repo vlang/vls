@@ -7402,47 +7402,57 @@ fn (mut app App) module_qualifier_declaration(requesting_uri string, content str
 	return app.module_declaration_location(requesting_uri, content, name)
 }
 
-// module_name_declaration_in finds the `module X` line inside `dir`'s own
-// files: the index stores one entry per file, so the first file whose recorded
-// module name is the leaf names the declaration to jump to.
+// module_name_declaration_in reads the declaration from an active source file.
+// Prefer the conventional module file so opening the target or refreshing the
+// workspace index does not change where the next jump goes.
 fn (mut app App) module_name_declaration_in(dir string, module_name string) ?Location {
-	if dir == '' || dir == '/' || !os.is_dir(dir) {
+	if dir == '' || dir == '/' || app.path_is_in_removed_workspace(dir) || !os.is_dir(dir) {
 		return none
 	}
-	app.ensure_dir_shallow_indexed(dir)
-	mut best := ?Location(none)
-	for uri in app.indexed_uris_in_dir(dir) {
-		entry := app.symbol_index[uri] or { continue }
-		if entry.module_name != module_name {
+	preferred := '${module_name}.v'
+	active := app.active_indexed_source_file_names(dir, '')
+	mut names := active.keys().filter(it != preferred && !it.ends_with('.js.v'))
+	names.sort()
+	if preferred in active {
+		names.prepend(preferred)
+	}
+	open_uris := app.open_index_uris_by_path()
+	normalized_dir := normalized_index_path(dir)
+	mut bytes_left := app.project_index_byte_budget()
+	for name in names {
+		path := os.join_path(dir, name)
+		if os.is_link(path) && !path_is_within(normalized_index_path(path), normalized_dir) {
 			continue
 		}
-		text := app.index_source_for(uri) or { continue }
-		for i, raw in text.split_into_lines() {
+		uri := index_uri_for_path(path, open_uris)
+		limit := if bytes_left < index_max_file_bytes { bytes_left } else { index_max_file_bytes }
+		text := app.open_files[uri] or {
+			source_index_read_bounded(path, limit) or { continue }
+		}
+		if u64(text.len) > limit {
+			continue
+		}
+		bytes_left -= u64(text.len)
+		masked := v_source_code_mask(text).bytestr()
+		for line, raw in masked.split_into_lines() {
 			code := raw.trim_left(' \t')
-			if code.starts_with('module ') && code[7..].trim_space() == module_name {
-				name_col := raw.index(module_name) or { continue }
-				loc := Location{
-					uri:   uri
-					range: LSPRange{
-						start: Position{
-							line: i
-							char: byte_to_encoded_col(raw, name_col, app.position_encoding)
-						}
-						end:   Position{
-							line: i
-							char: byte_to_encoded_col(raw, name_col + module_name.len, app.position_encoding)
-						}
-					}
-				}
-				if best == none
-					|| uri_to_path(uri) < uri_to_path((best or { loc }).uri) {
-					best = loc
-				}
+			if !code.starts_with('module ') && !code.starts_with('module\t') {
+				continue
+			}
+			name_and_tail := code['module'.len..].trim_left(' \t')
+			if name_and_tail.trim_right(' \t') != module_name {
 				break
 			}
+			original := text.split_into_lines()[line]
+			col := raw.len - name_and_tail.len
+			return TokenOccurrence{
+				line:       line
+				start_char: byte_to_encoded_col(original, col, app.position_encoding)
+				end_char:   byte_to_encoded_col(original, col + module_name.len, app.position_encoding)
+			}.location(uri)
 		}
 	}
-	return best
+	return none
 }
 
 // find_bare_declaration_line is find_declaration_line for a name used alone, not

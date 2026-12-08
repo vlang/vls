@@ -105,11 +105,14 @@ fn v_source_code_mask(source string) []u8 {
 	mut in_line_comment := false
 	mut pos := 0
 	for pos < source.len {
+		// Consumers split the mask and source into corresponding lines.
+		if source[pos] in [`\r`, `\n`] {
+			mask[pos] = source[pos]
+			in_line_comment = false
+			pos++
+			continue
+		}
 		if in_line_comment {
-			if source[pos] == `\n` {
-				in_line_comment = false
-				mask[pos] = `\n`
-			}
 			pos++
 			continue
 		}
@@ -124,15 +127,15 @@ fn v_source_code_mask(source string) []u8 {
 				pos += 2
 				continue
 			}
-			if source[pos] == `\n` {
-				mask[pos] = `\n`
-			}
 			pos++
 			continue
 		}
 		if state.quote != 0 {
 			if !state.raw_string && source[pos] == `\\` && pos + 1 < source.len {
-				pos += 2
+				pos++
+				if source[pos] !in [`\r`, `\n`] {
+					pos++
+				}
 				continue
 			}
 			if !state.raw_string && source[pos] == `$` && pos + 1 < source.len
@@ -147,9 +150,6 @@ fn v_source_code_mask(source string) []u8 {
 			if source[pos] == state.quote {
 				state.quote = 0
 				state.raw_string = false
-			}
-			if source[pos] == `\n` {
-				mask[pos] = `\n`
 			}
 			pos++
 			continue
