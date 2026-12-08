@@ -1,6 +1,7 @@
 module main
 
 import json2
+import net.urllib
 
 fn (mut app App) reference_lens_matches(data PresentationLensData, range LSPRange, uris []string) ?[]Location {
 	// The lens already identifies the declaration, including method declarations
@@ -51,6 +52,16 @@ fn (app &App) reference_lens_command(data PresentationLensData, locations ?[]Loc
 				}
 			}
 		}
+		if matches.len > 1 && app.client_name in ['Visual Studio Code', 'Visual Studio Code - Insiders']
+			&& app.position_encoding == .utf16 {
+			if arguments := vscode_find_references_arguments(data) {
+				return Command{
+					title:     title
+					command:   'editor.action.findReferences'
+					arguments: arguments
+				}
+			}
+		}
 	}
 	return Command{
 		title:     title
@@ -62,6 +73,26 @@ fn (app &App) reference_lens_command(data PresentationLensData, locations ?[]Loc
 		arguments: [json2.Any(data.uri), json2.Any(data.position.line.str()),
 			json2.Any(data.position.char.str())]
 	}
+}
+
+fn vscode_find_references_arguments(data PresentationLensData) ?[]json2.Any {
+	uri := urllib.parse(data.uri) or { return none }
+	if uri.scheme == '' || uri.opaque != '' {
+		return none
+	}
+	// VS Code revives URI components tagged with its URI marshalling ID. The
+	// editor command takes a one-based position and runs the reference provider.
+	return [json2.Any({
+		r'$mid':     json2.Any(1)
+		'scheme':    json2.Any(uri.scheme)
+		'authority': json2.Any(uri.host)
+		'path':      json2.Any(uri.path)
+		'query':     json2.Any(percent_decode(uri.raw_query))
+		'fragment':  json2.Any(uri.fragment)
+	}), json2.Any({
+		'lineNumber': json2.Any(data.position.line + 1)
+		'column':     json2.Any(data.position.char + 1)
+	})]
 }
 
 fn (mut app App) pick_reference_location(locations []Location) {

@@ -217,9 +217,10 @@ client to look up live variables; VLS does not execute code to obtain those valu
 
 VLS displays counts when it can compute them from a small, ready index. When opening a
 dependency or when a lookup needs more work, the lens shows **Find references** and starts
-the full search on click. Clients advertising `window.showDocument` receive a location
-picker through `window/showMessageRequest`, or a direct jump for a single result. Clients
-can also map the following commands to their own navigation UI.
+the full search on click. In VS Code, clicking a lens with a count of two or more opens
+the inline References view with source previews. The generic navigation command jumps
+directly to a single result or shows a location picker for multiple results in clients
+that support `window.showDocument`. Clients can also map the following commands to their own UI.
 
 | Command | Result |
 | --- | --- |
@@ -265,8 +266,8 @@ end
 ### VS Code extension mapping
 
 An extension using `vscode-languageclient` can pass this middleware in its language client
-options. Here, `client` is the extension's language client instance. The middleware routes
-clicks on reference lenses to VS Code's inline Peek References view.
+options to customize lenses that use the generic navigation commands. Here, `client` is the
+extension's language client instance.
 
 ```typescript
 import * as vscode from 'vscode';

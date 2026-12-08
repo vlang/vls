@@ -3323,11 +3323,11 @@ fn integration_parity_document_position(uri string, position Position) string {
 }
 
 fn test_integration_reference_code_lens_opens_usages() {
-	for client_name in ['Sublime Text LSP', 'Visual Studio Code'] {
+	for client_name in ['Sublime Text LSP', 'Visual Studio Code', 'Other editor'] {
 		mut app, project_dir := create_integration_test_env()
 		defer { cleanup_integration_test_env(app, project_dir) }
-		decl := 'module main\n\nstruct Game {}\nfn (g Game) reset() {}\n'
-		calls := 'module main\n\nfn main() {\n\tg := Game{}\n\tg.reset()\n\tg.reset()\n}\n'
+		decl := 'module main\n\nstruct Game {}\nfn (g Game) reset() {}\nfn (g Game) start() {}\n'
+		calls := 'module main\n\nfn main() {\n\tg := Game{}\n\tg.reset()\n\tg.reset()\n\tg.start()\n}\n'
 		decl_path := os.join_path(project_dir, 'game.v')
 		calls_path := os.join_path(project_dir, 'main.v')
 		integration_test_must_write_file(os.join_path(project_dir, 'v.mod'), "Module { name: 'game' }\n")
@@ -3342,11 +3342,15 @@ fn test_integration_reference_code_lens_opens_usages() {
 			integration_parity_notification('textDocument/didOpen', '{"textDocument":{"uri":${encoded_uri},"languageId":"v","version":1,"text":${json2.encode(decl)}}}'),
 			integration_parity_request(11, 'textDocument/codeLens', '{"textDocument":{"uri":${encoded_uri}}}'),
 		])
-		lenses := integration_parity_result[[]CodeLens](output, 11).filter(it.range.start.line == 3)
-		assert lenses.len == 1 && lenses[0].command == none
+		lenses := integration_parity_result[[]CodeLens](output, 11)
+		multiple := lenses.filter(it.range.start.line == 3)
+		single := lenses.filter(it.range.start.line == 4)
+		assert multiple.len == 1 && multiple[0].command == none
+		assert single.len == 1 && single[0].command == none
 		app.captured_output.clear()
 		resolved := integration_run_frames(mut app, project_dir, 'resolve_references', [
-			integration_parity_request(12, 'codeLens/resolve', json2.encode(lenses[0])),
+			integration_parity_request(12, 'codeLens/resolve', json2.encode(multiple[0])),
+			integration_parity_request(14, 'codeLens/resolve', json2.encode(single[0])),
 		])
 		lens := integration_parity_result[CodeLens](resolved, 12)
 		command := lens.command or { panic('Missing reference command') }
@@ -3362,6 +3366,33 @@ fn test_integration_reference_code_lens_opens_usages() {
 			assert locations.all(it.uri == calls_uri)
 			assert locations.any(it.range.start == Position{ line: 4, char: 3 })
 			assert locations.any(it.range.start == Position{ line: 5, char: 3 })
+			continue
+		}
+		if client_name == 'Visual Studio Code' {
+			assert command.command == 'editor.action.findReferences'
+			args := command.arguments or { panic('Missing VS Code command arguments') }
+			assert args.len == 2
+			resource := args[0] as map[string]json2.Any
+			assert (resource[r'$mid'] or { panic('Missing URI type') }).int() == 1
+			assert (resource['scheme'] or { panic('Missing URI scheme') }) == json2.Any('file')
+			assert (resource['path'] or { panic('Missing URI path') }) == json2.Any(percent_decode(uri.all_after('file://')))
+			position := args[1] as map[string]json2.Any
+			assert (position['lineNumber'] or { panic('Missing line') }).int() == lens.range.start.line + 1
+			assert (position['column'] or { panic('Missing column') }).int() == lens.range.start.char + 1
+
+			single_lens := integration_parity_result[CodeLens](resolved, 14)
+			single_command := single_lens.command or { panic('Missing single-reference command') }
+			assert single_command.title == '1 reference'
+			assert single_command.command == 'vls.pickReferences'
+			app.captured_output.clear()
+			clicked := integration_run_frames(mut app, project_dir, 'jump_to_reference', [
+				integration_parity_request(13, 'workspace/executeCommand', json2.encode(single_command)),
+			])
+			assert !clicked.any(it.contains('"method":"window/showMessageRequest"'))
+			opened := clicked.filter(it.contains('"method":"window/showDocument"'))
+			assert opened.len == 1, clicked.str()
+			assert opened[0].contains('"uri":${json2.encode(calls_uri)}')
+			assert opened[0].contains('"selection":{"start":{"line":6,"character":3}')
 			continue
 		}
 		assert command.command == 'vls.pickReferences'
