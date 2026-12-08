@@ -199,6 +199,9 @@ mut:
 	semantic_token_snapshots            map[string]SemanticTokenSnapshot
 	semantic_token_sequence             u64
 	presentation_options                PresentationOptions
+	client_name                         string
+	supports_show_document               bool
+	reference_picker_choices             map[string]map[string]Location
 	supports_workspace_configuration    bool
 	configuration_request_id            string
 	configuration_dirty                 bool
@@ -1502,8 +1505,8 @@ fn (mut app App) handle_requests[T](mut reader T) {
 							code_action_provider:               true
 							execute_command_provider:           ExecuteCommandOptions{
 								commands: ['vls.runFile', 'vls.runTests', 'vls.generateTest',
-									'vls.showReferences', 'vls.showImplementations', 'vls.showFields',
-									'vls.showInheritors', 'vls.showSuperinterfaces']
+									'vls.showReferences', 'vls.pickReferences', 'vls.showImplementations',
+									'vls.showFields', 'vls.showInheritors', 'vls.showSuperinterfaces']
 							}
 							code_lens_provider:                 CodeLensOptions{ resolve_provider: true }
 							// A paused debugger receives scoped variable lookups;
@@ -2062,6 +2065,7 @@ fn is_client_response_message(content string) bool {
 // watcher-less refresh fallback on, since no watcher notifications will arrive.
 fn (mut app App) note_server_request_response(content string) {
 	if app.note_workspace_configuration_response(content) { return }
+	if app.note_reference_picker_response(content) { return }
 	if app.watched_files_registration_id == '' || app.watched_files_active {
 		return
 	}

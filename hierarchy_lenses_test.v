@@ -34,5 +34,6 @@ fn test_parity_hierarchy_lenses_distinguish_subinterfaces_from_implementations()
 	command := lens.command or { panic('missing resolved command') }
 	assert command.command == 'vls.showInheritors'
 	assert command.title == '1 inheritors'
-	assert app.presentation_lens_locations(command.command, command.arguments or { []string{} }) == inheritors
+	args := command.arguments or { [] }
+	assert app.presentation_lens_locations(command.command, args.map(it as string)) == inheritors
 }

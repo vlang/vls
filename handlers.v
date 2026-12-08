@@ -10399,9 +10399,17 @@ fn (mut app App) on_initialize(request Request) ?string {
 		log('VLS: client supports dynamic watched-files registration')
 	}
 	app.supports_work_done_progress = client_supports_work_done_progress(params)
+	if client := params.client_info {
+		app.client_name = client.name
+	}
 	if capabilities := params.capabilities {
 		if workspace := capabilities.workspace {
 			app.supports_workspace_configuration = workspace.configuration
+		}
+		if window := capabilities.window {
+			if show_document := window.show_document {
+				app.supports_show_document = show_document.support
+			}
 		}
 	}
 	app.apply_initialization_configuration(request.params)
@@ -10755,7 +10763,7 @@ fn (mut app App) handle_code_lens(request Request) Response {
 				command: Command{
 					title:     'Run Main'
 					command:   'vls.runFile'
-					arguments: [uri]
+					arguments: [json2.Any(uri)]
 				}
 			}
 		}
@@ -10765,7 +10773,7 @@ fn (mut app App) handle_code_lens(request Request) Response {
 				command: Command{
 					title:     'Run File'
 					command:   'vls.runTests'
-					arguments: [uri]
+					arguments: [json2.Any(uri)]
 				}
 			}
 			lenses << CodeLens{
@@ -10773,7 +10781,7 @@ fn (mut app App) handle_code_lens(request Request) Response {
 				command: Command{
 					title:     'Run Test'
 					command:   'vls.runTests'
-					arguments: [uri, fn_name]
+					arguments: [json2.Any(uri), json2.Any(fn_name)]
 				}
 			}
 		}
@@ -10845,6 +10853,13 @@ fn (mut app App) handle_execute_command(request Request) Response {
 		}
 	}
 	match params.command {
+		'vls.pickReferences' {
+			if app.supports_show_document {
+				locations := app.presentation_lens_locations('vls.showReferences', params.arguments or { []string{} })
+				app.pick_reference_location(locations)
+			}
+			return Response{ id: request.id, result: 'null' }
+		}
 		'vls.showReferences', 'vls.showImplementations', 'vls.showFields', 'vls.showInheritors',
 		'vls.showSuperinterfaces' {
 			return Response{

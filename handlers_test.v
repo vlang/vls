@@ -10670,7 +10670,7 @@ fn test_code_lens_returns_run_lens_for_main() {
 	command_args := command.arguments or { [] }
 	assert command.title == 'Run Main'
 	assert command.command == 'vls.runFile'
-	assert command_args == [uri]
+	assert command_args == [json2.Any(uri)]
 }
 
 fn test_code_lens_range_uses_negotiated_position_encoding() {
@@ -10751,10 +10751,10 @@ fn test_code_lens_returns_test_lens_for_test_fn() {
 	test_args := test_command.arguments or { [] }
 	assert file_command.title == 'Run File'
 	assert file_command.command == 'vls.runTests'
-	assert file_args == [uri]
+	assert file_args == [json2.Any(uri)]
 	assert test_command.title == 'Run Test'
 	assert test_command.command == 'vls.runTests'
-	assert test_args == [uri, 'test_something']
+	assert test_args == [json2.Any(uri), json2.Any('test_something')]
 }
 
 fn test_code_lens_ignores_declarations_in_comments_and_non_test_files() {
@@ -10800,7 +10800,7 @@ fn test_code_lens_resolve_returns_same_lens() {
 		command: Command{
 			title:     '▶ Run'
 			command:   'vls.runFile'
-			arguments: ['file:///tmp/a.v']
+			arguments: [json2.Any('file:///tmp/a.v')]
 		}
 	}
 

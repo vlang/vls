@@ -633,6 +633,11 @@ struct GeneralClientCapabilities {
 // WindowClientCapabilities carries the window section of client capabilities.
 struct WindowClientCapabilities {
 	work_done_progress bool @[json: 'workDoneProgress']
+	show_document      ?ShowDocumentClientCapabilities @[json: 'showDocument']
+}
+
+struct ShowDocumentClientCapabilities {
+	support bool
 }
 
 // DidChangeWatchedFilesClientCapabilities describes support for dynamic watched-files registration.
@@ -665,6 +670,22 @@ struct CompletionList {
 struct ShowMessageParams {
 	type_   int @[json: 'type']
 	message string
+}
+
+struct MessageActionItem {
+	title string
+}
+
+struct ShowMessageRequestParams {
+	type_   int @[json: 'type']
+	message string
+	actions []MessageActionItem
+}
+
+struct ShowDocumentParams {
+	uri        string
+	take_focus bool @[json: 'takeFocus']
+	selection  LSPRange
 }
 
 // LogMessageParams is the params payload for window/logMessage notifications.
@@ -735,7 +756,7 @@ struct ProgressCreateParams {
 struct Command {
 	title     string
 	command   string
-	arguments ?[]string
+	arguments ?[]json2.Any
 }
 
 // CodeLens represents a command that should be shown along with a source text range.
@@ -814,6 +835,11 @@ struct InitializeParams {
 	root_path         ?string            @[json: 'rootPath']
 	workspace_folders ?[]WorkspaceFolder @[json: 'workspaceFolders']
 	capabilities      ?ClientCapabilities
+	client_info       ?ClientInfo @[json: 'clientInfo']
+}
+
+struct ClientInfo {
+	name string
 }
 
 // CancelRequestParams holds the id of a request to cancel.

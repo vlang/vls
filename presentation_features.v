@@ -796,8 +796,8 @@ fn (mut app App) presentation_code_lenses(uri string, content string) []CodeLens
 				command: Command{
 					title:     '${fields.len} fields'
 					command:   'vls.showFields'
-					arguments: [uri, symbol.selection_range.start.line.str(),
-						symbol.selection_range.start.char.str()]
+					arguments: [json2.Any(uri), json2.Any(symbol.selection_range.start.line.str()),
+						json2.Any(symbol.selection_range.start.char.str())]
 				}
 			}
 		}
@@ -819,9 +819,19 @@ fn (mut app App) resolve_presentation_code_lens(lens CodeLens) CodeLens {
 	}
 	args := [data.uri, data.position.line.str(), data.position.char.str()]
 	locations := app.presentation_lens_locations(command, args)
+	if data.kind == 'references' {
+		return CodeLens{
+			...lens
+			command: app.reference_lens_command(data, args, locations)
+		}
+	}
 	return CodeLens{
 		...lens
-		command: Command{ title: '${locations.len} ${data.kind}', command: command, arguments: args }
+		command: Command{
+			title:     '${locations.len} ${data.kind}'
+			command:   command
+			arguments: args.map(json2.Any(it))
+		}
 	}
 }
 

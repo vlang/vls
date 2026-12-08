@@ -138,8 +138,10 @@ set `v.vls.command` to the binary and `v.executablePath` to V if their paths are
 In Sublime, install the **V** syntax and **LSP** packages, then add a server with
 `"command": ["vls"]` and `"selector": "source.v"` to its server configurations.
 
-Custom navigation lenses require client command mappings. They do not replace native
-**Find References** or **Go to Implementation**, which use standard LSP requests.
+Click a reference count to open Sublime Text's reference picker or jump directly to a
+single result. VS Code presents the reference locations as choices and opens the selected
+location. The native **Find References** and **Go to Implementation** actions also work
+through standard LSP requests.
 
 ## Kate
 
@@ -213,7 +215,11 @@ client to look up live variables; VLS does not execute code to obtain those valu
 
 ## Custom navigation lenses
 
-VLS resolves reference and implementation lenses on demand:
+VLS resolves reference and implementation lenses on demand. Sublime Text uses its native
+reference picker. Other clients advertising `window.showDocument` receive a location picker
+through `window/showMessageRequest`, or a direct jump when there is a single result.
+Clients without that capability can map `vls.showReferences` to their own navigation UI.
+The following commands expose locations to client mappings:
 
 | Command | Result |
 | --- | --- |

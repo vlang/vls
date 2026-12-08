@@ -3011,7 +3011,7 @@ fn test_integration_initialize_advertises_runnable_code_lenses() {
 	assert out[0].contains('"codeLensProvider":{"resolveProvider":true}')
 	assert out[0].contains('"executeCommandProvider":{"commands":[')
 	for command in ['vls.runFile', 'vls.runTests', 'vls.generateTest', 'vls.showReferences',
-		'vls.showImplementations', 'vls.showFields'] {
+		'vls.pickReferences', 'vls.showImplementations', 'vls.showFields'] {
 		assert out[0].contains(json2.encode(command))
 	}
 }
@@ -3322,6 +3322,68 @@ fn integration_parity_document_position(uri string, position Position) string {
 	})
 }
 
+fn test_integration_reference_code_lens_opens_usages() {
+	for client_name in ['Sublime Text LSP', 'Visual Studio Code'] {
+		mut app, project_dir := create_integration_test_env()
+		defer { cleanup_integration_test_env(app, project_dir) }
+		decl := 'module main\n\nstruct Game {}\nfn (g Game) reset() {}\n'
+		calls := 'module main\n\nfn main() {\n\tg := Game{}\n\tg.reset()\n\tg.reset()\n}\n'
+		decl_path := os.join_path(project_dir, 'game.v')
+		calls_path := os.join_path(project_dir, 'main.v')
+		integration_test_must_write_file(os.join_path(project_dir, 'v.mod'), "Module { name: 'game' }\n")
+		integration_test_must_write_file(decl_path, decl)
+		integration_test_must_write_file(calls_path, calls)
+		uri := path_to_uri(decl_path)
+		calls_uri := path_to_uri(calls_path)
+		encoded_uri := json2.encode(uri)
+		root := json2.encode(path_to_uri(project_dir))
+		output := integration_run_frames(mut app, project_dir, 'reference_lens', [
+			integration_parity_request(10, 'initialize', '{"rootUri":${root},"clientInfo":{"name":"${client_name}"},"capabilities":{"window":{"showDocument":{"support":true}}},"initializationOptions":{"diagnostics":false}}'),
+			integration_parity_notification('textDocument/didOpen', '{"textDocument":{"uri":${encoded_uri},"languageId":"v","version":1,"text":${json2.encode(decl)}}}'),
+			integration_parity_request(11, 'textDocument/codeLens', '{"textDocument":{"uri":${encoded_uri}}}'),
+		])
+		lenses := integration_parity_result[[]CodeLens](output, 11).filter(it.range.start.line == 3)
+		assert lenses.len == 1 && lenses[0].command == none
+		app.captured_output.clear()
+		resolved := integration_run_frames(mut app, project_dir, 'resolve_references', [
+			integration_parity_request(12, 'codeLens/resolve', json2.encode(lenses[0])),
+		])
+		lens := integration_parity_result[CodeLens](resolved, 12)
+		command := lens.command or { panic('Missing reference command') }
+		assert command.title == '2 references'
+		if client_name == 'Sublime Text LSP' {
+			assert command.command == 'editor.action.showReferences'
+			args := command.arguments or { panic('Missing reference command arguments') }
+			assert args.len == 3 && args[0] == json2.Any(uri)
+			position := json2.decode[Position](json2.encode(args[1])) or { panic(err) }
+			assert position == lens.range.start
+			locations := json2.decode[[]Location](json2.encode(args[2])) or { panic(err) }
+			assert locations.len == 2
+			assert locations.all(it.uri == calls_uri)
+			assert locations.any(it.range.start == Position{ line: 4, char: 3 })
+			assert locations.any(it.range.start == Position{ line: 5, char: 3 })
+			continue
+		}
+		assert command.command == 'vls.pickReferences'
+		app.captured_output.clear()
+		picker_id := app.next_request_id
+		picked := integration_run_frames(mut app, project_dir, 'pick_reference', [
+			integration_parity_request(13, 'workspace/executeCommand', json2.encode(command)),
+			'{"jsonrpc":"2.0","id":${picker_id},"result":{"title":"main.v:6:4"}}',
+		])
+		picker := picked.filter(it.contains('"method":"window/showMessageRequest"'))
+		assert picker.len == 1, picked.str()
+		assert picker[0].contains('"title":"main.v:5:4"')
+		assert picker[0].contains('"title":"main.v:6:4"')
+		assert picked.any(it.contains('"id":13,"result":null')), picked.str()
+		opened := picked.filter(it.contains('"method":"window/showDocument"'))
+		assert opened.len == 1, picked.str()
+		assert opened[0].contains('"uri":${json2.encode(calls_uri)}')
+		assert opened[0].contains('"selection":{"start":{"line":5,"character":3}')
+		assert app.reference_picker_choices.len == 0
+	}
+}
+
 fn test_integration_parity_feature_requests_resolve_over_transport() {
 	mut app, project_dir := create_integration_test_env()
 	defer {
@@ -3437,7 +3499,7 @@ fn test_integration_parity_feature_requests_resolve_over_transport() {
 	lens := integration_parity_result[CodeLens](resolved, 33)
 	command := lens.command or { panic('Reference lens was not resolved') }
 	assert command.command == 'vls.showReferences'
-	assert command.title == '1 references'
+	assert command.title == '1 reference'
 	unchanged := integration_parity_result[SemanticTokensDelta](resolved, 34)
 	assert unchanged.edits.len == 0
 	assert integration_parity_result[[]CallHierarchyItem](resolved, 35).any(it.name == 'Person')
