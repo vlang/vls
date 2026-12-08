@@ -1370,6 +1370,9 @@ fn (app &App) word_location(uri string, line int, ch int) ?Location {
 	if line < 0 || line >= lines.len {
 		return none
 	}
+	if ch < 0 {
+		return none
+	}
 	start, end := find_word_bounds_at_col(lines[line], ch, app.position_encoding)
 	if start < 0 || end <= start {
 		return none
