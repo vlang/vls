@@ -1,0 +1,210 @@
+module main
+
+fn (mut b FactBuilder) handle_fn_sig_identifier(i int, tok LexToken, text string) {
+	// We need to recognize:
+	// - receiver: fn (mut r Type) name(...)
+	// - name: fn name(...)  or fn (..) name(...)
+	// - param names inside (...)
+	if !b.fn_sig_seen_paren {
+		// before first paren we may see receiverless name? no, fn name( means paren comes after name
+		// actually: `fn name(` => name comes before paren
+		// So if next token is '(' this identifier is either fn name or receiver type? need to be careful.
+		if next := b.next_non_comment(i) {
+			ntxt := b.token_text(next)
+			if next.kind == .punct && ntxt == '(' {
+				// this is the function name (receiverless) OR could be `fn C.name`? no, C is ident, . is punct
+				b.fn_name = text
+			}
+		}
+		return
+	}
+
+	// we've seen '('. Are we inside receiver parens or param parens?
+	// Receiver parens: fn_sig_seen_paren true, fn_name == '', paren_depth was fn_sig_paren_depth+? 
+	// We detect by: if fn_name is empty and we're at paren_depth == fn_sig_paren_depth+1
+	if b.fn_name == '' && b.paren_depth == b.fn_sig_paren_depth + 1 {
+		// inside receiver list: (mut name Type) or (name Type) or (name &Type)
+		b.handle_receiver_ident(i, tok, text)
+		return
+	}
+
+	// After receiver closed, next identifier before '(' is the method name
+	if b.fn_name == '' && b.paren_depth == b.fn_sig_paren_depth {
+		if next := b.next_non_comment(i) {
+			ntxt := b.token_text(next)
+			if next.kind == .punct && ntxt == '(' {
+				b.fn_name = text
+				return
+			}
+		}
+		// could be the method name in `fn (r T) method(` where we already saw it? no.
+		return
+	}
+
+	// param list: fn_name is set and we're inside the param parens
+	if b.fn_name != '' && b.paren_depth == b.fn_sig_paren_depth + 1 {
+		b.handle_param_ident(i, tok, text)
+		return
+	}
+}
+
+fn (mut b FactBuilder) handle_receiver_ident(i int, _tok LexToken, text string) {
+	// patterns: name Type | mut name Type | name &Type | name mut Type (rare)
+	// Identify which ident is the receiver name vs type.
+	prev := b.prev_non_comment(i) or { return }
+	ptxt := b.token_text(prev)
+	// if prev is '(' or 'mut' or 'shared' keyword right after '(' => this is the receiver name
+	if prev.kind == .punct && ptxt == '(' {
+		b.fn_receiver_name = text
+		return
+	}
+	if prev.kind == .keyword && ptxt in ['mut', 'shared'] {
+		// mut name Type
+		b.fn_receiver_name = text
+		b.fn_receiver_mut = true
+		return
+	}
+	// otherwise this is likely the type name (or part of it) after receiver name
+	if b.fn_receiver_name != '' && b.fn_receiver_type == '' {
+		// could be &Type or Type
+		b.fn_receiver_type = text
+	}
+}
+
+fn (mut b FactBuilder) handle_param_ident(i int, tok LexToken, text string) {
+	// Param patterns: name Type | mut name Type | name mut Type | ...rest
+	// Also handle grouped types: a b int (a,b share type) - harder; best-effort.
+	// We treat an ident as a param name if it is in "name position":
+	// preceded by '(' or ',' or 'mut'/'shared' keyword in param list.
+	prev := b.prev_non_comment(i) or { return }
+	ptxt := b.token_text(prev)
+	is_name_pos := (prev.kind == .punct && ptxt in ['(', ','])
+		|| (prev.kind == .keyword && ptxt in ['mut', 'shared'])
+	if !is_name_pos {
+		return
+	}
+	mut mutable := false
+	if prev.kind == .keyword && ptxt == 'mut' {
+		mutable = true
+	}
+	// skip if this looks like a type-only context; but in params, name comes first.
+	// Heuristic: if next token is another identifier/keyword/[ / & it's a name+type pair => this is name.
+	// if next token is ',' or ')' and there was already a name pending without type, ambiguous. Accept as name.
+	b.fn_params << Binding{
+		name:      text
+		kind:      .parameter
+		mutable:   mutable
+		decl_line: tok.line
+		decl_col:  tok.start
+	}
+}
+
+fn (mut b FactBuilder) maybe_local_decl(i int, tok LexToken, text string) {
+	// Detect `name :=` / `mut name :=` / `name, name :=` / `mut name, mut name :=`
+	// and `for` loop vars are handled at scope-open time; here handle `:=` and `in`.
+	// Simple case: next non-comment token is ':=' or ',' followed eventually by ':='
+	if b.is_decl_name_in_assign(i) {
+		mut mutable := false
+		prev := b.prev_non_comment(i) or { LexToken{} }
+		if prev.kind == .keyword && b.token_text(prev) == 'mut' {
+			mutable = true
+		}
+		// also check for `mut` two tokens back in `a, mut b :=` form
+		if !mutable {
+			// handled by 'mut' being prev
+		}
+		b.add_binding(b.cur_scope(), Binding{
+			name:      text
+			kind:      .local
+			mutable:   mutable
+			decl_line: tok.line
+			decl_col:  tok.start
+		})
+	}
+}
+
+fn (b &FactBuilder) is_decl_name_in_assign(i int) bool {
+	// look ahead: name :=  OR name, ... :=  (lexer emits ':' and '=' as separate punct tokens)
+	next := b.next_non_comment(i) or { return false }
+	ntxt := b.token_text(next)
+	if next.kind == .punct && ntxt == ':' {
+		n2 := b.next_non_comment(b.next_non_comment_idx(i)) or { return false }
+		if n2.kind == .punct && b.token_text(n2) == '=' {
+			return b.is_decl_lhs_name(i)
+		}
+		return false
+	}
+	if next.kind == .punct && ntxt == ',' {
+		return b.is_decl_lhs_name(i) && b.comma_list_ends_with_decl_assign(i)
+	}
+	return false
+}
+
+fn (b &FactBuilder) is_decl_lhs_name(i int) bool {
+	prev := b.prev_non_comment(i) or { return true }
+	ptxt := b.token_text(prev)
+	if prev.kind == .keyword && ptxt == 'mut' {
+		// check that mut is in decl position (after start / , / for / if / guard)
+		prev2 := b.prev_non_comment(b.prev_non_comment_idx(i)) or { return true }
+		p2txt := b.token_text(prev2)
+		if prev2.kind == .punct && p2txt in ['(', ',', '{', ';'] {
+			return true
+		}
+		if prev2.line != prev.line {
+			return true
+		}
+		if prev2.kind == .keyword && p2txt in ['for', 'if', 'match'] {
+			return true
+		}
+		// `:=` lhs with mut: `mut x :=` at start of line
+		return prev2.line != b.tokens[i].line
+	}
+	if prev.kind == .punct && ptxt in [',', '{', ';', '('] {
+		// start of statement/expression list
+		// but avoid treating `foo(x, y :=` weirdly; best effort
+		return true
+	}
+	if prev.line != b.tokens[i].line {
+		// first token on a new line - could be `name :=`
+		return true
+	}
+	// after `for` keyword: `for x :=`? rare but possible
+	if prev.kind == .keyword && ptxt in ['for'] {
+		return true
+	}
+	return false
+}
+
+fn (b &FactBuilder) comma_list_ends_with_decl_assign(i int) bool {
+	// scan forward past identifiers, commas, mut keywords looking for ':='
+	mut j := i + 1
+	mut limit := 0
+	for j < b.tokens.len && limit < 40 {
+		t := b.tokens[j]
+		if t.kind == .comment {
+			j++
+			continue
+		}
+		txt := b.token_text(t)
+		if t.kind == .punct && txt == ':=' {
+			return true
+		}
+		if t.kind == .punct && txt == ',' {
+			j++
+			limit++
+			continue
+		}
+		if t.kind == .keyword && txt == 'mut' {
+			j++
+			limit++
+			continue
+		}
+		if t.kind == .identifier {
+			j++
+			limit++
+			continue
+		}
+		return false
+	}
+	return false
+}

@@ -1,0 +1,377 @@
+module main
+
+fn (mut b FactBuilder) on_punct(i int, tok LexToken, text string) {
+	match text {
+		'(' {
+			if b.in_fn_sig && !b.fn_sig_seen_paren {
+				b.fn_sig_seen_paren = true
+				b.fn_sig_paren_depth = b.paren_depth
+			}
+			b.paren_depth++
+		}
+		')' {
+			if b.paren_depth > 0 {
+				b.paren_depth--
+			}
+			// end of receiver parens: fn (mut r T) name(  -> we just closed receiver paren
+			// end of param parens: fn name(...) -> closed param list
+			if b.in_const_block && b.paren_depth == b.const_block_paren_depth {
+				b.in_const_block = false
+			}
+			if b.in_global_block && b.paren_depth == b.global_block_paren_depth {
+				b.in_global_block = false
+			}
+			if b.in_import_group && b.paren_depth == b.import_group_paren_depth {
+				b.in_import_group = false
+			}
+		}
+		'{' {
+			// fn body opens
+			if b.in_fn_sig {
+				scope_idx := b.push_scope(tok.line, b.brace_depth)
+				b.fn_body_scope = scope_idx
+				b.facts.functions << FunctionFacts{
+					name:          b.fn_name
+					receiver_type: b.fn_receiver_type
+					start_line:    b.fn_start_line
+					end_line:      tok.line
+					params:        b.fn_params.clone()
+				}
+				if b.fn_receiver_name != '' {
+					b.add_binding(scope_idx, Binding{
+						name:      b.fn_receiver_name
+						kind:      .receiver
+						mutable:   b.fn_receiver_mut
+						decl_line: b.fn_start_line
+						decl_col:  0
+					})
+				}
+				for p in b.fn_params {
+					b.add_binding(scope_idx, p)
+				}
+				b.in_fn_sig = false
+				b.fn_sig_seen_paren = false
+			} else if b.in_type_decl && b.brace_depth == b.type_decl_brace && b.type_name != '' {
+				// struct/enum body open: do not push binding scope
+				b.struct_mut_section = false
+			} else {
+				if b.should_push_block_scope(i) {
+					scope_idx := b.push_scope(tok.line, b.brace_depth)
+					b.add_control_flow_bindings(i, scope_idx)
+				}
+			}
+			b.brace_depth++
+		}
+		'}' {
+			if b.brace_depth > 0 {
+				b.brace_depth--
+			}
+			// close type decl
+			if b.in_type_decl && b.brace_depth == b.type_decl_brace && b.type_name != '' {
+				b.in_type_decl = false
+				b.type_name = ''
+				b.struct_mut_section = false
+			}
+			// close fn body scope
+			if b.fn_body_scope >= 0 && b.scope_stack.len > 1 && b.cur_scope() == b.fn_body_scope {
+				b.pop_scope(tok.line)
+				if b.facts.functions.len > 0 {
+					b.facts.functions[b.facts.functions.len - 1].end_line = tok.line
+				}
+				b.fn_body_scope = -1
+			} else {
+				// close generic block scope(s) opened at this brace depth
+				for b.scope_stack.len > 1 && b.block_scope_marks.len > 0 {
+					mark := b.block_scope_marks[b.block_scope_marks.len - 1]
+					if mark == b.brace_depth && b.cur_scope() != b.fn_body_scope {
+						b.pop_scope(tok.line)
+						continue
+					}
+					break
+				}
+			}
+		}
+		'[' {
+			b.bracket_depth++
+		}
+		']' {
+			if b.bracket_depth > 0 {
+				b.bracket_depth--
+			}
+		}
+		else {}
+	}
+}
+
+fn (b &FactBuilder) should_push_block_scope(i int) bool {
+	if b.in_type_decl && b.brace_depth == b.type_decl_brace && b.type_name != '' {
+		return false
+	}
+	if b.in_import_group {
+		return false
+	}
+	prev := b.prev_non_comment(i) or { return false }
+	ptxt := b.token_text(prev)
+	if prev.kind == .punct {
+		if ptxt == ')' || ptxt == ']' {
+			return true
+		}
+		// struct literal: name{ / map{ / = { / : { / , { / ( { / [ { => do not push
+		return false
+	}
+	if prev.kind == .keyword {
+		if ptxt in ['else', 'defer', 'unsafe', 'lock', 'rlock', 'spawn', 'go', 'asm', 'or', 'match',
+			'select', 'for', 'if', 'compiletime'] {
+			return true
+		}
+		// if true {, or true {-style: prev is a literal keyword; look back for control keyword.
+		if ptxt in ['true', 'false', 'none', 'nil'] {
+			return b.header_has_control_keyword(i)
+		}
+		return false
+	}
+	// identifier/number before '{': could be if cond { / or x in arr { or struct literal Foo{.
+	// Look back for an unmatched control-flow keyword on the header.
+	if prev.kind == .identifier || prev.kind == .number || prev.kind == .string_text || prev.kind == .rune {
+		return b.header_has_control_keyword(i)
+	}
+	return false
+}
+
+fn (b &FactBuilder) header_has_control_keyword(brace_idx int) bool {
+	mut j := brace_idx - 1
+	mut paren := 0
+	mut bracket := 0
+	for j >= 0 {
+		t := b.tokens[j]
+		txt := b.token_text(t)
+		if t.kind == .punct {
+			match txt {
+				')' {
+					paren++
+					j--
+					continue
+				}
+				'(' {
+					if paren == 0 {
+						// crossed into a call/param list - stop
+						j--
+						continue
+					}
+					paren--
+					j--
+					continue
+				}
+				']' {
+					bracket++
+					j--
+					continue
+				}
+				'[' {
+					if bracket > 0 { bracket-- }
+					j--
+					continue
+				}
+				'{', '}', ';' {
+					return false
+				}
+				else {}
+			}
+		}
+		if paren == 0 && bracket == 0 {
+			if t.kind == .keyword && txt in ['if', 'for', 'match', 'select', 'or', 'else'] {
+				return true
+			}
+			// a declaration keyword means this '{' belongs to that decl, not control flow
+			if t.kind == .keyword && txt in ['fn', 'struct', 'enum', 'interface', 'union', 'type',
+				'const', 'import', 'module', 'return'] {
+				return false
+			}
+		}
+		j--
+	}
+	return false
+}
+
+fn (mut b FactBuilder) add_control_flow_bindings(i int, scope_idx int) {
+	// Walk backward from '{' to find the controlling keyword (for/if) and parse mut bindings.
+	// Bounded scan.
+	mut j := i - 1
+	mut paren := 0
+	mut bracket := 0
+	for j >= 0 {
+		t := b.tokens[j]
+		if t.kind == .punct {
+			txt := b.token_text(t)
+			match txt {
+				')' { paren++ }
+				'(' {
+					if paren > 0 { paren-- }
+				}
+				']' { bracket++ }
+				'[' {
+					if bracket > 0 { bracket-- }
+				}
+				'{' { break } // hit previous block
+				else {}
+			}
+		}
+		if t.kind == .keyword && paren == 0 && bracket == 0 {
+			txt := b.token_text(t)
+			if txt == 'for' {
+				b.add_for_bindings(j, i, scope_idx)
+				return
+			}
+			if txt == 'if' {
+				b.add_if_guard_bindings(j, i, scope_idx)
+				return
+			}
+			if txt in ['else', 'match', 'select', 'defer', 'unsafe', 'lock', 'rlock', 'spawn',
+				'go', 'asm', 'or', 'compiletime'] {
+				return
+			}
+		}
+		j--
+	}
+}
+
+fn (mut b FactBuilder) add_for_bindings(for_idx int, brace_idx int, scope_idx int) {
+	// Patterns: for mut x in expr {, for i, mut x in expr {, for mut k, mut v in expr {, for mut i := 0; ...
+	// Scan tokens between for_idx and brace_idx.
+	mut j := for_idx + 1
+	for j < brace_idx && j < b.tokens.len {
+		t := b.tokens[j]
+		txt := b.token_text(t)
+		if t.kind == .keyword && txt == 'mut' {
+			// next identifier is a mutable loop binding
+			nj := b.next_non_comment_idx(j)
+			if nj >= 0 && nj < brace_idx {
+				nt := b.tokens[nj]
+				if nt.kind == .identifier {
+					b.add_binding(scope_idx, Binding{
+						name:      b.token_text(nt)
+						kind:      .local
+						mutable:   true
+						decl_line: nt.line
+						decl_col:  nt.start
+					})
+				}
+			}
+		}
+		// also handle `for i :=` (immutable) and `for i, j :=` 
+		if t.kind == .identifier {
+			// check for `ident :=` (c-style / range index) - add as local (immutable) only if in simple for-init
+			n := b.next_non_comment(j) or { break }
+			ntxt := b.token_text(n)
+			if n.kind == .punct && ntxt == ':=' {
+				// make sure this is a for-init decl (before ';' or 'in' or '{')
+				prev := b.prev_non_comment(j) or { t }
+				pptxt := b.token_text(prev)
+				is_decl_pos := (prev.kind == .keyword && pptxt in ['for', 'mut'])
+					|| (prev.kind == .punct && pptxt == ',')
+					|| (prev.line != t.line)
+				if is_decl_pos && pptxt != 'mut' {
+					b.add_binding(scope_idx, Binding{
+						name:      txt
+						kind:      .local
+						mutable:   false
+						decl_line: t.line
+						decl_col:  t.start
+					})
+				}
+			}
+			// `for x in arr {` or `for i, x in arr {` - immutable loop vars
+			if n.kind == .punct && ntxt in [','] {
+				// might be `for i, x in ...` - i is local
+				if b.for_header_contains_in(j, brace_idx) {
+					prev := b.prev_non_comment(j) or { t }
+					pptxt := b.token_text(prev)
+					if (prev.kind == .keyword && pptxt == 'for') || (prev.kind == .punct && pptxt == ',') || (prev.kind == .keyword && pptxt == 'mut') {
+						if pptxt != 'mut' {
+							b.add_binding(scope_idx, Binding{
+								name:      txt
+								kind:      .local
+								mutable:   false
+								decl_line: t.line
+								decl_col:  t.start
+							})
+						}
+					}
+				}
+			}
+			if n.kind == .keyword && b.token_text(n) == 'in' {
+				prev := b.prev_non_comment(j) or { t }
+				pptxt := b.token_text(prev)
+				if (prev.kind == .keyword && pptxt == 'for') || (prev.kind == .punct && pptxt == ',') {
+					b.add_binding(scope_idx, Binding{
+						name:      txt
+						kind:      .local
+						mutable:   false
+						decl_line: t.line
+						decl_col:  t.start
+					})
+				}
+			}
+		}
+		j++
+	}
+}
+
+fn (b &FactBuilder) for_header_contains_in(from_idx int, brace_idx int) bool {
+	mut j := from_idx
+	for j < brace_idx && j < b.tokens.len {
+		t := b.tokens[j]
+		if t.kind == .keyword && b.token_text(t) == 'in' {
+			return true
+		}
+		if t.kind == .punct && b.token_text(t) == ';' {
+			return false
+		}
+		j++
+	}
+	return false
+}
+
+fn (mut b FactBuilder) add_if_guard_bindings(if_idx int, brace_idx int, scope_idx int) {
+	// Pattern: if mut name := expr {  / if name := expr {
+	mut j := if_idx + 1
+	for j < brace_idx && j < b.tokens.len {
+		t := b.tokens[j]
+		txt := b.token_text(t)
+		if t.kind == .keyword && txt == 'mut' {
+			nj := b.next_non_comment_idx(j)
+			if nj >= 0 && nj < brace_idx {
+				nt := b.tokens[nj]
+				if nt.kind == .identifier {
+					n2 := b.next_non_comment(nj) or { break }
+					if n2.kind == .punct && b.token_text(n2) == ':=' {
+						b.add_binding(scope_idx, Binding{
+							name:      b.token_text(nt)
+							kind:      .local
+							mutable:   true
+							decl_line: nt.line
+							decl_col:  nt.start
+						})
+					}
+				}
+			}
+		}
+		if t.kind == .identifier {
+			n := b.next_non_comment(j) or { break }
+			if n.kind == .punct && b.token_text(n) == ':=' {
+				prev := b.prev_non_comment(j) or { t }
+				pptxt := b.token_text(prev)
+				if (prev.kind == .keyword && pptxt == 'if') || (prev.line != t.line) {
+					b.add_binding(scope_idx, Binding{
+						name:      txt
+						kind:      .local
+						mutable:   false
+						decl_line: t.line
+						decl_col:  t.start
+					})
+				}
+			}
+		}
+		j++
+	}
+}
