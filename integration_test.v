@@ -3730,3 +3730,44 @@ fn test_integration_parity_workspace_configuration_response_over_transport() {
 	assert app.inlay_hints_enabled
 	assert app.presentation_options.enum_values
 }
+
+fn test_integration_reference_code_lens_counts_type_qualifiers() {
+	mut app, project_dir := create_integration_test_env()
+	defer { cleanup_integration_test_env(app, project_dir) }
+	src := 'module main\n\nenum Kind {\n\ta\n\tb\n}\n\nstruct Game {\n\tkind Kind\n}\n\nfn Game.new() &Game {\n\treturn &Game{\n\t\tkind: Kind.a\n\t}\n}\n\nfn main() {\n\tg := Game.new()\n\tk := Kind.b\n\tprintln(g.kind == k)\n}\n'
+	path := os.join_path(project_dir, 'main.v')
+	integration_test_must_write_file(os.join_path(project_dir, 'v.mod'), "Module { name: 'game' }\n")
+	integration_test_must_write_file(path, src)
+	uri := path_to_uri(path)
+	encoded_uri := json2.encode(uri)
+	root := json2.encode(path_to_uri(project_dir))
+	output := integration_run_frames(mut app, project_dir, 'reference_lens_qualifiers', [
+		integration_parity_request(10, 'initialize', '{"rootUri":${root},"clientInfo":{"name":"Visual Studio Code"},"capabilities":{"window":{"showDocument":{"support":true}}},"initializationOptions":{"diagnostics":false}}'),
+		integration_parity_notification('textDocument/didOpen', '{"textDocument":{"uri":${encoded_uri},"languageId":"v","version":1,"text":${json2.encode(src)}}}'),
+		integration_parity_request(11, 'textDocument/codeLens', '{"textDocument":{"uri":${encoded_uri}}}'),
+	])
+	lenses := integration_parity_result[[]CodeLens](output, 11).filter(it.command == none)
+	mut frames := []string{}
+	for i, lens in lenses {
+		frames << integration_parity_request(100 + i, 'codeLens/resolve', json2.encode(lens))
+	}
+	app.captured_output.clear()
+	resolved := integration_run_frames(mut app, project_dir, 'resolve_qualifiers', frames)
+	mut titles := map[string]Command{}
+	for i, _ in lenses {
+		lens := integration_parity_result[CodeLens](resolved, 100 + i)
+		command := lens.command or { continue }
+		if command.title.contains('reference') {
+			titles['${lens.range.start.line}:${lens.range.start.char}'] = command
+		}
+	}
+	// `Kind.a`, `Kind.b` and `Game.new()` qualify a member with the type name.
+	kind := titles['2:5'] or { panic('Missing Kind lens: ${titles}') }
+	assert kind.title == '3 references'
+	assert kind.command == 'editor.action.findReferences'
+	game := titles['7:7'] or { panic('Missing Game lens: ${titles}') }
+	assert game.title == '4 references'
+	// The static method lens counts `new`, not its `Game` receiver type.
+	new_lens := titles['11:8'] or { panic('Missing Game.new lens: ${titles}') }
+	assert new_lens.title == '1 reference'
+}

@@ -746,11 +746,12 @@ fn (mut app App) presentation_code_lenses(uri string, content string) []CodeLens
 			continue
 		}
 		if options.reference_lenses {
+			range := reference_lens_range(symbol)
 			lenses << CodeLens{
-				range: symbol.selection_range
+				range: range
 				data:  json2.encode(PresentationLensData{
 					uri:      uri
-					position: symbol.selection_range.start
+					position: range.start
 					kind:     'references'
 				})
 			}
