@@ -645,10 +645,16 @@ struct DidChangeWatchedFilesClientCapabilities {
 	dynamic_registration bool @[json: 'dynamicRegistration']
 }
 
+// CodeLensWorkspaceClientCapabilities describes workspace-level CodeLens support.
+struct CodeLensWorkspaceClientCapabilities {
+	refresh_support bool @[json: 'refreshSupport']
+}
+
 // WorkspaceClientCapabilities carries the workspace section of client capabilities.
 struct WorkspaceClientCapabilities {
 	configuration            bool
 	did_change_watched_files ?DidChangeWatchedFilesClientCapabilities @[json: 'didChangeWatchedFiles']
+	code_lens                ?CodeLensWorkspaceClientCapabilities     @[json: 'codeLens']
 }
 
 // ClientCapabilities is a minimal subset of the client capabilities object from InitializeParams.

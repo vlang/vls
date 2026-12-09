@@ -1550,6 +1550,44 @@ fn test_indexed_for_request_answers_from_the_index_as_it_stands() {
 	assert app.query_workspace_symbols('alpha').len == 1, 'the untouched file keeps its entry'
 }
 
+fn test_index_refresh_requests_code_lens_refresh() {
+	root := index_test_tmpdir('code_lens_refresh')
+	defer {
+		os.rmdir_all(root) or {}
+	}
+	os.write_file(os.join_path(root, 'v.mod'), 'Module {}\n') or {
+		assert false, 'write v.mod failed: ${err}'
+		return
+	}
+	os.write_file(os.join_path(root, 'a.v'), 'module main\n\nfn alpha() {}\n') or {
+		assert false, 'write a.v failed: ${err}'
+		return
+	}
+	mut app, _ := index_request_refresh_app(root)
+	app.capture_output = true
+	app.supports_code_lens_refresh = true
+	os.write_file(os.join_path(root, 'b.v'), 'module main\n\nfn beta() {}\n') or {
+		assert false, 'write b.v failed: ${err}'
+		return
+	}
+	app.indexed_dir_walk_ms[root] = 0 // the next request sees the walk as stale
+	app.ensure_indexed_for_request([root])
+	app.stop_index_refresh()
+	app.apply_index_refresh_results()
+	refreshes := app.captured_output.filter(it.contains('"method":"workspace/codeLens/refresh"'))
+	assert refreshes.len == 1, 'one merged refresh asks for one CodeLens refresh, got ${refreshes.len}'
+	assert refreshes[0].contains('"id":'), refreshes[0]
+
+	// A client that did not advertise refreshSupport must not receive the request.
+	mut quiet, _ := index_request_refresh_app(root)
+	quiet.capture_output = true
+	quiet.indexed_dir_walk_ms[root] = 0
+	quiet.ensure_indexed_for_request([root])
+	quiet.stop_index_refresh()
+	quiet.apply_index_refresh_results()
+	assert quiet.captured_output.len == 0, quiet.captured_output.join('')
+}
+
 fn test_indexed_for_request_coalesces_a_burst_of_requests() {
 	root := index_test_tmpdir('request_burst')
 	defer {

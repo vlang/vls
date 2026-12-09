@@ -10408,6 +10408,9 @@ fn (mut app App) on_initialize(request Request) ?string {
 	if capabilities := params.capabilities {
 		if workspace := capabilities.workspace {
 			app.supports_workspace_configuration = workspace.configuration
+			if code_lens := workspace.code_lens {
+				app.supports_code_lens_refresh = code_lens.refresh_support
+			}
 		}
 		if window := capabilities.window {
 			if show_document := window.show_document {
