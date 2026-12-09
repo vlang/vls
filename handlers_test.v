@@ -16659,8 +16659,7 @@ fn test_cov_is_fn_parameter_highlight() {
 // Coverage for semantic_tokens.v.
 
 fn test_cov_semantic_token_modifiers_legend() {
-	assert semantic_token_modifiers() == ['declaration', 'constant', 'mutable', 'defaultLibrary'],
-		'modifier legend'
+	assert semantic_token_modifiers() == ['declaration', 'constant', 'mutable', 'defaultLibrary'], 'modifier legend'
 }
 
 fn test_cov_semantic_token_types_legend() {

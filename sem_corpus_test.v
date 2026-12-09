@@ -272,7 +272,7 @@ fn test_semantic_token_corpus_snapshot() {
 		for rel in changed {
 			detail << sem_first_block_difference(expected[rel], actual[rel], rel)
 		}
-		assert false, '${changed.len} corpus file(s) changed token output: ${detail.join("; ")}'
+		assert false, '${changed.len} corpus file(s) changed token output: ${detail.join('; ')}'
 	}
 }
 
