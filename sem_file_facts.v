@@ -1,0 +1,302 @@
+module main
+
+// Phase 2 (semantic-tokens refactor): local, resolution-free facts built from
+// the lexical token stream. Replaces the line-based collectors in sem_facts.v.
+// See Ferret's report §5.
+
+enum BindingKind {
+	parameter
+	receiver
+	local
+	constant
+	global
+}
+
+struct Binding {
+	name      string
+	kind      BindingKind
+	mutable   bool
+	decl_line int
+	decl_col  int
+}
+
+struct Scope {
+	parent     int // -1 for the file scope
+	start_line int
+mut:
+	end_line int
+	bindings map[string]Binding
+}
+
+enum MemberKind {
+	field
+	method
+	enum_value
+}
+
+enum TypeKind {
+	struct_
+	enum_
+	interface_
+	class_
+	alias_
+	sum_
+}
+
+struct MemberFacts {
+	name    string
+	kind    MemberKind
+	mutable bool
+	typ     string
+	line    int
+	col     int
+}
+
+struct TypeFacts {
+	name string
+	kind TypeKind
+	line int
+mut:
+	members []MemberFacts
+}
+
+struct FunctionFacts {
+	name          string
+	receiver_type string
+	start_line    int
+mut:
+	end_line int
+	params   []Binding
+}
+
+struct ImportFact {
+	module_path string
+mut:
+	names []string
+}
+
+struct FileFacts {
+mut:
+	module_name string
+	imports     map[string]ImportFact // alias -> fact
+	types       []TypeFacts
+	functions   []FunctionFacts
+	constants   map[string]Binding
+	globals     map[string]Binding
+	labels      map[string]bool
+	scopes      []Scope
+	line_scope  []int
+}
+
+fn (facts &FileFacts) scope_for_line(line int) int {
+	if line >= 0 && line < facts.line_scope.len {
+		idx := facts.line_scope[line]
+		if idx >= 0 && idx < facts.scopes.len {
+			return idx
+		}
+	}
+	if facts.scopes.len > 0 {
+		return 0
+	}
+	return -1
+}
+
+fn (facts &FileFacts) binding_at(name string, line int, col int) ?Binding {
+	if facts.scopes.len == 0 {
+		return none
+	}
+	mut cur := facts.scope_for_line(line)
+	for cur >= 0 && cur < facts.scopes.len {
+		scope := facts.scopes[cur]
+		if b := scope.bindings[name] {
+			if b.decl_line < line || (b.decl_line == line && b.decl_col <= col) {
+				return b
+			}
+		}
+		cur = facts.scopes[cur].parent
+	}
+	return none
+}
+
+fn (facts &FileFacts) binding_at_decl(name string, line int, col int) ?Binding {
+	mut cur := facts.scope_for_line(line)
+	for cur >= 0 && cur < facts.scopes.len {
+		scope := facts.scopes[cur]
+		if b := scope.bindings[name] {
+			if b.decl_line == line && b.decl_col == col {
+				return b
+			}
+		}
+		cur = facts.scopes[cur].parent
+	}
+	return none
+}
+
+fn (facts &FileFacts) is_declared_label(name string) bool {
+	return name in facts.labels
+}
+
+// ---- builder ----
+
+pub fn build_file_facts(lines []string, tokens []LexToken) FileFacts {
+	mut facts := FileFacts{
+		line_scope: []int{len: lines.len, init: 0}
+	}
+	facts.scopes << Scope{
+		parent:     -1
+		start_line: 0
+		end_line:   if lines.len == 0 { 0 } else { lines.len - 1 }
+	}
+	if tokens.len == 0 {
+		return facts
+	}
+	mut b := FactBuilder{
+		lines:  lines
+		tokens: tokens
+	}
+	b.facts = facts
+	b.scope_stack = [0]
+	b.block_scope_marks = []int{}
+	b.run()
+	b.finalize()
+	return b.facts
+}
+
+struct FactBuilder {
+	lines  []string
+	tokens []LexToken
+mut:
+	facts             FileFacts
+	scope_stack       []int
+	block_scope_marks []int // parallel to scope_stack entries > 0: brace_depth at which scope was opened
+	brace_depth       int
+	paren_depth       int
+	bracket_depth     int
+	// type decl
+	in_type_decl       bool
+	type_decl_brace    int
+	type_name          string
+	type_kind          TypeKind
+	struct_mut_section bool
+	// fn
+	in_fn_sig          bool
+	fn_sig_paren_depth int
+	fn_sig_seen_paren  bool
+	fn_name            string
+	fn_receiver_name   string
+	fn_receiver_type   string
+	fn_receiver_mut    bool
+	fn_start_line      int
+	fn_params          []Binding
+	fn_body_scope      int = -1
+	// const / global / import
+	in_const_block           bool
+	const_block_paren_depth  int
+	in_global_block          bool
+	global_block_paren_depth int
+	in_import_group          bool
+	import_group_paren_depth int
+}
+
+fn (mut b FactBuilder) cur_scope() int {
+	if b.scope_stack.len == 0 {
+		return 0
+	}
+	return b.scope_stack[b.scope_stack.len - 1]
+}
+
+fn (mut b FactBuilder) push_scope(start_line int, brace_mark int) int {
+	parent := b.cur_scope()
+	idx := b.facts.scopes.len
+	b.facts.scopes << Scope{
+		parent:     parent
+		start_line: start_line
+		end_line:   start_line
+	}
+	b.scope_stack << idx
+	b.block_scope_marks << brace_mark
+	return idx
+}
+
+fn (mut b FactBuilder) pop_scope(end_line int) {
+	if b.scope_stack.len <= 1 {
+		return
+	}
+	idx := b.scope_stack.pop()
+	b.block_scope_marks.pop()
+	if idx >= 0 && idx < b.facts.scopes.len {
+		b.facts.scopes[idx].end_line = end_line
+	}
+}
+
+fn (mut b FactBuilder) add_binding(scope_idx int, bind Binding) {
+	if scope_idx < 0 || scope_idx >= b.facts.scopes.len {
+		return
+	}
+	if bind.name == '_' || bind.name == '' {
+		return
+	}
+	if bind.name !in b.facts.scopes[scope_idx].bindings {
+		b.facts.scopes[scope_idx].bindings[bind.name] = bind
+	}
+}
+
+fn (mut b FactBuilder) token_text(tok LexToken) string {
+	if tok.line < 0 || tok.line >= b.lines.len {
+		return ''
+	}
+	line := b.lines[tok.line]
+	end := if tok.start + tok.len > line.len { line.len } else { tok.start + tok.len }
+	if tok.start < 0 || tok.start > line.len || end <= tok.start {
+		return ''
+	}
+	return line[tok.start..end]
+}
+
+fn (b &FactBuilder) prev_non_comment(i int) ?LexToken {
+	mut j := i - 1
+	for j >= 0 {
+		if b.tokens[j].kind != .comment {
+			return b.tokens[j]
+		}
+		j--
+	}
+	return none
+}
+
+fn (b &FactBuilder) next_non_comment(i int) ?LexToken {
+	mut j := i + 1
+	for j < b.tokens.len {
+		if b.tokens[j].kind != .comment {
+			return b.tokens[j]
+		}
+		j++
+	}
+	return none
+}
+
+fn (b &FactBuilder) next_non_comment_idx(i int) int {
+	mut j := i + 1
+	for j < b.tokens.len {
+		if b.tokens[j].kind != .comment {
+			return j
+		}
+		j++
+	}
+	return -1
+}
+
+fn (b &FactBuilder) prev_non_comment_idx(i int) int {
+	mut j := i - 1
+	for j >= 0 {
+		if b.tokens[j].kind != .comment {
+			return j
+		}
+		j--
+	}
+	return -1
+}
+
+fn (b &FactBuilder) is_top_level() bool {
+	return b.brace_depth == 0 && b.paren_depth == 0 && b.bracket_depth == 0
+}
