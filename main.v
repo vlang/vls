@@ -200,8 +200,9 @@ mut:
 	semantic_token_sequence             u64
 	presentation_options                PresentationOptions
 	client_name                         string
-	supports_show_document               bool
-	reference_picker_choices             map[string]map[string]Location
+	supports_show_document              bool
+	supports_code_lens_refresh          bool
+	reference_picker_choices            map[string]map[string]Location
 	supports_workspace_configuration    bool
 	configuration_request_id            string
 	configuration_dirty                 bool
@@ -1505,8 +1506,9 @@ fn (mut app App) handle_requests[T](mut reader T) {
 							code_action_provider:               true
 							execute_command_provider:           ExecuteCommandOptions{
 								commands: ['vls.runFile', 'vls.runTests', 'vls.generateTest',
-									'vls.showReferences', 'vls.pickReferences', 'vls.showImplementations',
-									'vls.showFields', 'vls.showInheritors', 'vls.showSuperinterfaces']
+									'vls.showReferences', 'vls.pickReferences',
+									'vls.showImplementations', 'vls.showFields', 'vls.showInheritors',
+									'vls.showSuperinterfaces']
 							}
 							code_lens_provider:                 CodeLensOptions{ resolve_provider: true }
 							// A paused debugger receives scoped variable lookups;
@@ -2786,6 +2788,24 @@ fn (mut app App) write_raw_notification(method string, params_json string) {
 // write_raw_request sends an arbitrary JSON-RPC request from the server to the client.
 fn (mut app App) write_raw_request(id int, method string, params_json string) {
 	app.send_framed('{"jsonrpc":"2.0","id":${id},"method":"${method}","params":${params_json}}')
+}
+
+// write_raw_request_without_params sends a request whose LSP method takes no
+// params, such as workspace/codeLens/refresh.
+fn (mut app App) write_raw_request_without_params(id int, method string) {
+	app.send_framed('{"jsonrpc":"2.0","id":${id},"method":"${method}"}')
+}
+
+// request_code_lens_refresh asks the client to re-request and re-resolve its
+// CodeLens. Reference-lens counts resolve lazily, so a lens answered before the
+// background index walk merged would keep its "Find references" fallback for
+// the session without this.
+fn (mut app App) request_code_lens_refresh() {
+	if !app.supports_code_lens_refresh {
+		return
+	}
+	app.write_raw_request_without_params(app.next_request_id, 'workspace/codeLens/refresh')
+	app.next_request_id++
 }
 
 // send_show_message pushes a window/showMessage notification to the client.

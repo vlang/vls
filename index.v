@@ -1592,8 +1592,16 @@ fn (mut app App) index_refresh_file(uri string, job IndexRefreshJob, mut result 
 // index, which is why the worker never writes the index itself.
 fn (mut app App) apply_index_refresh_results() {
 	mut scheduler := app.index_refresh or { return }
+	mut merged := false
 	for mut result in scheduler.take_results() {
 		app.merge_index_refresh(mut result)
+		merged = true
+	}
+	if merged {
+		// Lenses resolved before this walk merged read as "Find references";
+		// ask the editor to resolve them again now that the index can answer.
+		// One refresh per merged batch is enough.
+		app.request_code_lens_refresh()
 	}
 }
 
