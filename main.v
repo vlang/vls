@@ -200,8 +200,8 @@ mut:
 	semantic_token_sequence             u64
 	presentation_options                PresentationOptions
 	client_name                         string
-	supports_show_document               bool
-	reference_picker_choices             map[string]map[string]Location
+	supports_show_document              bool
+	reference_picker_choices            map[string]map[string]Location
 	supports_workspace_configuration    bool
 	configuration_request_id            string
 	configuration_dirty                 bool
@@ -953,8 +953,30 @@ fn next_incoming_index(pending []IncomingMessage) int {
 		if !method_may_ask_compiler(message.method) {
 			break
 		}
+		// A whole-file answer (hints, reference counts, hierarchies) can keep
+		// the compiler busy for seconds; what the user is doing right now
+		// goes first when both are already queued.
+		if method_is_background_check(pending[0].method)
+			&& method_is_interactive_check(message.method) {
+			return i
+		}
 	}
 	return 0
+}
+
+// method_is_interactive_check reports whether a compiler-backed request
+// answers the user's current action: typing, pointing, or navigating.
+fn method_is_interactive_check(method Method) bool {
+	return method in [.completion, .hover, .signature_help, .definition, .declaration,
+		.type_definition, .implementation, .prepare_rename, .rename, .formatting, .range_formatting]
+}
+
+// method_is_background_check reports whether a compiler-backed request can be
+// recomputed later without the user waiting on it: whole-file hints, reference
+// lists and hierarchy levels.
+fn method_is_background_check(method Method) bool {
+	return method in [.inlay_hint, .references, .document_highlight, .callhierarchy_prepare,
+		.callhierarchy_incoming, .callhierarchy_outgoing]
 }
 
 // method_may_ask_compiler reports whether a request of `method` may wait for the
@@ -1505,8 +1527,9 @@ fn (mut app App) handle_requests[T](mut reader T) {
 							code_action_provider:               true
 							execute_command_provider:           ExecuteCommandOptions{
 								commands: ['vls.runFile', 'vls.runTests', 'vls.generateTest',
-									'vls.showReferences', 'vls.pickReferences', 'vls.showImplementations',
-									'vls.showFields', 'vls.showInheritors', 'vls.showSuperinterfaces']
+									'vls.showReferences', 'vls.pickReferences',
+									'vls.showImplementations', 'vls.showFields', 'vls.showInheritors',
+									'vls.showSuperinterfaces']
 							}
 							code_lens_provider:                 CodeLensOptions{ resolve_provider: true }
 							// A paused debugger receives scoped variable lookups;
