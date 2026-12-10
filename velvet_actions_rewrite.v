@@ -145,9 +145,12 @@ fn (app &App) velvet_make_mutable_action(uri string, content string, rng LSPRang
 	name := substr_by_char_bounds(line, word_start, word_end, app.position_encoding)
 	start_byte := encoded_col_to_byte(line, word_start, app.position_encoding)
 	end_byte := encoded_col_to_byte(line, word_end, app.position_encoding)
+	// `code` has comments stripped, so its line can be shorter than `line`: a
+	// word inside `// note` has no code under it at all.
+	code_line := code[rng.start.line]
 	if !is_valid_v_identifier_name(name) || name in ['_', 'it', 'err']
-		|| code[rng.start.line][start_byte..end_byte] != name
-		|| (start_byte > 0 && code[rng.start.line][start_byte - 1] == `.`) {
+		|| end_byte > code_line.len || code_line[start_byte..end_byte] != name
+		|| (start_byte > 0 && code_line[start_byte - 1] == `.`) {
 		return none
 	}
 	mut decl_line := -1
