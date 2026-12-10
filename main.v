@@ -191,6 +191,7 @@ mut:
 	module_imports_cache                map[string]ModuleImports          // The modules each module imports (see module_imports.v)
 	builtin_calls_cache                 map[string]map[string]Detail      // V's builtin functions as completion items, per vlib/builtin folder
 	index_generation                    u64 // bumps when any indexed file changes
+	struct_field_cache                  map[string]CachedStructFields     // see struct_declared_fields
 	module_completions_cache            map[string]ModuleCompletionsCache // merged per-directory module completions
 	definition_cache                    map[string]DefinitionCache        // symbol -> declarations, per scope
 	format_cache                        map[string]FormatCacheEntry       // formatter answer by source and compiler
@@ -200,8 +201,8 @@ mut:
 	semantic_token_sequence             u64
 	presentation_options                PresentationOptions
 	client_name                         string
-	supports_show_document               bool
-	reference_picker_choices             map[string]map[string]Location
+	supports_show_document              bool
+	reference_picker_choices            map[string]map[string]Location
 	supports_workspace_configuration    bool
 	configuration_request_id            string
 	configuration_dirty                 bool
@@ -1505,8 +1506,9 @@ fn (mut app App) handle_requests[T](mut reader T) {
 							code_action_provider:               true
 							execute_command_provider:           ExecuteCommandOptions{
 								commands: ['vls.runFile', 'vls.runTests', 'vls.generateTest',
-									'vls.showReferences', 'vls.pickReferences', 'vls.showImplementations',
-									'vls.showFields', 'vls.showInheritors', 'vls.showSuperinterfaces']
+									'vls.showReferences', 'vls.pickReferences',
+									'vls.showImplementations', 'vls.showFields', 'vls.showInheritors',
+									'vls.showSuperinterfaces']
 							}
 							code_lens_provider:                 CodeLensOptions{ resolve_provider: true }
 							// A paused debugger receives scoped variable lookups;
