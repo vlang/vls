@@ -100,6 +100,12 @@ fn classify_v_tokens(lines []string, lexed []LexToken, mut state ClassifyState) 
 				// values, and method signatures declared inside a type body).
 				member := state.member_at['${t.line}:${t.start}'] or { MemberFacts{} }
 				is_member_decl := member.name != ''
+				// A token is provisional when the classifier answered it by heuristic
+				// rather than by a binding, member declaration or field/goto label. Only
+				// such tokens are offered to the resolver (section 5.2 step 4).
+				provisional := !is_field_label && !is_goto_label && !bound_ok && !is_member_decl
+					&& tok_type in [sem_tok_type, sem_tok_function, sem_tok_method, sem_tok_property,
+						sem_tok_variable]
 				if is_goto_label {
 					// A goto label declaration stays a plain `variable` with no binding
 					// annotations (it is not a struct property).
@@ -154,11 +160,12 @@ fn classify_v_tokens(lines []string, lexed []LexToken, mut state ClassifyState) 
 						mod_bits |= sem_mod_default_library
 					}
 					tokens << SemToken{
-						line:     t.line
-						start:    t.start
-						length:   t.len
-						type_idx: tok_type
-						mod_bits: mod_bits
+						line:        t.line
+						start:       t.start
+						length:      t.len
+						type_idx:    tok_type
+						mod_bits:    mod_bits
+						provisional: provisional
 					}
 				}
 			}
