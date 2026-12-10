@@ -12,6 +12,24 @@ import time
 // module files with build_index_entry (the same call the server's indexer
 // makes) and resolves the importer's tokens against them.
 
+// sem_test_p4_baseline is the pure stage 3 pipeline (lex, facts, classify,
+// module-table correct) used as the latency baseline for the phase 4 budget. It
+// is test-only, so the production build never compiles it and emits no
+// "unused function" notice.
+fn sem_test_p4_baseline(content string) []SemToken {
+	s := stage12_for(content)
+	mut r := new_resolver(build_module_table(&s.facts), s.lines)
+	return r.correct(&s.facts, s.local, s.lines)
+}
+
+// sem_test_p4_app is the app-aware phase 4 resolver used by the latency gate:
+// resolve_local over a fresh stage-1/2 pass. Test-only, mirroring the former
+// resolve_tokens_app wrapper without placing request-path code in production.
+fn sem_test_p4_app(mut app App, uri string, content string, mode string) []SemToken {
+	s := stage12_for(content)
+	return resolve_local(mut app, uri, content, mode, &s)
+}
+
 fn sem_tok_p4_dir_for(label string) string {
 	return os.join_path(os.temp_dir(), 'vls_p4_${os.getpid()}_${label}')
 }
@@ -127,7 +145,7 @@ fn test_semantic_tokens_p4_imported_module_symbols() {
 		os.rmdir_all(root) or {}
 	}
 	content := sem_tok_p4_main
-	tokens := resolve_tokens_app(mut f.app, f.main_uri, content, 'full')
+	tokens := sem_test_p4_app(mut f.app, f.main_uri, content, 'full')
 	mut by_word := map[string][]SemToken{}
 	for t in tokens {
 		w := sem_tok_p4_word(t, content)
@@ -167,7 +185,7 @@ fn test_semantic_tokens_p4_field_mutability_across_files() {
 		os.rmdir_all(root) or {}
 	}
 	content := sem_tok_p4_main
-	tokens := resolve_tokens_app(mut f.app, f.main_uri, content, 'full')
+	tokens := sem_test_p4_app(mut f.app, f.main_uri, content, 'full')
 	mut found_mutable_x := false
 	mut found_x := false
 	for t in tokens {
@@ -193,7 +211,7 @@ fn test_semantic_tokens_p4_sibling_graph_coercion() {
 	// them through the `geom as g` alias. Proving `rt.area()` resolves as a
 	// method means the sibling file's type graph is visible cross-module.
 	content := sem_tok_p4_main
-	tokens := resolve_tokens_app(mut f.app, f.main_uri, content, 'full')
+	tokens := sem_test_p4_app(mut f.app, f.main_uri, content, 'full')
 	mut by_word := map[string][]SemToken{}
 	for t in tokens {
 		w := sem_tok_p4_word(t, content)
@@ -224,10 +242,11 @@ fn sem_tok_p4_median_ms(elapsed []i64) f64 {
 }
 
 // test_semantic_tokens_p4_latency_budget measures warm per-request time for the
-// pure baseline (`resolve_file_tokens`) and the app-aware resolver
-// (`resolve_tokens_app`) over the same importer source, and asserts the resolver
-// keeps the Phase 4 p50 within budget. It prints the figures so the gate's
-// "latency measured + reported" requirement is met from a committed test.
+// pure baseline (`sem_test_p4_baseline`) and the app-aware resolver
+// (`sem_test_p4_app`) over the same importer source, and asserts
+// the resolver keeps the Phase 4 p50 within budget. It prints the figures so
+// the gate's "latency measured + reported" requirement is met from a committed
+// test.
 fn test_semantic_tokens_p4_latency_budget() {
 	root := sem_tok_p4_dir_for('latency')
 	f := sem_tok_p4_new(root)
@@ -237,22 +256,22 @@ fn test_semantic_tokens_p4_latency_budget() {
 	content := sem_tok_p4_main
 	runs := 40
 	// Warm both paths once so the first-request cache/warm-up cost is excluded.
-	_ := resolve_file_tokens(content)
-	_ = resolve_tokens_app(mut f.app, f.main_uri, content, 'full')
+	_ := sem_test_p4_baseline(content)
+	_ = sem_test_p4_app(mut f.app, f.main_uri, content, 'full')
 	mut baseline_us := []i64{}
 	mut app_us := []i64{}
 	for _ in 0 .. runs {
 		sw := time.new_stopwatch()
-		_ = resolve_file_tokens(content)
+		_ = sem_test_p4_baseline(content)
 		baseline_us << sw.elapsed().microseconds()
 
 		sw2 := time.new_stopwatch()
-		_ = resolve_tokens_app(mut f.app, f.main_uri, content, 'full')
+		_ = sem_test_p4_app(mut f.app, f.main_uri, content, 'full')
 		app_us << sw2.elapsed().microseconds()
 	}
 	p50_base := sem_tok_p4_median_ms(baseline_us)
 	p50_app := sem_tok_p4_median_ms(app_us)
 	println('semantic-tokens phase 4 latency: pure p50=${p50_base:.2} ms, ' +
 		'app-aware p50=${p50_app:.2} ms (budget ≤ 2 ms)')
-	assert p50_app <= 2.0, 'resolve_tokens_app p50 ${p50_app:.2} ms exceeds the 2 ms budget'
+	assert p50_app <= 2.0, 'resolve app p50 ${p50_app:.2} ms exceeds the 2 ms budget'
 }

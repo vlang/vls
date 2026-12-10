@@ -194,24 +194,6 @@ fn receiver_type_of(facts &FileFacts, receiver string, line int) string {
 	return ''
 }
 
-// resolve_file_tokens is the stage 3 pipeline: lex, build facts, classify, then
-// correct only the provisional tokens from the file's own module table. It is
-// the request-path entry point used by the handlers; `tokenize_v_source` stays
-// the resolution-free facade so resolution never runs on the corpus baseline.
-fn resolve_file_tokens(content string) []SemToken {
-	lines := content.split_into_lines()
-	lexed, _ := lex_v_source(content)
-	mut import_aliases := map[string]bool{}
-	for alias, _ in parse_import_aliases(content) {
-		import_aliases[alias] = true
-	}
-	facts := build_file_facts(lines, lexed)
-	mut state := build_classify_state(facts, import_aliases, facts.labels)
-	tokens := classify_v_tokens(lines, lexed, mut state)
-	mut r := new_resolver(build_module_table(&facts), lines)
-	return r.correct(&facts, tokens, lines)
-}
-
 // correct walks the classified tokens and upgrades provisional ones from the
 // module table. Non-provisional tokens pass through untouched.
 fn (mut r SemResolver) correct(facts &FileFacts, tokens []SemToken, lines []string) []SemToken {
@@ -266,8 +248,8 @@ fn (mut r SemResolver) correct(facts &FileFacts, tokens []SemToken, lines []stri
 // symbols (`alias.name`) and receiver types the index can type (via
 // `expression_type`), including field mutability. It never forces a compiler:
 // an answer the index does not hold (use_compiler) is left to the heuristic.
-// The pure `resolve_file_tokens` above is unchanged, so the corpus baseline and
-// the no-IO resolve path still hold.
+// The pure phase 3 pipeline is unchanged, so the corpus baseline and the no-IO
+// resolve path still hold.
 
 // AppResolveCtx is the server-state a resolution pass may read. It is built
 // from the in-memory index and already-open files only, so building it does not
@@ -459,14 +441,6 @@ fn resolve_local(mut app App, uri string, content string, mode string, s &StageL
 	mut ctx := build_app_resolve_ctx(mut app, uri, parse_import_aliases(content))
 	mut r := new_resolver(build_module_table(&s.facts), s.lines)
 	return r.correct_app(mut app, uri, content, &ctx, &s.facts, s.local, s.lines)
-}
-
-// resolve_tokens_app is the phase 4 request-path pipeline: lex, build facts,
-// classify, then correct provisional tokens using the file's own module table
-// plus imported-module and index answers. Mode 'none' yields nothing.
-fn resolve_tokens_app(mut app App, uri string, content string, mode string) []SemToken {
-	s := stage12_for(content)
-	return resolve_local(mut app, uri, content, mode, &s)
 }
 
 // correct_app mirrors correct but additionally types receivers with
