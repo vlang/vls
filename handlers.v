@@ -5061,13 +5061,19 @@ fn parse_module_member_completions_from_lines(lines []string, conditional_lines 
 				in_global_block = false
 				continue
 			}
-			if global_expression_depth == 0 && !public_only {
-				name := first_word(trimmed)
-				if is_valid_v_identifier_name(name) {
-					items << Detail{
-						kind:   6 // CompletionItemKind.Variable
-						label:  name
-						detail: '__global'
+			if global_expression_depth == 0 {
+				mut gname := first_word(trimmed)
+				global_is_pub := gname == 'pub'
+				if global_is_pub {
+					gname = first_word((trimmed[3..]).trim_space())
+				}
+				if !public_only || global_is_pub {
+					if is_valid_v_identifier_name(gname) {
+						items << Detail{
+							kind:   6 // CompletionItemKind.Variable
+							label:  gname
+							detail: '__global'
+						}
 					}
 				}
 			}

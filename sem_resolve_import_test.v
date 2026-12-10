@@ -1,0 +1,258 @@
+module main
+
+import os
+import time
+
+// Phase 4 three-file fixture: an imported module spread across three source
+// files (two in the imported module plus the importer), proving that the
+// app-aware resolver resolves a type, function, const, `pub __global` and a
+// `pub mut:` field across module boundaries without ever running a compiler.
+//
+// The resolver reads only the in-memory index, so the fixture indexes the two
+// module files with build_index_entry (the same call the server's indexer
+// makes) and resolves the importer's tokens against them.
+
+fn sem_tok_p4_dir_for(label string) string {
+	return os.join_path(os.temp_dir(), 'vls_p4_${os.getpid()}_${label}')
+}
+
+const sem_tok_p4_geom = 'module geom
+
+pub struct Point {
+pub mut:
+	x int
+	y int
+}
+
+pub const magic = 42
+
+__global (
+	pub counter int
+)
+
+pub fn make(x int, y int) Point {
+	return Point{x, y}
+}
+
+pub fn (p &Point) area() int {
+	return p.x * p.y
+}
+'
+
+const sem_tok_p4_sibling = 'module geom
+
+pub struct Rect {
+pub mut:
+	width  int
+	height int
+}
+
+pub fn (r &Rect) area() int {
+	return r.width * r.height
+}
+
+pub fn describe(p Point) int {
+	return p.x
+}
+'
+
+const sem_tok_p4_main = 'module main
+
+import geom as g
+
+fn main() {
+	p := g.make(3, 4)
+	d := g.describe(p)
+	q := g.Point{x: p.x, y: p.y}
+	z := q.x
+	rt := g.Rect{width: 2, height: 3}
+	zz := rt.area()
+	g.counter++
+	println(g.magic)
+}
+'
+
+// sem_tok_p4_index writes a v.mod project, indexes the two `geom` module files
+// and returns (main_uri). The module files live under `root/geom/` so the
+// import `geom` resolves to them; they are indexed into the in-memory index,
+// which is all the resolver consults.
+struct SemTokP4Fixture {
+mut:
+	app      &App
+	root     string
+	main_uri string
+}
+
+fn sem_tok_p4_new(root string) SemTokP4Fixture {
+	mut f := SemTokP4Fixture{
+		app:  &App{
+			text:       ''
+			open_files: map[string]string{}
+		}
+		root: root
+	}
+	os.mkdir_all(root) or { panic('mkdir root: ${err}') }
+	os.write_file(os.join_path(root, 'v.mod'), "Module { name: 'semtok_p4' }\n") or {
+		panic('write v.mod: ${err}')
+	}
+	geom_dir := os.join_path(root, 'geom')
+	os.mkdir_all(geom_dir) or { panic('mkdir geom: ${err}') }
+	geom_uri := path_to_uri(os.join_path(geom_dir, 'geom.v'))
+	sibling_uri := path_to_uri(os.join_path(geom_dir, 'sibling.v'))
+	f.main_uri = path_to_uri(os.join_path(root, 'main.v'))
+	f.app.symbol_index[geom_uri] = build_index_entry(sem_tok_p4_geom, f.app.position_encoding,
+		sem_tok_p4_geom.hash())
+	f.app.symbol_index[sibling_uri] = build_index_entry(sem_tok_p4_sibling, f.app.position_encoding,
+		sem_tok_p4_sibling.hash())
+	return f
+}
+
+fn sem_tok_p4_word(t SemToken, content string) string {
+	lines := content.split_into_lines()
+	if t.line < 0 || t.line >= lines.len {
+		return ''
+	}
+	line := lines[t.line]
+	end := t.start + t.length
+	if end > line.len {
+		return ''
+	}
+	return line[t.start..end]
+}
+
+fn test_semantic_tokens_p4_imported_module_symbols() {
+	root := sem_tok_p4_dir_for('imports')
+	f := sem_tok_p4_new(root)
+	defer {
+		os.rmdir_all(root) or {}
+	}
+	content := sem_tok_p4_main
+	tokens := resolve_tokens_app(mut f.app, f.main_uri, content, 'full')
+	mut by_word := map[string][]SemToken{}
+	for t in tokens {
+		w := sem_tok_p4_word(t, content)
+		if w != '' {
+			by_word[w] << t
+		}
+	}
+	// Imported function call.
+	assert by_word['make'][0].type_idx == sem_tok_function, 'imported fn make'
+	// Imported const: demoted to a variable carrying the constant modifier.
+	m := by_word['magic'][0]
+	assert m.mod_bits & sem_mod_constant != 0, 'imported const magic carries constant'
+	assert m.type_idx == sem_tok_variable, 'imported const magic is a variable'
+	// Imported pub __global: mutable.
+	c := by_word['counter'][0]
+	assert c.mod_bits & sem_mod_mutable != 0, 'pub __global counter is mutable'
+	assert c.type_idx == sem_tok_variable
+	// Imported type reference (the `Point` in `g.Point{...}`).
+	assert by_word['Point'][0].type_idx == sem_tok_type, 'imported type Point'
+	// `describe` lives in the imported module's *sibling* file (sibling.v);
+	// proving it resolves means module members are merged across files.
+	assert by_word['describe'][0].type_idx == sem_tok_function, 'sibling-file fn describe resolves'
+	// A field of the imported type is a mutable property across files.
+	mut found_mut_x := false
+	for t in by_word['x'] {
+		if t.mod_bits & sem_mod_mutable != 0 {
+			found_mut_x = true
+		}
+	}
+	assert found_mut_x, 'imported Point.x is a mutable field'
+}
+
+fn test_semantic_tokens_p4_field_mutability_across_files() {
+	root := sem_tok_p4_dir_for('fieldmut')
+	f := sem_tok_p4_new(root)
+	defer {
+		os.rmdir_all(root) or {}
+	}
+	content := sem_tok_p4_main
+	tokens := resolve_tokens_app(mut f.app, f.main_uri, content, 'full')
+	mut found_mutable_x := false
+	mut found_x := false
+	for t in tokens {
+		if sem_tok_p4_word(t, content) != 'x' {
+			continue
+		}
+		found_x = true
+		if t.mod_bits & sem_mod_mutable != 0 {
+			found_mutable_x = true
+		}
+	}
+	assert found_x, 'p.x / q field token exists in main.v'
+	assert found_mutable_x, 'a field of imported Point resolves as mutable pub-mut'
+}
+
+fn test_semantic_tokens_p4_sibling_graph_coercion() {
+	root := sem_tok_p4_dir_for('sibling')
+	f := sem_tok_p4_new(root)
+	defer {
+		os.rmdir_all(root) or {}
+	}
+	// `Rect` and its `area` method live in sibling.v; the importer (main) names
+	// them through the `geom as g` alias. Proving `rt.area()` resolves as a
+	// method means the sibling file's type graph is visible cross-module.
+	content := sem_tok_p4_main
+	tokens := resolve_tokens_app(mut f.app, f.main_uri, content, 'full')
+	mut by_word := map[string][]SemToken{}
+	for t in tokens {
+		w := sem_tok_p4_word(t, content)
+		if w != '' {
+			by_word[w] << t
+		}
+	}
+	assert by_word['Rect'][0].type_idx == sem_tok_type, 'sibling-file type Rect resolves'
+	mut found_method_area := false
+	for t in by_word['area'] {
+		if t.type_idx == sem_tok_method {
+			found_method_area = true
+		}
+	}
+	assert found_method_area, 'sibling-file method area resolves on a Rect receiver'
+}
+
+// sem_tok_p4_median_ms returns the median of `elapsed` (microseconds) as
+// milliseconds, used to judge the per-request latency budget (target p50 ≤ 2 ms,
+// baseline ~0.2 ms; see the semantic-tokens architecture report §8/§9).
+fn sem_tok_p4_median_ms(elapsed []i64) f64 {
+	if elapsed.len == 0 {
+		return 0.0
+	}
+	mut sorted := elapsed.clone()
+	sorted.sort()
+	return f64(sorted[sorted.len / 2]) / 1000.0
+}
+
+// test_semantic_tokens_p4_latency_budget measures warm per-request time for the
+// pure baseline (`resolve_file_tokens`) and the app-aware resolver
+// (`resolve_tokens_app`) over the same importer source, and asserts the resolver
+// keeps the Phase 4 p50 within budget. It prints the figures so the gate's
+// "latency measured + reported" requirement is met from a committed test.
+fn test_semantic_tokens_p4_latency_budget() {
+	root := sem_tok_p4_dir_for('latency')
+	f := sem_tok_p4_new(root)
+	defer {
+		os.rmdir_all(root) or {}
+	}
+	content := sem_tok_p4_main
+	runs := 40
+	// Warm both paths once so the first-request cache/warm-up cost is excluded.
+	_ := resolve_file_tokens(content)
+	_ = resolve_tokens_app(mut f.app, f.main_uri, content, 'full')
+	mut baseline_us := []i64{}
+	mut app_us := []i64{}
+	for _ in 0 .. runs {
+		sw := time.new_stopwatch()
+		_ = resolve_file_tokens(content)
+		baseline_us << sw.elapsed().microseconds()
+
+		sw2 := time.new_stopwatch()
+		_ = resolve_tokens_app(mut f.app, f.main_uri, content, 'full')
+		app_us << sw2.elapsed().microseconds()
+	}
+	p50_base := sem_tok_p4_median_ms(baseline_us)
+	p50_app := sem_tok_p4_median_ms(app_us)
+	println('semantic-tokens phase 4 latency: pure p50=${p50_base:.2} ms, ' +
+		'app-aware p50=${p50_app:.2} ms (budget ≤ 2 ms)')
+	assert p50_app <= 2.0, 'resolve_tokens_app p50 ${p50_app:.2} ms exceeds the 2 ms budget'
+}

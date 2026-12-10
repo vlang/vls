@@ -28,6 +28,11 @@ struct IndexEntry {
 	has_conditional_module_completions bool
 	has_conditional_public_completions bool
 	conditional_lines                  []CompileTimeCondition // declarations guarded by $if/$else or @[if]
+	// member_mutability records which struct fields are declared under a `mut:`
+	// / `pub mut:` section, keyed by "Type.field". It is in-memory only (never
+	// serialized) and lets the semantics resolver apply the mutable modifier to
+	// a field access without re-scanning the declaring source on each request.
+	member_mutability map[string]bool
 }
 
 fn (entry IndexEntry) condition_at(line int) CompileTimeCondition {
@@ -73,7 +78,44 @@ fn build_index_entry(content string, enc PositionEncoding, fingerprint int) Inde
 		has_conditional_module_completions: module_completion_index.has_conditional
 		has_conditional_public_completions: public_module_completion_index.has_conditional
 		conditional_lines:                  conditional_lines
+		member_mutability:                  build_member_mutability(lines, doc_syms)
 	}
+}
+
+// build_member_mutability reports which struct fields are declared under a `mut:`
+// / `pub mut:` section, keyed by "Type.field", by scanning each struct symbol's
+// fields and the access-label sections preceding them (the same scan
+// struct_field_is_public uses). The last access label before a field decides.
+fn build_member_mutability(lines []string, doc_syms []DocumentSymbol) map[string]bool {
+	mut out := map[string]bool{}
+	for sym in doc_syms {
+		if sym.kind != sym_kind_struct {
+			continue
+		}
+		struct_name := normalize_receiver_type(sym.name)
+		if struct_name == '' {
+			continue
+		}
+		for field in sym.children {
+			if field.kind != sym_kind_field {
+				continue
+			}
+			mut is_mutable := false
+			for line_idx in sym.range.start.line + 1 .. field.range.start.line + 1 {
+				if line_idx < 0 || line_idx >= lines.len {
+					continue
+				}
+				label := lines[line_idx].trim_space()
+				if label == 'mut:' || label == 'pub mut:' {
+					is_mutable = true
+				} else if label == 'pub:' || label == 'private:' || label == '__global:' {
+					is_mutable = false
+				}
+			}
+			out['${struct_name}.${field.name}'] = is_mutable
+		}
+	}
+	return out
 }
 
 // A file without a module declaration belongs to main.
