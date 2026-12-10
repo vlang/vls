@@ -165,3 +165,39 @@ fn test_build_file_facts_multiline_fn_signature() {
 	assert ab.kind == .parameter
 	assert ab.mutable
 }
+
+fn test_declaration_modifier_on_decl_and_use_sites() {
+	// `declaration` is emitted on declaration-site tokens (type name, fn/method
+	// name, receiver, params, struct fields, const/global names, enum members)
+	// but never on reference/use sites or struct-literal field keys.
+	content := 'struct Counter {\n\tcount int\n}\n\nconst limit = 10\n\n' +
+		'fn (mut app Counter) bump(mut n int) int {\n\treturn n + app.count + limit\n}\n\n' +
+		'fn main() {\n\tc := Counter{count: 5}\n\t_ := c.bump(1)\n\t_ := c.count\n}\n'
+	lines := content.split_into_lines()
+	tok := fn [lines] (t []SemToken, ln int, txt string) []SemToken {
+		return t.filter(it.line == ln && lines[it.line][it.start..it.start + it.length] == txt)
+	}
+	// Type name declaration carries `declaration`.
+	type_decl := tok(tokenize_v_source(content), 0, 'Counter')
+	assert type_decl.len == 1 && type_decl[0].mod_bits & sem_mod_declaration != 0, 'type declaration carries declaration'
+	// Struct field declaration carries `declaration`.
+	field_decl := tok(tokenize_v_source(content), 1, 'count')
+	assert field_decl.len == 1 && field_decl[0].mod_bits & sem_mod_declaration != 0, 'field declaration carries declaration'
+	// Const declaration carries `declaration`.
+	const_decl := tok(tokenize_v_source(content), 4, 'limit')
+	assert const_decl.len == 1 && const_decl[0].mod_bits & sem_mod_declaration != 0, 'const declaration carries declaration'
+	// Receiver declaration carries `declaration`.
+	recv_decl := tok(tokenize_v_source(content), 6, 'app')
+	assert recv_decl.len == 1 && recv_decl[0].mod_bits & sem_mod_declaration != 0, 'receiver declaration carries declaration'
+	// Parameter declaration carries `declaration`.
+	param_decl := tok(tokenize_v_source(content), 6, 'n')
+	assert param_decl.len == 1 && param_decl[0].mod_bits & sem_mod_declaration != 0, 'parameter declaration carries declaration'
+	// The struct-literal field key at the use site must NOT carry declaration.
+	field_key := tok(tokenize_v_source(content), 11, 'count')
+	key := field_key.filter(it.type_idx == sem_tok_property)
+	assert key.len == 1 && key[0].mod_bits & sem_mod_declaration == 0, 'struct-literal field key carries no declaration'
+	// A reference/use site of `limit` (line 7 body) must NOT carry declaration.
+	limit_use := tok(tokenize_v_source(content), 7, 'limit')
+	use := limit_use.filter(it.mod_bits & sem_mod_constant != 0)
+	assert use.len == 1 && use[0].mod_bits & sem_mod_declaration == 0, 'const use site carries no declaration'
+}

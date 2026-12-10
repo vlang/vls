@@ -10549,14 +10549,14 @@ fn test_semantic_tokens_mutable_modifier_on_mut_struct_fields() {
 	// Declaration of a field under `mut:` carries the mutable modifier.
 	count_decl := tokens.filter(it.line == 2 && it.type_idx == sem_tok_variable
 		&& lines[2][it.start..it.start + it.length] == 'count')
-	assert count_decl.len == 1 && count_decl[0].mod_bits == sem_mod_mutable
+	assert count_decl.len == 1 && count_decl[0].mod_bits == (sem_mod_mutable | sem_mod_declaration)
 	name_decl := tokens.filter(it.line == 3 && it.type_idx == sem_tok_variable
 		&& lines[3][it.start..it.start + it.length] == 'name')
-	assert name_decl.len == 1 && name_decl[0].mod_bits == sem_mod_mutable
+	assert name_decl.len == 1 && name_decl[0].mod_bits == (sem_mod_mutable | sem_mod_declaration)
 	// A field under the default (immutable) section gets no modifier.
 	pub_decl := tokens.filter(it.line == 5 && it.type_idx == sem_tok_variable
 		&& lines[5][it.start..it.start + it.length] == 'pub_count')
-	assert pub_decl.len == 1 && pub_decl[0].mod_bits == 0
+	assert pub_decl.len == 1 && pub_decl[0].mod_bits == sem_mod_declaration
 }
 
 fn test_semantic_tokens_struct_init_fields_do_not_inherit_variable_mutability() {
@@ -10836,10 +10836,10 @@ fn test_semantic_tokens_parameter_and_receiver_parameter_types() {
 	// fn foo: immutable param `a` and mut param `b` on the declaration line.
 	a_decl := tokens.filter(it.line == 0 && it.type_idx == sem_tok_parameter
 		&& lines[0][it.start..it.start + it.length] == 'a')
-	assert a_decl.len == 1 && a_decl[0].mod_bits == 0, 'immutable param, no modifier'
+	assert a_decl.len == 1 && a_decl[0].mod_bits == sem_mod_declaration, 'immutable param, declaration only'
 	b_decl := tokens.filter(it.line == 0 && it.type_idx == sem_tok_parameter
 		&& lines[0][it.start..it.start + it.length] == 'b')
-	assert b_decl.len == 1 && b_decl[0].mod_bits == sem_mod_mutable, 'mut param is mutable'
+	assert b_decl.len == 1 && b_decl[0].mod_bits == (sem_mod_mutable | sem_mod_declaration), 'mut param is mutable and declared'
 	// Body use of the mut param keeps the parameter type and modifier.
 	b_use := tokens.filter(it.line == 1 && it.type_idx == sem_tok_parameter
 		&& lines[1][it.start..it.start + it.length] == 'b')
@@ -10847,10 +10847,10 @@ fn test_semantic_tokens_parameter_and_receiver_parameter_types() {
 	// Receiver is its own type, distinct from ordinary parameters, and stays mutable.
 	app_recv := tokens.filter(it.line == 4 && it.type_idx == sem_tok_receiver_parameter
 		&& lines[4][it.start..it.start + it.length] == 'app')
-	assert app_recv.len == 1 && app_recv[0].mod_bits == sem_mod_mutable, 'mut receiver is mutable'
+	assert app_recv.len == 1 && app_recv[0].mod_bits == (sem_mod_mutable | sem_mod_declaration), 'mut receiver is mutable and declared'
 	ctx_decl := tokens.filter(it.line == 4 && it.type_idx == sem_tok_parameter
 		&& lines[4][it.start..it.start + it.length] == 'ctx')
-	assert ctx_decl.len == 1 && ctx_decl[0].mod_bits == 0, 'ordinary method param'
+	assert ctx_decl.len == 1 && ctx_decl[0].mod_bits == sem_mod_declaration, 'ordinary method param is declared'
 	// Receiver and parameter uses in the body keep their dedicated types.
 	app_use := tokens.filter(it.line == 5 && it.type_idx == sem_tok_receiver_parameter
 		&& lines[5][it.start..it.start + it.length] == 'app')
@@ -10878,7 +10878,7 @@ fn test_semantic_tokens_operator_overload_receiver() {
 	// The immutable `+` receiver (line 8) is a receiver, not a mutable parameter.
 	plus_recv := recv(tokens, 8)
 	assert plus_recv.len == 1 && lines[8][plus_recv[0].start..plus_recv[0].start + plus_recv[0].length] == 'a', '`+` overload left operand is a receiverParameter'
-	assert plus_recv[0].mod_bits == 0, 'immutable operator receiver is not mutable despite global `mut a`'
+	assert plus_recv[0].mod_bits == sem_mod_declaration, 'immutable operator receiver is declared and not mutable despite global `mut a`'
 	// Its body usage stays an unmodified receiver.
 	plus_use := tokens.filter(it.line == 9 && it.type_idx == sem_tok_receiver_parameter
 		&& lines[9][it.start..it.start + it.length] == 'a')
@@ -10886,11 +10886,11 @@ fn test_semantic_tokens_operator_overload_receiver() {
 	// The `==` (line 11) immutable receiver is likewise a clean receiverParameter.
 	eq_recv := recv(tokens, 11)
 	assert eq_recv.len == 1 && lines[11][eq_recv[0].start..eq_recv[0].start + eq_recv[0].length] == 'a', '`==` overload left operand is a receiverParameter'
-	assert eq_recv[0].mod_bits == 0, '`==` immutable receiver has no mutable modifier'
+	assert eq_recv[0].mod_bits == sem_mod_declaration, '`==` immutable receiver is declared and has no mutable modifier'
 	// A `mut` operator receiver (line 14) is a mutable receiverParameter.
 	mut_recv := recv(tokens, 14)
 	assert mut_recv.len == 1 && lines[14][mut_recv[0].start..mut_recv[0].start + mut_recv[0].length] == 'v', '`+=` overload mut receiver is a receiverParameter'
-	assert mut_recv[0].mod_bits == sem_mod_mutable, 'mut operator receiver is mutable'
+	assert mut_recv[0].mod_bits == (sem_mod_mutable | sem_mod_declaration), 'mut operator receiver is mutable and declared'
 }
 
 fn test_semantic_tokens_generic_functions_methods_and_calls() {

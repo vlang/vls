@@ -22,6 +22,7 @@ const sem_tok_macro = 10
 const sem_tok_parameter = 11
 const sem_tok_receiver_parameter = 12
 const sem_tok_attribute = 13
+const sem_mod_declaration = 1 << 0
 const sem_mod_constant = 1 << 1
 const sem_mod_mutable = 1 << 2
 const sem_mod_default_library = 1 << 3
@@ -158,6 +159,14 @@ fn classify_v_tokens(lines []string, lexed []LexToken, mut state ClassifyState) 
 						&& ((tok_type == sem_tok_type && word in v_builtin_types)
 							|| (tok_type == sem_tok_function && word in v_builtins)) {
 						mod_bits |= sem_mod_default_library
+					}
+					// `declaration` marks a declaration site: fn/method name at its
+					// signature, receiver/parameter names, struct fields, enum members,
+					// const/global names and type names. The facts builder records each
+					// such position (and no reference/use site, nor a struct-literal
+					// field key), so a token at one of those positions carries it.
+					if state.facts.is_decl_position(t.line, t.start) {
+						mod_bits |= sem_mod_declaration
 					}
 					tokens << SemToken{
 						line:        t.line
