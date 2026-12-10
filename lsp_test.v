@@ -1961,6 +1961,22 @@ fn test_a_request_that_asks_no_compiler_goes_before_one_that_may() {
 	}, tokens]) == 0
 }
 
+fn test_an_interactive_request_goes_before_a_queued_background_check() {
+	// While a whole-file check (hints, references, hierarchy) waits on the
+	// compiler, what the user is doing right now goes first.
+	assert next_incoming_index([incoming(.inlay_hint, true), incoming(.completion,
+		true)]) == 1
+	assert next_incoming_index([incoming(.inlay_hint, true), incoming(.references, true),
+		incoming(.hover, true)]) == 2
+	assert next_incoming_index([incoming(.references, true), incoming(.definition, true)]) == 1
+	// Two background checks, or an interactive one first, keep their order.
+	assert next_incoming_index([incoming(.inlay_hint, true), incoming(.references, true)]) == 0
+	assert next_incoming_index([incoming(.completion, true), incoming(.inlay_hint, true)]) == 0
+	// Nothing moves past a notification that can change what it asks about.
+	assert next_incoming_index([incoming(.inlay_hint, true), incoming(.did_change, false),
+		incoming(.completion, true)]) == 0
+}
+
 fn test_position_to_json_encodes_line_and_character() {
 	assert position_to_json(Position{
 		line: 1
