@@ -456,12 +456,19 @@ fn presentation_field_entries(masked string, start int, end int) []PresentationF
 fn (mut app App) presentation_struct_hints(uri string, content string) []InlayHint {
 	masked := masked_v_code(content)
 	mut hints := []InlayHint{}
+	// Resolving a type walks and sorts the whole symbol index, and one file
+	// repeats the same few literal types: resolve each type once per request.
+	mut fields_cache := map[string][]StructDeclaredField{}
 	for i, c in masked {
 		if c != `{` {
 			continue
 		}
 		span := span_for_brace(masked, i) or { continue }
-		fields := app.struct_declared_fields(uri, content, span.type_name)
+		fields := fields_cache[span.type_name] or {
+			resolved := app.struct_declared_fields(uri, content, span.type_name)
+			fields_cache[span.type_name] = resolved
+			resolved
+		}
 		if fields.len == 0 {
 			continue
 		}
