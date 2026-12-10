@@ -225,6 +225,109 @@ fn test_malformed_positions_on_unknown_uri_degrade_gracefully() {
 	assert resp.result == ResponseResult('null'), 'unknown uri answered hover'
 }
 
+// Every code-action builder reads the client's selection range before it
+// decides anything. A range that is negative, past EOF, on the empty last line
+// after a trailing newline, or beyond a line's length must be refused, never
+// slice a line: the velvet make-mutable action used to panic on exactly that
+// (substr out of bounds) and kill the server.
+fn malformed_probe_code_actions(mut app App, uri string, source string, ranges []LSPRange) {
+	app.open_files[uri] = source
+	for rng in ranges {
+		if _ := app.build_fill_struct_literal_action(uri, source, rng) {}
+		if _ := app.build_extract_variable_action(uri, source, rng) {}
+		if _ := app.build_inline_variable_action(uri, source, rng) {}
+		if _ := app.build_extract_function_action(uri, source, rng) {}
+		if _ := app.build_extract_to_file_action(uri, source, rng) {}
+		if _ := app.build_add_import_action(uri, source, rng) {}
+		if _ := app.build_implement_members_action(uri, source, rng) {}
+		if _ := app.build_ssr_action(uri, source, rng, '') {}
+		_ := app.build_untested_test_actions(uri, uri_to_path(uri), rng)
+		_ := app.build_velvet_parity_actions(uri, source, rng, [])
+		_ := app.build_unused_import_actions(uri, source, rng, [], [])
+		_ := app.ssr_rule_at_selection(uri, rng)
+	}
+}
+
+fn test_malformed_ranges_through_code_actions_degrade_gracefully() {
+	previous := with_unusable_compiler()
+	defer {
+		malformed_restore_compiler(previous)
+	}
+	mut app := malformed_create_app()
+	defer {
+		malformed_cleanup_app(app)
+	}
+	uri := malformed_open_fixture(mut app)
+	content := malformed_fixture_source
+	mut positions := malformed_probe_positions.clone()
+	// The empty line after the trailing newline is a valid LSP position that
+	// split_into_lines does not return as a line.
+	positions << Position{
+		line: content.split_into_lines().len
+		char: 0
+	}
+	// A column far past the end of an existing line.
+	positions << Position{
+		line: 7
+		char: 9999
+	}
+	mut ranges := []LSPRange{}
+	for pos in positions {
+		ranges << LSPRange{
+			start: pos
+			end:   pos
+		}
+	}
+	// Reversed and cross-document ranges are as malformed as a bad point.
+	ranges << LSPRange{
+		start: Position{
+			line: 5
+			char: 3
+		}
+		end:   Position{
+			line: 2
+			char: 0
+		}
+	}
+	ranges << LSPRange{
+		start: Position{
+			line: 0
+			char: 0
+		}
+		end:   Position{
+			line: 1000000
+			char: 0
+		}
+	}
+	malformed_probe_code_actions(mut app, uri, content, ranges)
+	// Words inside a trailing comment and inside commented-out code: the raw
+	// line is longer than the comment-stripped line the actions compare with.
+	comment_source := 'module main\n\nfn main() {\n\tx := 1 // note about x\n\t// y := 2\n\tprintln(x)\n}\n'
+	comment_ranges := [
+		LSPRange{
+			start: Position{
+				line: 3
+				char: 20
+			}
+			end:   Position{
+				line: 3
+				char: 21
+			}
+		},
+		LSPRange{
+			start: Position{
+				line: 4
+				char: 8
+			}
+			end:   Position{
+				line: 4
+				char: 9
+			}
+		},
+	]
+	malformed_probe_code_actions(mut app, uri, comment_source, comment_ranges)
+}
+
 fn test_malformed_params_become_invalid_params_errors() {
 	for method in [Method.completion, .hover, .definition, .references, .rename, .code_action,
 		.inlay_hint, .semantic_tokens_range, .selection_range, .formatting, .document_symbols,
