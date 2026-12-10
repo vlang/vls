@@ -121,6 +121,7 @@ fn (mut b FactBuilder) start_type_decl(i int, kind TypeKind) {
 			b.type_name = name
 			b.type_kind = kind
 			b.struct_mut_section = false
+			b.facts.mark_decl(t.line, t.start)
 			b.facts.types << TypeFacts{
 				name: name
 				kind: kind
@@ -191,6 +192,7 @@ fn (mut b FactBuilder) start_fn_sig(tok LexToken) {
 	b.fn_receiver_name = ''
 	b.fn_receiver_type = ''
 	b.fn_receiver_mut = false
+	b.fn_sig_receiver_closed = false
 	b.fn_start_line = tok.line
 	b.fn_params = []
 	b.fn_body_scope = -1
@@ -218,6 +220,7 @@ fn (mut b FactBuilder) handle_const(i int) {
 				decl_line: t.line
 				decl_col:  t.start
 			}
+			b.facts.mark_decl(t.line, t.start)
 			b.facts.constants[txt] = bind
 			b.add_binding(0, bind)
 			return
@@ -251,6 +254,7 @@ fn (mut b FactBuilder) handle_global(i int) {
 				decl_line: t.line
 				decl_col:  t.start
 			}
+			b.facts.mark_decl(t.line, t.start)
 			b.facts.globals[txt] = bind
 			b.add_binding(0, bind)
 			return

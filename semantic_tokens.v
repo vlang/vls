@@ -43,16 +43,8 @@ fn tokenize_v_source(content string) []SemToken {
 	for alias, _ in parse_import_aliases(content) {
 		import_aliases[alias] = true
 	}
-	constant_variables, mutable_variables, parameter_variables, receiver_parameter_variables, line_scopes := collect_bindings_and_scopes(lines)
-	mut state := ClassifyState{
-		import_aliases:               import_aliases
-		constant_variables:           constant_variables
-		mutable_variables:            mutable_variables
-		parameter_variables:          parameter_variables
-		receiver_parameter_variables: receiver_parameter_variables
-		goto_label_names:             collect_goto_label_names(lines)
-		line_scopes:                  line_scopes
-	}
+	facts := build_file_facts(lines, lexed)
+	mut state := build_classify_state(facts, import_aliases, facts.labels)
 	return classify_v_tokens(lines, lexed, mut state)
 }
 
