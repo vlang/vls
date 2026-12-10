@@ -108,7 +108,6 @@ mut:
 	suppress_lsp_output                         bool
 	supports_dynamic_watched_files_registration bool   // Client supports dynamic workspace watcher registration
 	supports_work_done_progress                 bool   // Client supports window/workDoneProgress + $/progress
-	supports_completion_snippets                bool
 	sent_watched_files_registration             bool   // client/registerCapability watcher registration was sent
 	watched_files_registration_id               string // Raw id of the watcher registration request, to match its response
 	watched_files_active                        bool   // True once the client acknowledged watcher registration (not rejected)
@@ -130,10 +129,8 @@ mut:
 	v_compiler_exe_cached                       bool
 	v_dir                                       string // Memoized V home directory (holds vlib)
 	v_dir_cached                                bool
-	ownership_support_probed                    bool // Whether the `-ownership` probe has run this session
-	ownership_supported                         bool // Whether the compiler accepts `-ownership`
-	index_dir_uris                              map[string][]string
-	index_dir_generation                        u64
+	ownership_support_probed                    bool                         // Whether the `-ownership` probe has run this session
+	ownership_supported                         bool                         // Whether the compiler accepts `-ownership`
 	symbol_index                                map[string]IndexEntry        // Persistent per-URI symbol index (see index.v)
 	active_source_files                         map[string]ActiveSourceFiles // Saved build-file selection per directory
 	indexed_dirs                                map[string]bool              // Project dirs already walked into the index
@@ -194,25 +191,18 @@ mut:
 	module_imports_cache                map[string]ModuleImports          // The modules each module imports (see module_imports.v)
 	builtin_calls_cache                 map[string]map[string]Detail      // V's builtin functions as completion items, per vlib/builtin folder
 	index_generation                    u64 // bumps when any indexed file changes
-	struct_field_cache                  map[string]CachedStructFields // see struct_declared_fields
-	last_compiler_completion            ?CompilerCompletion
-	last_workspace_matches              ?WorkspaceMatches
-	last_module_scan                    ?ModuleScan
-	last_targeted_scan                  ?TargetedScan
-	receiver_scans                      []&ReceiverScan
-	buffer_index_updates                u64 // index changes confined to open buffers
 	module_completions_cache            map[string]ModuleCompletionsCache // merged per-directory module completions
 	definition_cache                    map[string]DefinitionCache        // symbol -> declarations, per scope
 	format_cache                        map[string]FormatCacheEntry       // formatter answer by source and compiler
 	fuzzy_symbols_cache                 FuzzySymbolsCache                 // prepared fuzzy keys per index generation
 	fuzzy_uri_cache                     map[string]FuzzyUriSymbols        // per-file prepared keys by content fingerprint
 	semantic_token_snapshots            map[string]SemanticTokenSnapshot
-	last_token_source                   ?SemanticTokenSource
 	semantic_token_sequence             u64
+	sem_doc_cache                       map[string]SemDocCache // per-document stage 1-4 cache (section 8)
+	sem_cache_request_seq               u64                    // LRU recency for the semantic-token cache
 	presentation_options                PresentationOptions
 	client_name                         string
 	supports_show_document              bool
-	supports_code_lens_refresh          bool
 	reference_picker_choices            map[string]map[string]Location
 	supports_workspace_configuration    bool
 	configuration_request_id            string
@@ -221,16 +211,29 @@ mut:
 	vdoc_index                          &VDocIndexCache = &VDocIndexCache{}
 }
 
-// Active files with full entries also need a searchable outline.
+// FuzzyUriSymbols are one indexed file's prepared search keys, reused while
+// its content fingerprint is unchanged.
 struct FuzzyUriSymbols {
 	fingerprint int
-	outline     FileOutline
+	candidates  []WorkspaceSymbolCandidate
+	all         []WorkspaceSymbol
 }
 
-// Keep only the stable traversal order across workspace queries.
+// WorkspaceSymbolCandidate is one declaration prepared for fuzzy search.
+struct WorkspaceSymbolCandidate {
+	name       string
+	normalized string
+	trigrams   []string
+	uri        string
+	kind       int
+	sel        LSPRange
+}
+
+// FuzzySymbolsCache holds prepared search keys computed from the index once.
 struct FuzzySymbolsCache {
-	generation u64
-	uris       []string
+	generation  u64
+	candidates  []WorkspaceSymbolCandidate
+	all_symbols []WorkspaceSymbol
 }
 
 // FormatCacheEntry is a formatter answer for one source/compiler pair.
@@ -248,7 +251,6 @@ struct DefinitionCandidate {
 
 // DefinitionCache is a per-scope symbol lookup, rebuilt when the index changes.
 struct DefinitionCache {
-	open_uris  []string
 	generation u64
 	by_symbol  map[string][]DefinitionCandidate
 }
@@ -640,7 +642,7 @@ fn main() {
 		app.open_files[uri] = content
 		app.reindex_uri(uri)
 		if entry := app.symbol_index[uri] {
-			println(json2.encode(entry.symbols()))
+			println(json2.encode(entry.doc_symbols))
 		} else {
 			println('[]')
 		}
@@ -884,15 +886,10 @@ struct IncomingMessage {
 	// raw_id, the has_id flag and the decoded body are computed on the reader
 	// thread so the request loop can reuse those results instead of repeating
 	// those three operations on every payload.
-	is_request  bool
-	method      Method
-	raw_id      string
-	body        ?RequestBody
-	received_ms i64 // after reading the frame, when VLS_PERF_LOG is enabled
-mut:
-	// bypasses counts the requests that went ahead of this one while it
-	// waited, so fairness can bound them: see next_incoming_index.
-	bypasses int
+	is_request bool
+	method     Method
+	raw_id     string
+	body       ?RequestBody
 }
 
 // IncomingReader borrows the session reader until its reading thread joins.
@@ -909,7 +906,6 @@ fn run_incoming_reader[T](mut borrowed IncomingReader[T], incoming chan Incoming
 // read_incoming_messages reads the messages of the client into `incoming`, up to
 // the end of the stream or the first failure, which it sends too.
 fn read_incoming_messages[T](mut reader T, incoming chan IncomingMessage) {
-	trace := os.getenv('VLS_PERF_LOG') != ''
 	for {
 		content := read_request(mut reader) or {
 			incoming <- IncomingMessage{
@@ -918,14 +914,10 @@ fn read_incoming_messages[T](mut reader T, incoming chan IncomingMessage) {
 			} or {}
 			return
 		}
-		// A full-buffer change can be large. Determining that its id is
-		// absent already requires scanning the entire frame.
-		raw_id := extract_raw_id(content)
 		mut message := IncomingMessage{
-			content:     content
-			is_request:  raw_id != none
-			raw_id:      raw_id or { '' }
-			received_ms: if trace { time.now().unix_milli() } else { i64(0) }
+			content:    content
+			is_request: request_content_has_id(content)
+			raw_id:     extract_raw_id(content) or { '' }
 		}
 		if body := json2.decode[RequestBody](content) {
 			message.body = body
@@ -947,10 +939,8 @@ fn read_incoming_messages[T](mut reader T, incoming chan IncomingMessage) {
 // once for the semantic tokens and for the hover or the highlights at the
 // cursor: the tokens take no time, and a question to the compiler can take a
 // whole check. A notification, the end of the stream and any other request keep
-// their place, so no request moves past a change it came after. An interactive
-// request goes before a background one only max_background_bypasses times, so a
-// steady stream of them cannot starve it.
-fn next_incoming_index(mut pending []IncomingMessage) int {
+// their place, so no request moves past a change it came after.
+fn next_incoming_index(pending []IncomingMessage) int {
 	if pending.len < 2 || !pending[0].is_request || !method_may_ask_compiler(pending[0].method) {
 		return 0
 	}
@@ -965,42 +955,8 @@ fn next_incoming_index(mut pending []IncomingMessage) int {
 		if !method_may_ask_compiler(message.method) {
 			break
 		}
-		// A whole-file answer (hints, reference counts, hierarchies) can keep
-		// the compiler busy for seconds; what the user is doing right now
-		// goes first when both are already queued.
-		if method_is_background_check(pending[0].method)
-			&& method_is_interactive_check(message.method) {
-			// A steady stream of interactive requests must not starve the
-			// background one: after a bounded number of bypasses it goes.
-			if pending[0].bypasses >= max_background_bypasses {
-				return 0
-			}
-			pending[0].bypasses++
-			return i
-		}
 	}
 	return 0
-}
-
-// max_background_bypasses bounds how many interactive requests may go ahead
-// of one queued background check, so a references or inlay-hint request is
-// served even while hover, completion, or navigation requests keep arriving.
-const max_background_bypasses = 8
-
-// method_is_interactive_check reports whether a compiler-backed request
-// answers the user's current action: typing, pointing, or navigating.
-fn method_is_interactive_check(method Method) bool {
-	return method in [.completion, .hover, .signature_help, .definition, .declaration,
-		.type_definition, .implementation, .prepare_rename, .rename, .formatting, .range_formatting,
-		.will_save_wait_until]
-}
-
-// method_is_background_check reports whether a compiler-backed request can be
-// recomputed later without the user waiting on it: whole-file hints, reference
-// lists and hierarchy levels.
-fn method_is_background_check(method Method) bool {
-	return method in [.inlay_hint, .references, .document_highlight, .callhierarchy_prepare,
-		.callhierarchy_incoming, .callhierarchy_outgoing]
 }
 
 // method_may_ask_compiler reports whether a request of `method` may wait for the
@@ -1008,15 +964,15 @@ fn method_is_background_check(method Method) bool {
 fn method_may_ask_compiler(method Method) bool {
 	return method in [.definition, .declaration, .type_definition, .implementation, .completion,
 		.signature_help, .hover, .references, .rename, .prepare_rename, .formatting, .range_formatting,
-		.will_save_wait_until, .inlay_hint, .document_highlight, .callhierarchy_prepare,
-		.callhierarchy_incoming, .callhierarchy_outgoing]
+		.inlay_hint, .document_highlight, .callhierarchy_prepare, .callhierarchy_incoming,
+		.callhierarchy_outgoing]
 }
 
 // method_never_asks_compiler reports whether a request of `method` is answered
 // from the text and the index alone.
 fn method_never_asks_compiler(method Method) bool {
-	return method in [.semantic_tokens, .semantic_tokens_range, .semantic_tokens_delta,
-		.document_symbols, .folding_range, .selection_range, .code_action]
+	return method in [.semantic_tokens, .semantic_tokens_range, .document_symbols, .folding_range,
+		.selection_range, .code_action]
 }
 
 fn read_request[T](mut reader T) !string {
@@ -1189,27 +1145,8 @@ fn parse_content_length_header(s string) !int {
 	return int(n)
 }
 
-// wait_for_next_message blocks until the client sends a message or a finished
-// background index refresh is ready. A refresh is merged on this thread, which
-// is the only thread that writes the index, and the CodeLens refresh that
-// follows is sent from here too. It returns none when it merged a refresh, so
-// the request loop simply waits again.
-fn (mut app App) wait_for_next_message(incoming chan IncomingMessage, index_wake chan bool) ?IncomingMessage {
-	select {
-		message := <-incoming {
-			return message
-		}
-		_ := <-index_wake {
-			app.apply_index_refresh_results()
-			return none
-		}
-	}
-	return none
-}
-
 // handle_requests is the main request handler loop for both stdio and TCP modes.
 fn (mut app App) handle_requests[T](mut reader T) {
-	mut previous := ?PositionReply(none)
 	// The messages are read on a thread of their own, so that the ones that
 	// already arrived can be told apart: see next_incoming_index.
 	incoming := chan IncomingMessage{cap: incoming_message_queue}
@@ -1245,26 +1182,13 @@ fn (mut app App) handle_requests[T](mut reader T) {
 		app.drop_all_overlays()
 	}
 	mut pending := []IncomingMessage{}
-	// A session without a background index scheduler (tests) waits on a
-	// channel nobody sends to, so its wait is only the incoming messages.
-	mut index_wake := chan bool{}
-	if mut scheduler := app.index_refresh {
-		index_wake = scheduler.wake
-	}
 	for {
 		// Reset the per-request raw id so a stale id can never leak into an
 		// error response emitted before a new message is fully read.
 		app.current_request_raw_id = ''
 		if pending.len == 0 {
-			if message := app.wait_for_next_message(incoming, index_wake) {
-				if incoming.closed && incoming.len == 0 {
-					break
-				}
-				pending << message
-			} else {
-				// A finished refresh was merged: wait again, nothing to dispatch.
-				continue
-			}
+			first := <-incoming or { break }
+			pending << first
 		}
 		// Dispatch a bounded batch even when the client keeps the queue full.
 		for pending.len < incoming_message_queue {
@@ -1277,7 +1201,7 @@ fn (mut app App) handle_requests[T](mut reader T) {
 				}
 			}
 		}
-		index := next_incoming_index(mut pending)
+		index := next_incoming_index(pending)
 		message := pending[index]
 		pending.delete(index)
 		if message.failure != '' || message.eof {
@@ -1362,7 +1286,7 @@ fn (mut app App) handle_requests[T](mut reader T) {
 		// Classify and record it only after the typed decode above validated the
 		// complete JSON payload, so malformed acknowledgements cannot activate
 		// capabilities or disappear without a parse error (P0-02).
-		if body.method == '' && is_client_response_message(content) {
+		if is_client_response_message(content) {
 			app.note_server_request_response(content)
 			if logging_is_enabled() {
 				log('Consumed client response to a server-initiated request: ${content}')
@@ -1431,42 +1355,37 @@ fn (mut app App) handle_requests[T](mut reader T) {
 				app.write_error_response(make_invalid_params_error_response(lsp_request.id, err_msg))
 				continue
 			}
-		} else if method != .did_change {
-			// The didChange branch validates while decoding changes, which may
-			// contain the complete document on every keystroke.
+		} else {
 			if err_msg := validate_notification_params(method, lsp_request.params) {
 				log('Invalid notification params for ${lsp_request.method}: ${err_msg}')
 				continue
 			}
 		}
-		if prior := previous {
-			if answer := prior.reuse(app, method, lsp_request) {
-				app.write_response_or_cancelled(lsp_request.id, answer)
-				continue
-			}
-			previous = none
-		}
 		match method {
-			.completion, .signature_help, .definition, .hover, .declaration {
-				started_ms := if message.received_ms > 0 { time.now().unix_milli() } else { i64(0) }
+			.completion {
+				// Phase 0 baseline: opt-in per-request timing.
+				started_ms := time.now().unix_milli()
+				resp := app.operation_at_pos(method, lsp_request)
+				if os.getenv('VLS_PERF_LOG') != '' {
+					elapsed_ms := time.now().unix_milli() - started_ms
+					app.send_log_message('request method=${method.str()} elapsed_ms=${elapsed_ms}',
+						4)
+				}
+				app.write_response_or_cancelled(lsp_request.id, resp)
+			}
+			.signature_help, .definition, .hover, .declaration {
 				phased := app.operation_at_pos_indexed(method, lsp_request)
 				if phased.done {
-					previous = app.position_reply(method, lsp_request, phased.resp)
 					app.write_response_or_cancelled(lsp_request.id, phased.resp)
 				} else if app.should_dispatch_async_line_info() {
-					// A cold probe can take longer than all the following
-					// buffer updates. Keep it off the editor's request loop.
-					app.dispatch_async_line_info(method, lsp_request, phased.completion)
+					// A completed line-info request taught the session what this
+					// compiler can answer, so later misses run on a worker while
+					// the loop stays responsive. V3 and pooled answers leave
+					// `line_info_mode` at `.unknown`, so they cannot gate this.
+					app.dispatch_async_line_info(method, lsp_request)
 				} else {
-					resp := app.finish_line_info_request(method, lsp_request, phased.completion)
+					resp := app.operation_at_pos(method, lsp_request)
 					app.write_response_or_cancelled(lsp_request.id, resp)
-				}
-				if message.received_ms > 0 {
-					elapsed_ms := time.now().unix_milli() - started_ms
-					queue_ms := started_ms - message.received_ms
-					path := if phased.done { 'index' } else { 'fallback' }
-					app.send_log_message('request loop method=${method.str()} elapsed_ms=${elapsed_ms} '
-						+ 'queue_ms=${queue_ms} path=${path} id=${message.raw_id}', 4)
 				}
 			}
 			.references {
@@ -1531,22 +1450,12 @@ fn (mut app App) handle_requests[T](mut reader T) {
 				resp := app.handle_document_symbols(lsp_request)
 				app.write_response_or_cancelled(lsp_request.id, resp)
 			}
-			.inlay_hint, .document_highlight {
-				// Editors request these on cursor movement. A compiler check
-				// already in progress must let an indexed jump go through.
-				if app.should_dispatch_async_line_info() {
-					app.dispatch_async_line_info(method, lsp_request, none)
-				} else {
-					resp := app.finish_line_info_request(method, lsp_request, none)
-					app.write_response_or_cancelled(lsp_request.id, resp)
-				}
+			.inlay_hint {
+				resp := app.handle_inlay_hints(lsp_request)
+				app.write_response_or_cancelled(lsp_request.id, resp)
 			}
 			.did_change {
-				params := decode_document_change(lsp_request.params) or {
-					log('Invalid notification params for ${lsp_request.method}: ${err.msg()}')
-					continue
-				}
-				notification := app.apply_document_changes(params) or { continue }
+				notification := app.on_did_change(lsp_request) or { continue }
 				app.write_notification(notification)
 			}
 			.initialize {
@@ -1666,11 +1575,6 @@ fn (mut app App) handle_requests[T](mut reader T) {
 						app.write_notification(app.build_diagnostics_notification(uri, doc_content))
 					}
 				}
-				// Prewarming is optional. Without a worker this would walk the
-				// workspace synchronously before answering the first request.
-				if app.open_files.len == 1 && app.index_refresh != none {
-					app.ensure_indexed_for_request(app.index_query_dirs())
-				}
 			}
 			.did_close {
 				app.on_did_close(lsp_request)
@@ -1749,6 +1653,10 @@ fn (mut app App) handle_requests[T](mut reader T) {
 			}
 			.workspace_did_change_workspace_folders {
 				app.on_did_change_workspace_folders(lsp_request)
+			}
+			.document_highlight {
+				resp := app.handle_document_highlight(lsp_request)
+				app.write_response_or_cancelled(lsp_request.id, resp)
 			}
 			.selection_range {
 				resp := app.handle_selection_range(lsp_request)
@@ -2800,16 +2708,6 @@ fn validate_request_params(method Method, params_json string) ?string {
 	return none
 }
 
-fn decode_document_change(params_json string) !DidChangeTextDocumentParams {
-	params := json2.decode[DidChangeTextDocumentParams](params_json) or {
-		return error('Invalid didChange params: ${err.msg()}')
-	}
-	if params.text_document.uri == '' {
-		return error('Missing textDocument.uri')
-	}
-	return params
-}
-
 fn validate_notification_params(method Method, params_json string) ?string {
 	if error := validate_file_operation_params(method, params_json) {
 		return error
@@ -2824,7 +2722,12 @@ fn validate_notification_params(method Method, params_json string) ?string {
 			}
 		}
 		.did_change {
-			decode_document_change(params_json) or { return err.msg() }
+			params := json2.decode[DidChangeTextDocumentParams](params_json) or {
+				return 'Invalid didChange params: ${err.msg()}'
+			}
+			if params.text_document.uri == '' {
+				return 'Missing textDocument.uri'
+			}
 		}
 		.did_close {
 			params := json2.decode[DidCloseTextDocumentParams](params_json) or {
@@ -2886,24 +2789,6 @@ fn (mut app App) write_raw_notification(method string, params_json string) {
 // write_raw_request sends an arbitrary JSON-RPC request from the server to the client.
 fn (mut app App) write_raw_request(id int, method string, params_json string) {
 	app.send_framed('{"jsonrpc":"2.0","id":${id},"method":"${method}","params":${params_json}}')
-}
-
-// write_raw_request_without_params sends a request whose LSP method takes no
-// params, such as workspace/codeLens/refresh.
-fn (mut app App) write_raw_request_without_params(id int, method string) {
-	app.send_framed('{"jsonrpc":"2.0","id":${id},"method":"${method}"}')
-}
-
-// request_code_lens_refresh asks the client to re-request and re-resolve its
-// CodeLens. Reference-lens counts resolve lazily, so a lens answered before the
-// background index walk merged would keep its "Find references" fallback for
-// the session without this.
-fn (mut app App) request_code_lens_refresh() {
-	if !app.supports_code_lens_refresh {
-		return
-	}
-	app.write_raw_request_without_params(app.next_request_id, 'workspace/codeLens/refresh')
-	app.next_request_id++
 }
 
 // send_show_message pushes a window/showMessage notification to the client.
@@ -2983,11 +2868,7 @@ fn (mut app App) on_initialized(_ Request) {
 	if !app.did_request_workspace_configuration {
 		app.request_workspace_configuration()
 	}
-	// Starting the walk before didOpen would discard the entire first
-	// snapshot as soon as the client sends its first buffer.
-	if app.open_files.len > 0 && app.index_refresh != none {
-		app.ensure_indexed_for_request(app.index_query_dirs())
-	}
+	app.ensure_indexed_for_request(app.index_query_dirs())
 	if !app.supports_dynamic_watched_files_registration {
 		log('VLS: client does not support dynamic watched-files registration; skipping watcher registration')
 		return
