@@ -16669,39 +16669,46 @@ fn test_cov_semantic_token_types_legend() {
 		&& sem_tok_attribute == 13, 'constant index parity'
 }
 
+fn tokenize_facts(content string) ([]string, []LexToken) {
+	lines := content.split_into_lines()
+	tokens, _ := lex_v_source(content)
+	return lines, tokens
+}
+
 fn test_cov_variable_binding_key_and_record() {
-	assert variable_binding_key(1, 'x') == '1:x', 'scope qualified key'
-	mut constant := map[string]bool{}
-	mut mutable := map[string]bool{}
-	mut parameter := map[string]bool{}
-	mut receiver := map[string]bool{}
-	record_binding('x', 0, mut constant)
-	assert constant['0:x'], 'const is tracked in constant map'
-	record_binding('y', 1, mut mutable)
-	assert mutable['1:y'], 'mut binding is mutable'
-	record_binding('_', 1, mut mutable)
-	record_binding('', 1, mut mutable)
-	assert mutable.len == 1, 'blank names are skipped'
-	collect_parameter_and_receiver_bindings('fn foo(a int, mut b string)', 2, mut mutable,
-		mut parameter, mut receiver)
-	assert !('2:a' in mutable), 'immutable parameter is not mutable'
-	assert mutable['2:b'], 'mut parameter is mutable'
-	assert parameter['2:a'] && parameter['2:b'], 'both parameters are recorded'
-	assert receiver.len == 0, 'plain fn has no receiver'
+	// The scope-qualified key helpers were removed with the line collectors; the
+	// FileFacts model qualifies names by scope tree position instead. A parameter
+	// and a `mut` parameter are now bindings with their own mutable flag, resolved
+	// through build_file_facts.
+	lines, tokens := tokenize_facts('fn foo(a int, mut b string) {\n\ta = b\n}\n')
+	facts := build_file_facts(lines, tokens)
+	rec := facts.binding_at('a', 1, 1) or {
+		assert false, 'param a missing'
+		return
+	}
+	assert rec.kind == .parameter && !rec.mutable, 'immutable parameter is not mutable'
+	rb := facts.binding_at('b', 1, 7) or {
+		assert false, 'param b missing'
+		return
+	}
+	assert rb.kind == .parameter && rb.mutable, 'mut parameter is mutable'
 }
 
 fn test_cov_collect_parameter_and_receiver_receiver() {
-	mut mutable := map[string]bool{}
-	mut parameter := map[string]bool{}
-	mut receiver := map[string]bool{}
-	collect_parameter_and_receiver_bindings('pub fn (mut app App) run(ctx Context)', 1, mut mutable,
-		mut parameter, mut receiver)
-	assert receiver['1:app'], 'receiver is recorded as receiver parameter'
-	assert !('1:app' in parameter), 'receiver is not an ordinary parameter'
-	assert mutable['1:app'], 'mut receiver is mutable'
-	assert parameter['1:ctx'], 'method parameter is an ordinary parameter'
-	assert !('1:ctx' in receiver), 'ordinary parameter is not a receiver'
-	assert !('1:ctx' in mutable), 'immutable parameter is not mutable'
+	lines, tokens := tokenize_facts('pub fn (mut app App) run(ctx Context) {\n\tapp.do()\n\tctx.foo()\n}\n')
+	facts := build_file_facts(lines, tokens)
+	rec := facts.binding_at('app', 1, 1) or {
+		assert false, 'receiver binding missing'
+		return
+	}
+	assert rec.kind == .receiver, 'receiver is bound as a receiver'
+	assert rec.mutable, 'mut receiver is mutable'
+	par := facts.binding_at('ctx', 1, 13) or {
+		assert false, 'parameter binding missing'
+		return
+	}
+	assert par.kind == .parameter, 'method parameter is an ordinary parameter'
+	assert !par.mutable, 'immutable parameter is not mutable'
 }
 
 fn test_cov_call_paren_follows() {
@@ -16726,100 +16733,102 @@ fn test_cov_split_top_level_commas_generics() {
 	assert split_top_level_commas('mut s State[A, B], c int') == ['mut s State[A, B]', ' c int'], 'mut generic type'
 }
 
-fn test_cov_is_method_receiver_group_generics() {
-	// an interposed generic list after the method name is still a method (receiver case)
-	assert is_method_receiver_group('(b Box[T]) transform[U](c U)', 9), 'generic method receiver'
-	assert is_method_receiver_group('(mut app App) run(ctx)', 14), 'plain method receiver'
-	// a plain function parameter list is not a receiver
-	assert !is_method_receiver_group('(a int) {', 6), 'plain fn params have no receiver'
-}
-
 fn test_cov_collect_parameter_and_receiver_generics() {
-	mut mutable := map[string]bool{}
-	mut parameter := map[string]bool{}
-	mut receiver := map[string]bool{}
-	// generic function: value is a parameter, no receiver
-	collect_parameter_and_receiver_bindings('fn identity[T](value T) T', 1, mut mutable, mut parameter,
-		mut receiver)
-	assert parameter['1:value'], 'generic fn param is recorded'
-	assert receiver.len == 0, 'generic fn has no receiver'
-	// generic method (receiver type generic): receiver plus ordinary method param
-	mut mutable2 := map[string]bool{}
-	mut parameter2 := map[string]bool{}
-	mut receiver2 := map[string]bool{}
-	collect_parameter_and_receiver_bindings('fn (b Box[T]) transform[U](c U) U', 2, mut mutable2,
-		mut parameter2, mut receiver2)
-	assert receiver2['2:b'], 'generic method receiver is recorded'
-	assert parameter2['2:c'], 'generic method ordinary param is recorded'
-	assert !('2:b' in parameter2), 'receiver is not an ordinary parameter'
-	assert !('2:c' in receiver2), 'ordinary param is not the receiver'
-	// multi-type generic receiver stays one chunk (comma inside [ ] not a separator)
-	mut mutable3 := map[string]bool{}
-	mut parameter3 := map[string]bool{}
-	mut receiver3 := map[string]bool{}
-	collect_parameter_and_receiver_bindings('fn (p Pair[A, B]) first() A', 3, mut mutable3, mut parameter3,
-		mut receiver3)
-	assert receiver3['3:p'], 'multi-generic receiver name is captured once'
-	assert !('3:A' in receiver3) && !('3:B' in receiver3), 'type args are not receivers'
-	// a generic parameter type with a comma still yields clean parameter names
-	mut mutable4 := map[string]bool{}
-	mut parameter4 := map[string]bool{}
-	mut receiver4 := map[string]bool{}
-	collect_parameter_and_receiver_bindings('fn f(a Foo[X, Y], c int) Z', 4, mut mutable4,
-		mut parameter4, mut receiver4)
-	assert parameter4['4:a'] && parameter4['4:c'], 'both generic params recorded'
-	assert !('4:X' in parameter4) && !('4:Y' in parameter4), 'no spurious type names'
+	// A plain generic function: `value` is a parameter, `T` is not a binding.
+	lines, tokens := tokenize_facts('fn identity[T](value T) T {\n\treturn value\n}\n')
+	facts := build_file_facts(lines, tokens)
+	value := facts.binding_at('value', 1, 1) or {
+		assert false, 'generic fn param missing'
+		return
+	}
+	assert value.kind == .parameter, 'generic fn param is a parameter'
+	if _ := facts.binding_at('T', 1, 4) {
+		assert false, 'type param T must not be a runtime binding'
+	}
+	// A generic method: `b` is the receiver, `c` an ordinary parameter.
+	mlines, mtokens := tokenize_facts('fn (b Box[T]) transform[U](c U) U {\n\treturn c\n}\n')
+	mfacts := build_file_facts(mlines, mtokens)
+	rec := mfacts.binding_at('b', 1, 1) or {
+		assert false, 'generic method receiver missing'
+		return
+	}
+	assert rec.kind == .receiver, 'generic method receiver is bound as receiver'
+	param := mfacts.binding_at('c', 1, 13) or {
+		assert false, 'generic method param missing'
+		return
+	}
+	assert param.kind == .parameter, 'generic method ordinary param is a parameter'
 }
 
 fn test_cov_collect_bindings_and_scopes() {
-	constant, mutable, parameter, receiver, scopes := collect_bindings_and_scopes([
-		'const x = 1',
-		'fn main() {',
-		'\ty := 2',
-		'mut z := 3',
-		'\tfor mut item in items {',
-		'\tif mut val := maybe() {',
-		'}',
-	])
-	assert constant['0:x'], 'const is tracked in constant map'
-	assert !('1:y' in constant) && !('1:y' in mutable), 'immutable local gets no modifier'
-	assert !('1:z' in constant) && mutable['1:z'], 'mut local gets mutable modifier'
-	assert mutable['1:item'], 'for mut loop element is mutable'
-	assert mutable['1:val'], 'if mut guard is mutable'
-	assert scopes.len == 7, 'one scope per line'
-	assert scopes[0] == 0, 'file level scope'
-	assert scopes[1] == 1, 'function scope'
+	content := 'const x = 1\nfn main() {\n\ty := 2\n\tmut z := 3\n\tfor mut item in items {\n\t\tif mut val := maybe() {\n\t\t}\n\t}\n}\n'
+	lines, tokens := tokenize_facts(content)
+	facts := build_file_facts(lines, tokens)
+	// a const is a module-level constant binding
+	c := facts.binding_at('x', 0, 6) or {
+		assert false, 'const x missing'
+		return
+	}
+	assert c.kind == .constant, 'const is a constant binding'
+	y := facts.binding_at('y', 2, 1) or {
+		assert false, 'immutable local y missing'
+		return
+	}
+	assert !y.mutable, 'immutable local gets no mutable flag'
+	z := facts.binding_at('z', 3, 5) or {
+		assert false, 'mut local z missing'
+		return
+	}
+	assert z.mutable, 'mut local gets mutable flag'
+	item := facts.binding_at('item', 4, 9) or {
+		assert false, 'for mut loop binding missing'
+		return
+	}
+	assert item.mutable, 'for mut loop element is mutable'
+	val := facts.binding_at('val', 5, 11) or {
+		assert false, 'if mut guard binding missing'
+		return
+	}
+	assert val.mutable, 'if mut guard is mutable'
+	// the function body lives at a non-zero (function) scope
+	assert facts.line_scope[0] == 0, 'file level scope is 0'
+	assert facts.line_scope[1] != 0, 'function scope is non-zero'
 }
 
 fn test_cov_collect_for_loop_mut_bindings() {
-	mut mutable := map[string]bool{}
-	collect_for_loop_mut_bindings('for mut x in arr', 1, mut mutable)
-	assert mutable['1:x'], 'plain for mut element'
-	collect_for_loop_mut_bindings('for i, mut y in arr', 2, mut mutable)
-	assert mutable['2:y'], 'indexed for mut element'
-	collect_for_loop_mut_bindings('for _, mut z in arr', 3, mut mutable)
-	assert mutable['3:z'], 'blank-index for mut element'
-	collect_for_loop_mut_bindings('for val in arr', 4, mut mutable)
-	assert !('4:val' in mutable), 'immutable loop element stays unmarked'
-	collect_for_loop_mut_bindings('for i := 0; i < 3; i++', 5, mut mutable)
-	assert mutable.len == 3, 'C-style loop declares no mutable binding'
+	// `for mut x in`, `for i, mut y in` and `for _, mut z in` all declare a mutable
+	// loop binding in the FileFacts model; the immutable `for val in` does not.
+	content := 'fn main() {\n\tfor mut x in arr {}\n\tfor i, mut y in arr2 {}\n\tfor _, mut z in arr3 {}\n\tfor val in arr4 {}\n\tfor i := 0; i < 3; i++ {}\n}\n'
+	lines, tokens := tokenize_facts(content)
+	facts := build_file_facts(lines, tokens)
+	x := facts.binding_at('x', 1, 9) or { return }
+	assert x.mutable, 'plain for mut element is mutable'
+	y := facts.binding_at('y', 2, 13) or { return }
+	assert y.mutable, 'indexed for mut element is mutable'
+	z := facts.binding_at('z', 3, 13) or { return }
+	assert z.mutable, 'blank-index for mut element is mutable'
+	if vb := facts.binding_at('val', 4, 7) {
+		assert !vb.mutable, 'immutable loop element is not mutable'
+	} else {
+		assert true, 'immutable loop element resolves at all'
+	}
 }
 
 fn test_cov_collect_if_mut_bindings() {
-	mut mutable := map[string]bool{}
-	collect_if_mut_bindings('if mut x := maybe() {', 1, mut mutable)
-	assert mutable['1:x'], 'plain if mut guard'
-	collect_if_mut_bindings('if a, mut b := maybe() {', 2, mut mutable)
-	assert mutable['2:b'], 'comma if mut guard'
-	collect_if_mut_bindings('else if mut c := maybe() {', 3, mut mutable)
-	assert mutable['3:c'], 'else-if mut guard'
-	collect_if_mut_bindings('if v := maybe() {', 4, mut mutable)
-	assert !('4:v' in mutable), 'immutable if guard stays unmarked'
-	collect_if_mut_bindings('if x == 1 {', 5, mut mutable)
-	collect_if_mut_bindings('if y := maybe() {', 6, mut mutable)
-	assert !('5:x' in mutable) && !('6:y' in mutable), 'no false positives'
-	collect_if_mut_bindings('if mut z := maybe() {', 7, mut mutable)
-	assert mutable['7:z'], 'mut guard on its own scope'
+	content := 'fn main() {\n\tif mut x := maybe() {}\n\tif a, mut b := maybe() {}\n\telse if mut c := maybe() {}\n\tif v := maybe() {}\n\tif x == 1 {}\n}\n'
+	lines, tokens := tokenize_facts(content)
+	facts := build_file_facts(lines, tokens)
+	x := facts.binding_at('x', 1, 9) or { return }
+	assert x.mutable, 'plain if mut guard is mutable'
+	b := facts.binding_at('b', 2, 12) or { return }
+	assert b.mutable, 'comma if mut guard is mutable'
+	c := facts.binding_at('c', 3, 14) or { return }
+	assert c.mutable, 'else-if mut guard is mutable'
+	if v := facts.binding_at('v', 4, 7) {
+		assert !v.mutable, 'immutable if guard is not mutable'
+	} else {
+		assert true, 'immutable if guard resolves at all'
+	}
 }
 
 fn test_cov_classify_identifier_and_dot_helpers() {

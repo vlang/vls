@@ -86,6 +86,23 @@ mut:
 	labels      map[string]bool
 	scopes      []Scope
 	line_scope  []int
+	// decl_positions holds the `"line:col"` of every declaration site the
+	// classifier should annotate with the `declaration` modifier: function and
+	// method names, receivers, parameters, struct/enum members, const/global
+	// names and type names. Local variable declarations are intentionally not
+	// included.
+	decl_positions map[string]bool
+}
+
+// is_decl_position reports whether the token at byte `col` on `line` is a
+// declaration site that the classifier should annotate with `declaration`.
+fn (facts &FileFacts) is_decl_position(line int, col int) bool {
+	return '${line}:${col}' in facts.decl_positions
+}
+
+// mark_decl is the single place the builder records a declaration position.
+fn (mut facts FileFacts) mark_decl(line int, col int) {
+	facts.decl_positions['${line}:${col}'] = true
 }
 
 fn (facts &FileFacts) scope_for_line(line int) int {
@@ -159,7 +176,26 @@ pub fn build_file_facts(lines []string, tokens []LexToken) FileFacts {
 	b.block_scope_marks = []int{}
 	b.run()
 	b.finalize()
+	b.collect_goto_labels()
 	return b.facts
+}
+
+// collect_goto_labels records every identifier that a `goto <name>` targets.
+// A statement label `name:` is only ever declared for a `goto` that targets it,
+// so matching a `name:` against this set tells a goto label apart from a
+// struct-literal field key.
+fn (mut b FactBuilder) collect_goto_labels() {
+	for i, tok in b.tokens {
+		if tok.kind == .keyword && b.token_text(tok) == 'goto' {
+			j := b.next_non_comment_idx(i)
+			if j >= 0 && j < b.tokens.len {
+				nt := b.tokens[j]
+				if nt.kind == .identifier {
+					b.facts.labels[b.token_text(nt)] = true
+				}
+			}
+		}
+	}
 }
 
 struct FactBuilder {
@@ -179,16 +215,18 @@ mut:
 	type_kind          TypeKind
 	struct_mut_section bool
 	// fn
-	in_fn_sig          bool
-	fn_sig_paren_depth int
-	fn_sig_seen_paren  bool
-	fn_name            string
-	fn_receiver_name   string
-	fn_receiver_type   string
-	fn_receiver_mut    bool
-	fn_start_line      int
-	fn_params          []Binding
-	fn_body_scope      int = -1
+	in_fn_sig              bool
+	fn_sig_paren_depth     int
+	fn_sig_seen_paren      bool
+	fn_name                string
+	fn_receiver_name       string
+	fn_receiver_type       string
+	fn_receiver_mut        bool
+	fn_sig_receiver_closed bool
+	fn_start_line          int
+	fn_params              []Binding
+	fn_body_scope          int = -1
+	fn_body_brace_depth    int
 	// const / global / import
 	in_const_block           bool
 	const_block_paren_depth  int

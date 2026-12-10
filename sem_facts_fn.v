@@ -11,9 +11,13 @@ fn (mut b FactBuilder) handle_fn_sig_identifier(i int, tok LexToken, text string
 		// So if next token is '(' this identifier is either fn name or receiver type? need to be careful.
 		if next := b.next_non_comment(i) {
 			ntxt := b.token_text(next)
-			if next.kind == .punct && ntxt == '(' {
+			// A receiverless name is `fn name(` or, for a generic receiverless
+			// function, `fn name[T](`. Either way the identifier before the first
+			// `(` (possibly after a `[...]` generic list) is the function name.
+			if (next.kind == .punct && ntxt == '(') || (next.kind == .punct && ntxt == '[') {
 				// this is the function name (receiverless) OR could be `fn C.name`? no, C is ident, . is punct
 				b.fn_name = text
+				b.facts.mark_decl(tok.line, tok.start)
 			}
 		}
 		return
@@ -22,22 +26,41 @@ fn (mut b FactBuilder) handle_fn_sig_identifier(i int, tok LexToken, text string
 	// we've seen '('. Are we inside receiver parens or param parens?
 	// Receiver parens: fn_sig_seen_paren true, fn_name == '', paren_depth was fn_sig_paren_depth+? 
 	// We detect by: if fn_name is empty and we're at paren_depth == fn_sig_paren_depth+1
-	if b.fn_name == '' && b.paren_depth == b.fn_sig_paren_depth + 1 {
+	if b.fn_name == '' && b.fn_receiver_name == '' && b.paren_depth == b.fn_sig_paren_depth + 1 {
 		// inside receiver list: (mut name Type) or (name Type) or (name &Type)
 		b.handle_receiver_ident(i, tok, text)
 		return
 	}
 
-	// After receiver closed, next identifier before '(' is the method name
+	// The receiver group's type: after the receiver name (`fn_receiver_name`)
+	// and still inside the first paren group (`!fn_sig_receiver_closed`), any
+	// further identifier before the `)` is part of the receiver type, so route it
+	// through handle_receiver_ident even though the name is already captured.
+	if b.fn_name == '' && b.fn_receiver_name != '' && !b.fn_sig_receiver_closed
+		&& b.paren_depth == b.fn_sig_paren_depth + 1 {
+		b.handle_receiver_ident(i, tok, text)
+		return
+	}
+
+	// An operator overload binds a receiver in the first paren group and then
+	// takes ordinary parameters in a second paren group, e.g.
+	// `fn (a Vec) + (other Vec) Vec`. Once the receiver group has closed
+	// (`fn_sig_receiver_closed`) and no method name follows, the idents inside
+	// the second paren group are parameters, not receivers.
+	if b.fn_name == '' && b.fn_receiver_name != '' && b.fn_sig_receiver_closed
+		&& b.paren_depth == b.fn_sig_paren_depth + 1 {
+		b.handle_param_ident(i, tok, text)
+		return
+	}
+
+	// After receiver closed (or for receiverless fns), the identifier at top
+	// paren depth before the param list is the function/method name. It may be
+	// followed by a generic list first, e.g. `fn (b Box[T]) transform[U](c U)`.
+	// At paren_depth == fn_sig_paren_depth the only identifier that belongs to
+	// the signature is the fn name, so record it even when the next token is `[`.
 	if b.fn_name == '' && b.paren_depth == b.fn_sig_paren_depth {
-		if next := b.next_non_comment(i) {
-			ntxt := b.token_text(next)
-			if next.kind == .punct && ntxt == '(' {
-				b.fn_name = text
-				return
-			}
-		}
-		// could be the method name in `fn (r T) method(` where we already saw it? no.
+		b.fn_name = text
+		b.facts.mark_decl(tok.line, tok.start)
 		return
 	}
 
@@ -48,7 +71,7 @@ fn (mut b FactBuilder) handle_fn_sig_identifier(i int, tok LexToken, text string
 	}
 }
 
-fn (mut b FactBuilder) handle_receiver_ident(i int, _tok LexToken, text string) {
+fn (mut b FactBuilder) handle_receiver_ident(i int, tok LexToken, text string) {
 	// patterns: name Type | mut name Type | name &Type | name mut Type (rare)
 	// Identify which ident is the receiver name vs type.
 	prev := b.prev_non_comment(i) or { return }
@@ -56,12 +79,14 @@ fn (mut b FactBuilder) handle_receiver_ident(i int, _tok LexToken, text string) 
 	// if prev is '(' or 'mut' or 'shared' keyword right after '(' => this is the receiver name
 	if prev.kind == .punct && ptxt == '(' {
 		b.fn_receiver_name = text
+		b.facts.mark_decl(tok.line, tok.start)
 		return
 	}
 	if prev.kind == .keyword && ptxt in ['mut', 'shared'] {
 		// mut name Type
 		b.fn_receiver_name = text
 		b.fn_receiver_mut = true
+		b.facts.mark_decl(tok.line, tok.start)
 		return
 	}
 	// otherwise this is likely the type name (or part of it) after receiver name
@@ -90,6 +115,7 @@ fn (mut b FactBuilder) handle_param_ident(i int, tok LexToken, text string) {
 	// skip if this looks like a type-only context; but in params, name comes first.
 	// Heuristic: if next token is another identifier/keyword/[ / & it's a name+type pair => this is name.
 	// if next token is ',' or ')' and there was already a name pending without type, ambiguous. Accept as name.
+	b.facts.mark_decl(tok.line, tok.start)
 	b.fn_params << Binding{
 		name:      text
 		kind:      .parameter

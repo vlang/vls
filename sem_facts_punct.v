@@ -13,6 +13,14 @@ fn (mut b FactBuilder) on_punct(i int, tok LexToken, text string) {
 			if b.paren_depth > 0 {
 				b.paren_depth--
 			}
+			// The receiver paren group of a signature closes when it returns to the
+			// signature's own depth and no function name has been seen yet, e.g.
+			// `fn (mut app App)`. After this point an operator overload takes its
+			// right operand in a second paren group, whose idents are parameters.
+			if b.in_fn_sig && b.fn_name == '' && b.fn_receiver_name != ''
+				&& b.paren_depth == b.fn_sig_paren_depth {
+				b.fn_sig_receiver_closed = true
+			}
 			// end of receiver parens: fn (mut r T) name(  -> we just closed receiver paren
 			// end of param parens: fn name(...) -> closed param list
 			if b.in_const_block && b.paren_depth == b.const_block_paren_depth {
@@ -30,6 +38,7 @@ fn (mut b FactBuilder) on_punct(i int, tok LexToken, text string) {
 			if b.in_fn_sig {
 				scope_idx := b.push_scope(tok.line, b.brace_depth)
 				b.fn_body_scope = scope_idx
+				b.fn_body_brace_depth = b.brace_depth
 				b.facts.functions << FunctionFacts{
 					name:          b.fn_name
 					receiver_type: b.fn_receiver_type
@@ -73,7 +82,8 @@ fn (mut b FactBuilder) on_punct(i int, tok LexToken, text string) {
 				b.struct_mut_section = false
 			}
 			// close fn body scope
-			if b.fn_body_scope >= 0 && b.scope_stack.len > 1 && b.cur_scope() == b.fn_body_scope {
+			if b.fn_body_scope >= 0 && b.scope_stack.len > 1 && b.cur_scope() == b.fn_body_scope
+				&& b.brace_depth == b.fn_body_brace_depth {
 				b.pop_scope(tok.line)
 				if b.facts.functions.len > 0 {
 					b.facts.functions[b.facts.functions.len - 1].end_line = tok.line

@@ -26,24 +26,41 @@ const sem_mod_constant = 1 << 1
 const sem_mod_mutable = 1 << 2
 const sem_mod_default_library = 1 << 3
 
-// ClassifyState carries the file facts stage 2 classifies with: the same
-// line-based collectors the old interleaved lexer used (phase 2 replaces them
-// with a FileFacts scope tree). `line_scopes` maps a line to the function
-// scope in effect there; `variable_scope` is that value for the token being
-// classified.
+// ClassifyState carries the file facts stage 2 classifies with: the FileFacts
+// scope tree replaces the line-based collectors the old interleaved lexer used.
+// Binding lookups walk the scope chain via `facts.binding_at`, so shadowing,
+// block scope and `mut:` scoping come from the model rather than name-keyed
+// maps. `member_at` indexes struct/enum member declaration positions so a field
+// or enum value declaration is classified correctly and a `mut:` field carries
+// the mutable modifier at its declaration site.
 struct ClassifyState {
-	import_aliases               map[string]bool
-	constant_variables           map[string]bool
-	mutable_variables            map[string]bool
-	parameter_variables          map[string]bool
-	receiver_parameter_variables map[string]bool
+	import_aliases map[string]bool
 	// goto_label_names holds every identifier that a `goto <name>` in the file
 	// names. A `name:` that matches one is a goto label declaration, not a
 	// struct-literal field key.
 	goto_label_names map[string]bool
-	line_scopes      []int
-mut:
-	variable_scope int // function scope of the current token's line; 0 is file level
+	facts            FileFacts
+	// member_at maps a member declaration position `"line:col"` to its facts, so
+	// the classifier can recognise a struct field / enum member declaration and
+	// its mutability without re-scanning type bodies.
+	member_at map[string]MemberFacts
+}
+
+// build_classify_state assembles a ClassifyState from a FileFacts plus the
+// still-text facts the classifier needs (import aliases and goto labels).
+fn build_classify_state(facts FileFacts, import_aliases map[string]bool, goto_labels map[string]bool) ClassifyState {
+	mut member_at := map[string]MemberFacts{}
+	for t in facts.types {
+		for mb in t.members {
+			member_at['${mb.line}:${mb.col}'] = mb
+		}
+	}
+	return ClassifyState{
+		import_aliases:   import_aliases
+		goto_label_names: goto_labels
+		facts:            facts
+		member_at:        member_at
+	}
 }
 
 // classify_v_tokens is stage 2 of the semantic-token pipeline: it turns the
@@ -62,7 +79,6 @@ fn classify_v_tokens(lines []string, lexed []LexToken, mut state ClassifyState) 
 	for t in lexed {
 		line := lines[t.line]
 		end := t.start + t.len
-		state.variable_scope = state.line_scopes[t.line]
 		match t.kind {
 			.identifier, .keyword {
 				word := line[t.start..end]
@@ -75,44 +91,60 @@ fn classify_v_tokens(lines []string, lexed []LexToken, mut state ClassifyState) 
 				// same-named mutable/parameter/receiver binding.
 				is_field_label := occurrence_is_field_label(line, end) && word !in v_keywords
 				is_goto_label := is_field_label && word in state.goto_label_names
+				// The binding in scope for this occurrence, used to decide parameter,
+				// receiver, mutable and constant annotations from the FileFacts model.
+				// Field/goto labels never resolve to a binding.
+				bound := state.facts.binding_at(word, t.line, t.start)
+				bound_ok := bound != none
+				// A struct/enum member declaration at this position (fields, enum
+				// values, and method signatures declared inside a type body).
+				member := state.member_at['${t.line}:${t.start}'] or { MemberFacts{} }
+				is_member_decl := member.name != ''
 				if is_goto_label {
 					// A goto label declaration stays a plain `variable` with no binding
 					// annotations (it is not a struct property).
 				} else if is_field_label {
 					tok_type = sem_tok_property
-				} else if tok_type == sem_tok_variable
-					&& variable_binding_key(state.variable_scope, word) in state.receiver_parameter_variables {
-					tok_type = sem_tok_receiver_parameter
-				}
-				if tok_type == sem_tok_variable
-					&& !is_field_label
-					&& variable_binding_key(state.variable_scope, word) in state.parameter_variables {
-					tok_type = sem_tok_parameter
+				} else if bound_ok {
+					bind := bound or { Binding{} }
+					if bind.kind == .receiver && tok_type == sem_tok_variable {
+						tok_type = sem_tok_receiver_parameter
+					} else if bind.kind == .parameter && tok_type == sem_tok_variable {
+						tok_type = sem_tok_parameter
+					}
 				}
 				if tok_type >= 0 {
 					mut mod_bits := 0
 					// A field label or goto label has no scope-keyed binding, so it never
 					// matches a mutable variable, parameter or receiver — its mutability is
-					// decided by the struct definition or the label itself, which a
-					// line-based scanner cannot see. Keep it unmodified.
-					if !is_field_label && (tok_type == sem_tok_variable || tok_type == sem_tok_property
-						|| tok_type == sem_tok_parameter || tok_type == sem_tok_receiver_parameter) {
-						// A binding at the current function scope shadows a same-named
-						// module-level mutable, so only its own mutability applies.
-						local_key := variable_binding_key(state.variable_scope, word)
-						if local_key in state.mutable_variables {
-							mod_bits |= sem_mod_mutable
-						} else if !is_receiver_or_parameter_at(state, word)
-							&& variable_binding_key(0, word) in state.mutable_variables {
-							// No function-scope shadow: a module-level mutable applies.
+					// decided by the struct definition or the label itself. Keep it unmodified
+					// unless the token is a member declaration under a `mut:` section.
+					if !is_field_label && !is_goto_label
+						&& (tok_type == sem_tok_variable || tok_type == sem_tok_property
+							|| tok_type == sem_tok_parameter || tok_type == sem_tok_receiver_parameter) {
+						// A binding in scope (local, parameter, receiver, global) decides its
+						// own mutability; `mut:` struct fields are members, resolved by the
+						// member facts and applied only at their declaration site.
+						if bound_ok {
+							db := bound or { Binding{} }
+							if (db.kind == .local || db.kind == .global || db.kind == .parameter
+								|| db.kind == .receiver) && db.mutable {
+								mod_bits |= sem_mod_mutable
+							}
+						} else if is_member_decl && member.mutable {
+							// A field declared under a `mut:` section is mutable at its
+							// declaration, but never leaks to file scope.
 							mod_bits |= sem_mod_mutable
 						}
 					}
 					// constant is global-only. A mutable local that shadows a global const
 					// name is mutable, not constant.
 					if tok_type == sem_tok_variable && !is_field_label && mod_bits & sem_mod_mutable == 0
-						&& variable_binding_key(0, word) in state.constant_variables {
-						mod_bits |= sem_mod_constant
+						&& bound_ok {
+						c := bound or { Binding{} }
+						if c.kind == .constant {
+							mod_bits |= sem_mod_constant
+						}
 					}
 					// Builtin types and functions come from the default library
 					// unless they are used as a member (after a `.`).
@@ -282,53 +314,6 @@ fn call_paren_follows(line string, word_end int) bool {
 		}
 	}
 	return i < line.len && line[i] == `(`
-}
-
-// is_method_receiver_group reports whether the paren group closed by the `)` at `close`
-// is a method receiver — i.e. a method name (an identifier, an optional generic list
-// and another `(`, or an operator overload signature) begins after it — rather than an
-// ordinary parameter list. Operator overloads put an operator symbol where the method
-// name would be: `fn (v Vec) + (other Vec) Vec`.
-fn is_method_receiver_group(s string, close int) bool {
-	mut i := close + 1
-	for i < s.len && (s[i] == ` ` || s[i] == `\t`) {
-		i++
-	}
-	if i >= s.len {
-		return false
-	}
-	if is_ident_char(s[i]) {
-		// Ordinary method: an identifier method name.
-		for i < s.len && is_ident_char(s[i]) {
-			i++
-		}
-		return call_paren_follows(s, i)
-	}
-	// Operator overload: an operator symbol (e.g. `+`, `==`, `<<`, `[]`) where the
-	// method name would be, followed by the operand's `(`.
-	if is_operator_symbol_char(s[i]) {
-		for i < s.len && is_operator_symbol_char(s[i]) {
-			i++
-		}
-		return call_paren_follows(s, i)
-	}
-	return false
-}
-
-// is_operator_symbol_char reports whether `c` can appear in a V operator-overload
-// method name (`fn (a Tile) ==`, `fn (a Matrix) []`), i.e. one of the operator symbols
-// that stand where a method name would be.
-fn is_operator_symbol_char(c u8) bool {
-	return c == `+` || c == `-` || c == `*` || c == `/` || c == `%` || c == `<` || c == `>`
-		|| c == `=` || c == `!` || c == `&` || c == `|` || c == `^` || c == `[` || c == `]`
-}
-
-// is_receiver_or_parameter_at reports whether `word` is bound as a receiver or
-// parameter at the current function scope. Such a binding shadows a same-named
-// module-level mutable, so the module-level mutable must not apply to it.
-fn is_receiver_or_parameter_at(state ClassifyState, word string) bool {
-	key := variable_binding_key(state.variable_scope, word)
-	return key in state.receiver_parameter_variables || key in state.parameter_variables
 }
 
 fn classify_v_identifier_at(line string, start int, end int, word string, import_aliases map[string]bool) int {

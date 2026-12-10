@@ -124,6 +124,7 @@ fn (mut b FactBuilder) on_identifier(i int, tok LexToken, text string) {
 	// 2) const block member: `name = ...` at top-level const paren block
 	if b.in_const_block && b.paren_depth == b.const_block_paren_depth + 1 {
 		if b.is_const_name(i) {
+			b.facts.mark_decl(tok.line, tok.start)
 			bind := Binding{ name: text, kind: .constant, mutable: false, decl_line: tok.line, decl_col: tok.start }
 			b.facts.constants[text] = bind
 			b.add_binding(0, bind)
@@ -134,6 +135,7 @@ fn (mut b FactBuilder) on_identifier(i int, tok LexToken, text string) {
 	// 3) global block member
 	if b.in_global_block && b.paren_depth == b.global_block_paren_depth + 1 {
 		if b.is_global_name(i) {
+			b.facts.mark_decl(tok.line, tok.start)
 			bind := Binding{ name: text, kind: .global, mutable: true, decl_line: tok.line, decl_col: tok.start }
 			b.facts.globals[text] = bind
 			b.add_binding(0, bind)

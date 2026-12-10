@@ -139,4 +139,5 @@ fn (mut b FactBuilder) add_type_member(name string, kind MemberKind, mutable boo
 		line:    line
 		col:     col
 	}
+	b.facts.mark_decl(line, col)
 }
