@@ -68,7 +68,10 @@ fn (app &App) extract_fn_frame(content string, masked string, starts []int, offs
 // parse_extract_fn_frame reads the declaration line's parameters and the
 // locals its body declares, the only types this refactor trusts.
 fn (app &App) parse_extract_fn_frame(content string, decl_line int) ?ExtractFnFrame {
-	lines := content.split_into_lines()
+	lines := lines_of(content, line_start_offsets(content))
+	if decl_line < 0 || decl_line >= lines.len {
+		return none
+	}
 	signature := lines[decl_line]
 	mut params := map[string]string{}
 	popen := signature.index('(') or { -1 }
@@ -252,6 +255,17 @@ fn line_text_of(content string, starts []int, line int) string {
 	return content[from..to]
 }
 
+// lines_of returns every line of `content` without its terminator, indexed
+// exactly like `starts`. Unlike `split_into_lines`, it keeps the empty last
+// line after a trailing newline, which an LSP position can address.
+fn lines_of(content string, starts []int) []string {
+	mut out := []string{cap: starts.len}
+	for idx in 0 .. starts.len {
+		out << line_text_without_terminator(content, starts, idx)
+	}
+	return out
+}
+
 // declaration_line_above finds the `fn` declaration line directly above the
 // body-opening line.
 fn declaration_line_above(content string, starts []int, open_line int) ?int {
@@ -377,7 +391,7 @@ fn (mut app App) build_extract_function_action(uri string, content string, sel_r
 	if sel_end_line < sel_start_line {
 		return none
 	}
-	lines := content.split_into_lines()
+	lines := lines_of(content, starts)
 	// Whole lines only: nothing but indentation before the selection on its
 	// first line, nothing but whitespace after it on the last one.
 	head := line_text_of(content, starts, sel_start_line)
