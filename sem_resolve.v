@@ -419,26 +419,54 @@ fn (mut r SemResolver) resolve_member_app(ctx &AppResolveCtx, owner string, name
 	return none
 }
 
-// resolve_tokens_app is the phase 4 request-path pipeline: lex, build facts,
-// classify, then correct provisional tokens using the file's own module table
-// plus imported-module and index answers. Mode 'none' yields nothing.
-fn resolve_tokens_app(mut app App, uri string, content string, mode string) []SemToken {
-	if mode == 'none' {
-		return []SemToken{}
-	}
+// StageLocal is the stage 1–2 output a document cache can reuse: lex, the file
+// facts it built, and the local (unresolved) token stream. It depends only on
+// the text, so a resolution-only invalidations (an index change) re-runs stage 3
+// without re-lexing (section 8.3).
+struct StageLocal {
+mut:
+	lines []string
+	facts FileFacts
+	local []SemToken
+}
+
+// stage12_for runs stages 1–2 (lex, facts, classify) over `content`. It is the
+// text-only part of the resolver; correctness depends on nothing the index
+// knows, so the cache can hold it across index-generation changes.
+fn stage12_for(content string) StageLocal {
 	lines := content.split_into_lines()
 	lexed, _ := lex_v_source(content)
-	import_paths := parse_import_aliases(content)
 	mut import_aliases := map[string]bool{}
-	for alias, _ in import_paths {
+	for alias, _ in parse_import_aliases(content) {
 		import_aliases[alias] = true
 	}
 	facts := build_file_facts(lines, lexed)
 	mut state := build_classify_state(facts, import_aliases, facts.labels)
-	tokens := classify_v_tokens(lines, lexed, mut state)
-	mut ctx := build_app_resolve_ctx(mut app, uri, import_paths)
-	mut r := new_resolver(build_module_table(&facts), lines)
-	return r.correct_app(mut app, uri, content, &ctx, &facts, tokens, lines)
+	return StageLocal{
+		lines: lines
+		facts: facts
+		local: classify_v_tokens(lines, lexed, mut state)
+	}
+}
+
+// resolve_local runs stage 3–4 over stage 1–2 output: correct provisional tokens
+// from the file's own module table plus imported-module and index answers. Mode
+// 'none' yields nothing.
+fn resolve_local(mut app App, uri string, content string, mode string, s &StageLocal) []SemToken {
+	if mode == 'none' {
+		return []SemToken{}
+	}
+	mut ctx := build_app_resolve_ctx(mut app, uri, parse_import_aliases(content))
+	mut r := new_resolver(build_module_table(&s.facts), s.lines)
+	return r.correct_app(mut app, uri, content, &ctx, &s.facts, s.local, s.lines)
+}
+
+// resolve_tokens_app is the phase 4 request-path pipeline: lex, build facts,
+// classify, then correct provisional tokens using the file's own module table
+// plus imported-module and index answers. Mode 'none' yields nothing.
+fn resolve_tokens_app(mut app App, uri string, content string, mode string) []SemToken {
+	s := stage12_for(content)
+	return resolve_local(mut app, uri, content, mode, &s)
 }
 
 // correct_app mirrors correct but additionally types receivers with

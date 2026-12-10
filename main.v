@@ -198,10 +198,12 @@ mut:
 	fuzzy_uri_cache                     map[string]FuzzyUriSymbols        // per-file prepared keys by content fingerprint
 	semantic_token_snapshots            map[string]SemanticTokenSnapshot
 	semantic_token_sequence             u64
+	sem_doc_cache                       map[string]SemDocCache // per-document stage 1-4 cache (section 8)
+	sem_cache_request_seq               u64                    // LRU recency for the semantic-token cache
 	presentation_options                PresentationOptions
 	client_name                         string
-	supports_show_document               bool
-	reference_picker_choices             map[string]map[string]Location
+	supports_show_document              bool
+	reference_picker_choices            map[string]map[string]Location
 	supports_workspace_configuration    bool
 	configuration_request_id            string
 	configuration_dirty                 bool
@@ -1505,8 +1507,9 @@ fn (mut app App) handle_requests[T](mut reader T) {
 							code_action_provider:               true
 							execute_command_provider:           ExecuteCommandOptions{
 								commands: ['vls.runFile', 'vls.runTests', 'vls.generateTest',
-									'vls.showReferences', 'vls.pickReferences', 'vls.showImplementations',
-									'vls.showFields', 'vls.showInheritors', 'vls.showSuperinterfaces']
+									'vls.showReferences', 'vls.pickReferences',
+									'vls.showImplementations', 'vls.showFields', 'vls.showInheritors',
+									'vls.showSuperinterfaces']
 							}
 							code_lens_provider:                 CodeLensOptions{ resolve_provider: true }
 							// A paused debugger receives scoped variable lookups;

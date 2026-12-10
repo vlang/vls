@@ -5275,6 +5275,7 @@ fn (mut app App) on_did_close(request Request) {
 	}
 	app.inlay_hint_cache.delete(uri)
 	app.semantic_token_snapshots.delete(uri)
+	app.drop_sem_cache(uri)
 	if uri in app.open_files_versions {
 		app.open_files_versions.delete(uri)
 	}

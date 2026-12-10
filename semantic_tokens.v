@@ -56,13 +56,14 @@ fn tokenize_v_source(content string) []SemToken {
 
 // Syntax mode keeps classifications known without interpreting identifiers.
 // The legend stays stable across modes, so an existing delta can clear or
-// replace tokens after a configuration change.
+// replace tokens after a configuration change. `semantic_tokens_for` is the
+// cache-aware pipeline (phase 5); syntax mode drops the non-lexical kinds from
+// its result so repeated requests answer from the cache.
 fn tokenize_v_source_for_mode(mut app App, uri string, content string, mode string) []SemToken {
-	if mode == 'none' { return []SemToken{} }
-	// The handlers use the resolved pipeline so provisional tokens are corrected
-	// from the file's own module table and, in phase 4, from imported-module and
-	// index answers — still without a compiler.
-	tokens := resolve_tokens_app(mut app, uri, content, mode)
+	if mode == 'none' {
+		return []SemToken{}
+	}
+	tokens := app.semantic_tokens_for(uri, content, mode)
 	if mode == 'syntax' {
 		return tokens.filter(it.type_idx in [sem_tok_keyword, sem_tok_comment, sem_tok_string,
 			sem_tok_number, sem_tok_macro])
