@@ -6,6 +6,17 @@ module main
 // assertions read type_idx/mod_bits exactly as the encoder would; spans are
 // covered separately.
 
+// sem_test_resolve is the pure stage 3 pipeline used by the fixtures: lex, build
+// facts, classify, then correct provisional tokens from the file's own module
+// table. It lives in _test scope (the caller-visible `resolve_file_tokens`
+// wrapper was removed from production), so the production build never compiles
+// it and no "unused function" notice is emitted.
+fn sem_test_resolve(content string) []SemToken {
+	s := stage12_for(content)
+	mut r := new_resolver(build_module_table(&s.facts), s.lines)
+	return r.correct(&s.facts, s.local, s.lines)
+}
+
 // sem_r_find returns every token of `name` on `line` in `tokens`.
 fn sem_r_find(tokens []SemToken, lines []string, line int, name string) []SemToken {
 	l := if line < lines.len { lines[line] } else { '' }
@@ -19,7 +30,7 @@ fn test_resolver_type_conversion_call() {
 		'fn build() { w := widget{5}\n\tz := widget(w) }\n'
 	lines := content.split_into_lines()
 	without := tokenize_v_source(content)
-	with := resolve_file_tokens(content)
+	with := sem_test_resolve(content)
 	// The conversion `widget(w)` on line 2 must be `type`, not `function`.
 	conv := sem_r_find(with, lines, 2, 'widget')
 	assert conv.len == 1, 'one widget on line 2, got ${conv.len}'
@@ -34,7 +45,7 @@ fn test_resolver_bare_function_reference() {
 	content := 'fn helper() {}\n' +
 		'fn main() { f := helper }\n'
 	lines := content.split_into_lines()
-	tokens := resolve_file_tokens(content)
+	tokens := sem_test_resolve(content)
 	use := sem_r_find(tokens, lines, 1, 'helper')
 	assert use.len == 1, 'one helper use, got ${use.len}'
 	assert use[0].type_idx == sem_tok_function, 'bare `helper` reference is a function'
@@ -72,7 +83,7 @@ fn test_resolver_const_reference_stable() {
 		'fn main() { n := MaxValue }\n'
 	lines := content.split_into_lines()
 	a := tokenize_v_source(content)
-	b := resolve_file_tokens(content)
+	b := sem_test_resolve(content)
 	// The resolver must not change a bound const reference's span or kind.
 	use_a := sem_r_find(a, lines, 1, 'MaxValue')
 	use_b := sem_r_find(b, lines, 1, 'MaxValue')
@@ -87,7 +98,7 @@ fn test_resolver_global_reference_stable() {
 		'fn main() { counter++ }\n'
 	lines := content.split_into_lines()
 	a := tokenize_v_source(content)
-	b := resolve_file_tokens(content)
+	b := sem_test_resolve(content)
 	use_a := sem_r_find(a, lines, 1, 'counter')
 	use_b := sem_r_find(b, lines, 1, 'counter')
 	assert use_a.len == 1 && use_b.len == 1, 'one counter reference each pass'
@@ -102,7 +113,7 @@ fn test_resolver_method_call_keeps_method() {
 		'fn (v Vec2) mag() int { return 0 }\n' +
 		'fn main() { p := Vec2{0, 0}\n\tq := p.mag() }\n'
 	lines := content.split_into_lines()
-	tokens := resolve_file_tokens(content)
+	tokens := sem_test_resolve(content)
 	use := sem_r_find(tokens, lines, 4, 'mag')
 	assert use.len == 1, 'one mag() call, got ${use.len}'
 	assert use[0].type_idx == sem_tok_method, 'method call `p.mag()` stays a method'
@@ -115,7 +126,7 @@ fn test_resolver_callable_field_is_property() {
 		'fn main() { h := Handler{}\n\th.callback() }\n'
 	lines := content.split_into_lines()
 	without := tokenize_v_source(content)
-	with := resolve_file_tokens(content)
+	with := sem_test_resolve(content)
 	use := sem_r_find(with, lines, 2, 'callback')
 	assert use.len == 1, 'one callback() call, got ${use.len}'
 	assert use[0].type_idx == sem_tok_property, 'callable field `.callback()` is a property'
@@ -131,7 +142,7 @@ fn test_resolver_method_reference_is_method() {
 		'fn main() { p := Vec2{0, 0}\n\tq := p.mag }\n'
 	lines := content.split_into_lines()
 	without := tokenize_v_source(content)
-	with := resolve_file_tokens(content)
+	with := sem_test_resolve(content)
 	use := sem_r_find(with, lines, 4, 'mag')
 	assert use.len == 1, 'one mag reference, got ${use.len}'
 	assert use[0].type_idx == sem_tok_method, 'method reference `.mag` is a method'
@@ -147,7 +158,7 @@ fn test_resolver_field_access_is_property() {
 	content := 'struct Vec2 { mut:\n\tx int\n}\n' +
 		'fn (v Vec2) set() { v.x = 1 }\n'
 	lines := content.split_into_lines()
-	tokens := resolve_file_tokens(content)
+	tokens := sem_test_resolve(content)
 	use := sem_r_find(tokens, lines, 3, 'x')
 	assert use.len == 1, 'one x access, got ${use.len}'
 	assert use[0].type_idx == sem_tok_property, 'field access `.x` is a property'
@@ -161,7 +172,7 @@ fn test_resolver_preserves_spans() {
 		'fn (b Body) vel() {}\n' +
 		'fn main() { x := Accel\n\ty := b.vel() }\n'
 	a := tokenize_v_source(content)
-	b := resolve_file_tokens(content)
+	b := sem_test_resolve(content)
 	assert a.len == b.len, 'same token count, got ${a.len} vs ${b.len}'
 	for i in 0 .. a.len {
 		assert a[i].line == b[i].line, 'line ${i}'

@@ -9,6 +9,14 @@ import time
 // drops the entry, and the map stays LRU-bounded — plus an A/B p50/p95 latency
 // comparison against the uncached pipeline on the same source.
 
+// sem_test_cache_app_resolve is the uncached phase 4 path used as the A/B
+// baseline: resolve_local over a fresh stage-1/2 pass. Test-only, so the
+// production build never compiles it and emits no "unused function" notice.
+fn sem_test_cache_app_resolve(mut app App, uri string, content string, mode string) []SemToken {
+	s := stage12_for(content)
+	return resolve_local(mut app, uri, content, mode, &s)
+}
+
 fn sem_cache_app() &App {
 	return &App{
 		text:                  ''
@@ -127,9 +135,9 @@ fn test_sem_cache_bound_holds() {
 }
 
 // test_sem_cache_ab_latency measures the A/B gap: the uncached pipeline
-// (resolve_tokens_app, the phase 4 path) versus the post-change cached path
-// (semantic_tokens_for on a warm cache), reporting p50/p95 for both on a
-// representative multi-function source. The gate reports these numbers and
+// (`resolve_local` over stage12_for, the phase 4 path) versus the post-change
+// cached path (semantic_tokens_for on a warm cache), reporting p50/p95 for both
+// on a representative multi-function source. The gate reports these numbers and
 // asserts the warm cached p50 stays well within budget.
 fn test_sem_cache_ab_latency() {
 	mut app := sem_cache_app()
@@ -154,7 +162,7 @@ fn test_sem_cache_ab_latency() {
 	mut cached_us := []i64{}
 	for _ in 0 .. runs {
 		sw0 := time.new_stopwatch()
-		_ = resolve_tokens_app(mut app, uri, content, 'full')
+		_ = sem_test_cache_app_resolve(mut app, uri, content, 'full')
 		baseline_us << sw0.elapsed().microseconds()
 
 		sw1 := time.new_stopwatch()
