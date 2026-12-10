@@ -53,6 +53,7 @@ fn (mut b FactBuilder) on_punct(i int, tok LexToken, text string) {
 						mutable:   b.fn_receiver_mut
 						decl_line: b.fn_start_line
 						decl_col:  0
+						typ:       b.fn_receiver_type
 					})
 				}
 				for p in b.fn_params {

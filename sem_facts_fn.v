@@ -122,7 +122,50 @@ fn (mut b FactBuilder) handle_param_ident(i int, tok LexToken, text string) {
 		mutable:   mutable
 		decl_line: tok.line
 		decl_col:  tok.start
+		typ:       b.fn_param_type_after(i)
 	}
+}
+
+// fn_param_type_after returns the declared type that follows the parameter name
+// at index `i` inside its paren group, or '' when the code is too involved to
+// read cheaply. It skips sigils (`&`, `!`, `?`), generic lists and the `mut`/
+// `shared` markers to land on the type identifier, e.g. `name Type` -> `Type`.
+fn (b &FactBuilder) fn_param_type_after(i int) string {
+	mut j := i + 1
+	mut limit := 0
+	for j < b.tokens.len && limit < 20 {
+		t := b.tokens[j]
+		if t.kind == .comment {
+			j++
+			limit++
+			continue
+		}
+		txt := b.token_text(t)
+		if t.kind == .identifier {
+			// The type identifier: skip a preceding generic list already handled.
+			return txt
+		}
+		if t.kind == .keyword && txt in ['mut', 'shared'] {
+			j++
+			limit++
+			continue
+		}
+		// `[` opens a type-arg/generic list: skip to its matching `]`.
+		if t.kind == .punct && txt == '[' {
+			j++
+			limit++
+			continue
+		}
+		// A type sigil or attribute before the type.
+		if t.kind == .punct && txt in ['&', '*', '!', '?'] {
+			j++
+			limit++
+			continue
+		}
+		// End of this parameter: ',' or ')'
+		return ''
+	}
+	return ''
 }
 
 fn (mut b FactBuilder) maybe_local_decl(i int, tok LexToken, text string) {
@@ -145,8 +188,63 @@ fn (mut b FactBuilder) maybe_local_decl(i int, tok LexToken, text string) {
 			mutable:   mutable
 			decl_line: tok.line
 			decl_col:  tok.start
+			typ:       b.fn_local_type_after(i)
 		})
 	}
+}
+
+// fn_local_type_after returns the constructor type of a `name := Type{...}` /
+// `name := &Type{...}` / `name := Type(...)` declaration starting at index `i`
+// (past the `:=`), or '' when the initializer is not a plain typed constructor.
+// The lexer splits `:=` into `:` and `=`, so both spellings are handled.
+fn (b &FactBuilder) fn_local_type_after(i int) string {
+	mut j := i + 1
+	mut limit := 0
+	for j < b.tokens.len && limit < 40 {
+		t := b.tokens[j]
+		if t.kind == .comment {
+			j++
+			limit++
+			continue
+		}
+		txt := b.token_text(t)
+		if t.kind == .punct && (txt == ':=' || txt == ':') {
+			// consume a `:=`, or a `:` (and its following `=`) of the split form
+			j++
+			limit++
+			if txt == ':' && j < b.tokens.len {
+				t2 := b.tokens[j]
+				if t2.kind == .punct && b.token_text(t2) == '=' {
+					j++
+					limit++
+				}
+			}
+			continue
+		}
+		if t.kind == .identifier {
+			mut k := j + 1
+			for k < b.tokens.len && limit < 40 {
+				k2 := b.tokens[k]
+				if k2.kind == .comment {
+					k++
+					continue
+				}
+				ktxt := b.token_text(k2)
+				if k2.kind == .punct && (ktxt == '{' || ktxt == '(') {
+					return txt
+				}
+				break
+			}
+			return ''
+		}
+		if t.kind == .punct && txt in ['&', '[', '*', '!'] {
+			j++
+			limit++
+			continue
+		}
+		return ''
+	}
+	return ''
 }
 
 fn (b &FactBuilder) is_decl_name_in_assign(i int) bool {

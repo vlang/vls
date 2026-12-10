@@ -19,11 +19,17 @@ fn semantic_token_modifiers() []string {
 
 // SemToken holds the absolute position and classification of one semantic token.
 struct SemToken {
+mut:
 	line     int
 	start    int
 	length   int
 	type_idx int
 	mod_bits int
+	// provisional marks a token the local classifier resolved by heuristic
+	// (step 4 of section 5.2) rather than by a binding, member or declaration,
+	// so the resolver may correct it from the module table. It is internal:
+	// encode_semantic_tokens ignores it, so the wire shape is unchanged.
+	provisional bool
 }
 
 // ByteSpan is an inclusive/exclusive byte range `[start, end)` in a line, used to carry
@@ -53,7 +59,9 @@ fn tokenize_v_source(content string) []SemToken {
 // replace tokens after a configuration change.
 fn tokenize_v_source_for_mode(content string, mode string) []SemToken {
 	if mode == 'none' { return []SemToken{} }
-	tokens := tokenize_v_source(content)
+	// The handlers use the resolved pipeline so provisional tokens are corrected
+	// from the file's own module table (stage 3), still without a compiler.
+	tokens := resolve_file_tokens(content)
 	if mode == 'syntax' {
 		return tokens.filter(it.type_idx in [sem_tok_keyword, sem_tok_comment, sem_tok_string,
 			sem_tok_number, sem_tok_macro])

@@ -18,6 +18,10 @@ struct Binding {
 	mutable   bool
 	decl_line int
 	decl_col  int
+	// typ is the declared type of a parameter, receiver or constructor-init
+	// local when the builder can see it cheaply ('' when unknown). The resolver
+	// uses it to type a receiver so it can correct method<>property<>function.
+	typ string
 }
 
 struct Scope {
