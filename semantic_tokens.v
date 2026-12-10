@@ -57,11 +57,12 @@ fn tokenize_v_source(content string) []SemToken {
 // Syntax mode keeps classifications known without interpreting identifiers.
 // The legend stays stable across modes, so an existing delta can clear or
 // replace tokens after a configuration change.
-fn tokenize_v_source_for_mode(content string, mode string) []SemToken {
+fn tokenize_v_source_for_mode(mut app App, uri string, content string, mode string) []SemToken {
 	if mode == 'none' { return []SemToken{} }
 	// The handlers use the resolved pipeline so provisional tokens are corrected
-	// from the file's own module table (stage 3), still without a compiler.
-	tokens := resolve_file_tokens(content)
+	// from the file's own module table and, in phase 4, from imported-module and
+	// index answers — still without a compiler.
+	tokens := resolve_tokens_app(mut app, uri, content, mode)
 	if mode == 'syntax' {
 		return tokens.filter(it.type_idx in [sem_tok_keyword, sem_tok_comment, sem_tok_string,
 			sem_tok_number, sem_tok_macro])
@@ -95,7 +96,7 @@ fn (mut app App) handle_semantic_tokens(request Request) Response {
 		}
 	}
 	lines := content.split_into_lines()
-	raw_tokens := convert_tokens_to_encoding(tokenize_v_source_for_mode(content, mode), lines, app.position_encoding)
+	raw_tokens := convert_tokens_to_encoding(tokenize_v_source_for_mode(mut app, uri, content, mode), lines, app.position_encoding)
 	encoded := encode_semantic_tokens(raw_tokens)
 	return Response{
 		id:     request.id
@@ -131,7 +132,7 @@ fn (mut app App) handle_semantic_tokens_range(request Request) Response {
 		}
 	}
 	lines := content.split_into_lines()
-	raw_tokens := convert_tokens_to_encoding(tokenize_v_source_for_mode(content, mode), lines, app.position_encoding)
+	raw_tokens := convert_tokens_to_encoding(tokenize_v_source_for_mode(mut app, uri, content, mode), lines, app.position_encoding)
 	start_line := params.range.start.line
 	start_char := params.range.start.char
 	end_line := params.range.end.line

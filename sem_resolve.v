@@ -2,6 +2,8 @@
 // Use of this source code is governed by a GPL license that can be found in the LICENSE file.
 module main
 
+import os
+
 // Stage 3 of the semantic-token pipeline: the resolver (semantic-tokens
 // architecture section 6). It upgrades only the provisional tokens the stage 2
 // classifier marked, using this file's own module table built from FileFacts.
@@ -243,6 +245,270 @@ fn (mut r SemResolver) correct(facts &FileFacts, tokens []SemToken, lines []stri
 			owner := receiver_type_of(facts, receiver, tok.line)
 			if owner != '' {
 				info := r.resolve_member(owner, word) or { SemSymbol{} }
+				if tok.type_idx == sem_tok_method && info.class == .property {
+					t.type_idx = sem_tok_property
+				} else if tok.type_idx == sem_tok_property && info.class == .method {
+					t.type_idx = sem_tok_method
+				}
+				if info.mutable {
+					t.mod_bits |= sem_mod_mutable
+				}
+			}
+		}
+		out << t
+	}
+	return out
+}
+
+// ---------------------------------------------------------------------------
+// Phase 4: app-aware resolution. The sections below extend the phase 3 resolver
+// with answers that live outside the file's own module table: imported module
+// symbols (`alias.name`) and receiver types the index can type (via
+// `expression_type`), including field mutability. It never forces a compiler:
+// an answer the index does not hold (use_compiler) is left to the heuristic.
+// The pure `resolve_file_tokens` above is unchanged, so the corpus baseline and
+// the no-IO resolve path still hold.
+
+// AppResolveCtx is the server-state a resolution pass may read. It is built
+// from the in-memory index and already-open files only, so building it does not
+// read from disk or run a compiler.
+struct AppResolveCtx {
+mut:
+	// import_symbols maps "alias.name" -> symbol class from each imported
+	// module's public completions.
+	import_symbols map[string]SemSymbol
+	// member_mutability records whether each struct field (of any indexed
+	// type) sits under a `mut:` / `pub mut:` section, keyed by "Type.field".
+	// Presence of a key already means the name is a field of that type.
+	member_mutability map[string]bool
+	// type_methods records which names are methods on an indexed type, keyed
+	// by "Type.name", so a receiver's method call resolves without the index's
+	// disk-walking member lookup.
+	type_methods map[string]bool
+}
+
+// module_completion_symbol maps an indexed public-completion item's kind to a
+// resolver symbol class. V top-level declarations are types, functions, consts
+// or (`__global`) globals; kind 6 is therefore a global.
+fn module_completion_symbol(item Detail) SemSymbol {
+	match item.kind {
+		21 { // CompletionItemKind.Constant
+			return SemSymbol{ class: .constant }
+		}
+		6 { // CompletionItemKind.Variable -> __global
+			return SemSymbol{
+				class:     .global
+				mutable:   true
+				is_global: true
+			}
+		}
+		22, 13, 8, 7 { // Struct / Enum / Interface / Class
+			return SemSymbol{ class: .typ }
+		}
+		else {
+			return SemSymbol{ class: .function }
+		}
+	}
+}
+
+// build_app_resolve_ctx collects the imported-module symbol tables and the field
+// mutability facts the resolver may use, without IO: only indexed entries that
+// already live in-memory are consulted.
+fn build_app_resolve_ctx(mut app App, uri string, import_paths map[string]string) AppResolveCtx {
+	mut ctx := AppResolveCtx{}
+	work_dir := os.dir(uri_to_path(uri))
+	for alias, module_path in import_paths {
+		dir := app.resolve_indexed_import_module_dir(module_path, work_dir)
+		if dir == '' {
+			continue
+		}
+		for indexed_uri in app.indexed_uris_in_dir(dir) {
+			entry := app.symbol_index[indexed_uri] or { continue }
+			for item in entry.public_module_completions {
+				if item.label != '' {
+					ctx.import_symbols['${alias}.${item.label}'] = module_completion_symbol(item)
+				}
+			}
+			for k, v in entry.member_mutability {
+				ctx.member_mutability[k] = v
+			}
+			for sym in entry.doc_symbols {
+				if sym.kind == sym_kind_struct {
+					base := normalize_receiver_type(sym.name)
+					if base != '' {
+						for field in sym.children {
+							if field.kind == sym_kind_field {
+								ctx.member_mutability['${base}.${field.name}'] = ctx.member_mutability['${base}.${field.name}'] or { false }
+							}
+						}
+					}
+				} else if sym.kind == sym_kind_method {
+					// Method symbols are named `(recv &Type) name`; recover the
+					// receiver's bare type and the method name.
+					name := sym.name
+					if name.starts_with('(') {
+						if close := name.index(')') {
+							if space := name.index_after(' ', close + 1) {
+								base := member_receiver_base(name[1..close])
+								method_name := name[space + 1..].trim_space()
+								if base != '' && method_name != '' {
+									ctx.type_methods['${base}.${method_name}'] = true
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+	return ctx
+}
+
+// member_receiver_base reduces a receiver/owner type to the bare struct name
+// used as the member_mutability and module-table key (strip `&`, `[]` and any
+// `module.` qualifier).
+fn member_receiver_base(owner_type string) string {
+	return owner_type.all_after('&').all_before('[').all_after('.')
+}
+
+// resolve_qualified answers an imported-module reference `alias.name`.
+fn (r &SemResolver) resolve_qualified(ctx &AppResolveCtx, alias string, name string) ?SemSymbol {
+	return ctx.import_symbols['${alias}.${name}'] or { none }
+}
+
+// apply_bare_info writes the class-derived token kind/modifiers for a bare name.
+fn apply_bare_info(mut t SemToken, info SemSymbol) {
+	if info.class == .typ {
+		t.type_idx = sem_tok_type
+	} else if info.class == .function {
+		t.type_idx = sem_tok_function
+	} else if info.class == .constant {
+		t.type_idx = sem_tok_variable
+		t.mod_bits |= sem_mod_constant
+	} else if info.class == .global {
+		t.type_idx = sem_tok_variable
+		t.mod_bits |= sem_mod_mutable
+	}
+}
+
+// resolve_member_app answers `name` on a receiver of `owner`, first from the
+// file's own module table and then from the in-memory index. Because it reads
+// only already-indexed entries, it never walks the disk or runs a compiler.
+fn (mut r SemResolver) resolve_member_app(ctx &AppResolveCtx, owner string, name string) ?SemSymbol {
+	if info := r.resolve_member(owner, name) {
+		return info
+	}
+	base := member_receiver_base(owner)
+	if base == '' {
+		return none
+	}
+	// A field of an indexed type carries its mutability; presence means the
+	// name is a real field (the index records every field, mutable or not).
+	key := '${base}.${name}'
+	if key in ctx.member_mutability {
+		return SemSymbol{
+			class:   .property
+			mutable: ctx.member_mutability[key]
+		}
+	}
+	if ctx.type_methods['${base}.${name}'] {
+		return SemSymbol{
+			class: .method
+		}
+	}
+	return none
+}
+
+// resolve_tokens_app is the phase 4 request-path pipeline: lex, build facts,
+// classify, then correct provisional tokens using the file's own module table
+// plus imported-module and index answers. Mode 'none' yields nothing.
+fn resolve_tokens_app(mut app App, uri string, content string, mode string) []SemToken {
+	if mode == 'none' {
+		return []SemToken{}
+	}
+	lines := content.split_into_lines()
+	lexed, _ := lex_v_source(content)
+	import_paths := parse_import_aliases(content)
+	mut import_aliases := map[string]bool{}
+	for alias, _ in import_paths {
+		import_aliases[alias] = true
+	}
+	facts := build_file_facts(lines, lexed)
+	mut state := build_classify_state(facts, import_aliases, facts.labels)
+	tokens := classify_v_tokens(lines, lexed, mut state)
+	mut ctx := build_app_resolve_ctx(mut app, uri, import_paths)
+	mut r := new_resolver(build_module_table(&facts), lines)
+	return r.correct_app(mut app, uri, content, &ctx, &facts, tokens, lines)
+}
+
+// correct_app mirrors correct but additionally types receivers with
+// `expression_type` (falling back to the file-local binding type) and resolves
+// imported `alias.name` references from the index. Non-provisional tokens and
+// anything the index cannot answer pass through unchanged.
+fn (mut r SemResolver) correct_app(mut app App, uri string, content string, ctx &AppResolveCtx, facts &FileFacts, tokens []SemToken, lines []string) []SemToken {
+	if tokens.len == 0 {
+		return tokens
+	}
+	mut out := []SemToken{cap: tokens.len}
+	for tok in tokens {
+		if !tok.provisional {
+			out << tok
+			continue
+		}
+		line_txt := if tok.line < lines.len { lines[tok.line] } else { '' }
+		word := token_word(tok, line_txt)
+		mut t := tok
+		if tok.type_idx == sem_tok_variable || tok.type_idx == sem_tok_type {
+			// A bare name. A leading `alias.` makes it an imported symbol;
+			// otherwise correct as a file-local name.
+			qualifier := r.receiver_word(tok, line_txt)
+			if qualifier != '' {
+				if info := r.resolve_qualified(ctx, qualifier, word) {
+					apply_bare_info(mut t, info)
+					out << t
+					continue
+				}
+			} else {
+				r.correct_bare(mut t, word)
+			}
+		} else if tok.type_idx == sem_tok_function {
+			qualifier := r.receiver_word(tok, line_txt)
+			if qualifier != '' {
+				if info := r.resolve_qualified(ctx, qualifier, word) {
+					apply_bare_info(mut t, info)
+					out << t
+					continue
+				}
+			}
+			if bare_call_before(line_txt, tok) {
+				// `Name(` where Name is a declared type is a conversion/ctor.
+				info := r.resolve_bare(word) or { SemSymbol{} }
+				if info.class == .typ {
+					t.type_idx = sem_tok_type
+				}
+			}
+		} else if tok.type_idx == sem_tok_method || tok.type_idx == sem_tok_property {
+			receiver := r.receiver_word(tok, line_txt)
+			// A module-qualified member reference `alias.name` resolves against
+			// the imported module, whatever the heuristic called the member.
+			if receiver != '' {
+				if info := r.resolve_qualified(ctx, receiver, word) {
+					apply_bare_info(mut t, info)
+					out << t
+					continue
+				}
+			}
+			mut owner := receiver_type_of(facts, receiver, tok.line)
+			if owner == '' {
+				owner = app.expression_type(uri, content, receiver, Position{
+					line: tok.line
+					char: tok.start
+				})
+			}
+			if owner != '' {
+				info := r.resolve_member_app(ctx, owner, word) or {
+					SemSymbol{}
+				}
 				if tok.type_idx == sem_tok_method && info.class == .property {
 					t.type_idx = sem_tok_property
 				} else if tok.type_idx == sem_tok_property && info.class == .method {
