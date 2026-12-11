@@ -587,25 +587,47 @@ fn (mut r SemResolver) correct_app(mut app App, uri string, content string, ctx 
 				}
 			}
 			mut owner := receiver_type_of(facts, receiver, tok.line)
-			if owner == '' {
+			// Resolve the member against `owner` when the file-local binding type
+			// names a real member. The binding's `typ` can be mis-derived when a
+			// `:=` local is initialized by a function call (`f := new_fixture()`):
+			// the facts builder may type it as the bare function name, so
+			// `resolve_member_app` finds no member and the mutable-on-member
+			// answer is silently dropped. Fall back to the index-aware
+			// `expression_type` owner whenever the first owner resolves nothing,
+			// so a `mut:` field access on such a local stays deterministic.
+
+			// Helper set only when a member answer is actually known.
+			mut member_known := false
+			mut info := SemSymbol{}
+			if owner != '' {
+				if it := r.resolve_member_app(ctx, owner, word) {
+					info = it
+					member_known = true
+				}
+			}
+			if !member_known {
 				// A chain receiver (`w.inner.x`) is not a bare binding: `inner`
 				// is a field of `w`, so typing the bare `receiver` returns ''.
 				// Extract the full member chain on the token's line and type
 				// that instead, so `owner` is the concrete type of the whole
 				// expression (`Pt` for `w.inner`), which resolves the field
 				// and its mutability. For a single-level receiver (`q.x`) the
-				// full expression is just `q` and behaves as before.
+				// full expression is just `q` and behaves as before. The same
+				// path also repairs the binding-typ mis-derivation above.
 				receiver_expr := member_expression_at_cursor(line_txt, tok.start,
 					app.position_encoding)
 				owner = app.expression_type(uri, content, receiver_expr, Position{
 					line: tok.line
 					char: tok.start
 				})
-			}
-			if owner != '' {
-				info := r.resolve_member_app(ctx, owner, word) or {
-					SemSymbol{}
+				if owner != '' {
+					if it := r.resolve_member_app(ctx, owner, word) {
+						info = it
+						member_known = true
+					}
 				}
+			}
+			if member_known {
 				if tok.type_idx == sem_tok_method && info.class == .property {
 					t.type_idx = sem_tok_property
 				} else if tok.type_idx == sem_tok_property && info.class == .method {
