@@ -616,14 +616,38 @@ fn (mut r SemResolver) correct_app(mut app App, uri string, content string, ctx 
 				// path also repairs the binding-typ mis-derivation above.
 				receiver_expr := member_expression_at_cursor(line_txt, tok.start,
 					app.position_encoding)
-				owner = app.expression_type(uri, content, receiver_expr, Position{
-					line: tok.line
-					char: tok.start
-				})
-				if owner != '' {
-					if it := r.resolve_member_app(ctx, owner, word) {
-						info = it
-						member_known = true
+				// Fast path: a simple receiver that is a file-local binding is
+				// typed from the already-parsed `facts` (stage 1) instead of
+				// re-scanning the source. `expression_type` -> `operand_type` ->
+				// `local_scope_bindings_in_lines` re-splits and re-scans the whole
+				// file for every provisional member token (the p4 hot cost). We
+				// commit to the facts answer only when its binding `typ` resolves
+				// a real member; a binding whose `typ` is mis-derived (a `:=`
+				// local initialized by a function call carries the function name,
+				// not its return type) resolves nothing, so we fall through to
+				// `expression_type` exactly as before, which repairs that
+				// mis-derivation. Committing only on a real member keeps this a
+				// pure optimization. A chain receiver (`w.inner.x`) never names a
+				// binding and always falls through unchanged.
+				if bind := facts.binding_at(receiver_expr, tok.line, tok.start) {
+					if bind.typ != '' {
+						if it := r.resolve_member_app(ctx, bind.typ, word) {
+							owner = bind.typ
+							info = it
+							member_known = true
+						}
+					}
+				}
+				if !member_known {
+					owner = app.expression_type(uri, content, receiver_expr, Position{
+						line: tok.line
+						char: tok.start
+					})
+					if owner != '' {
+						if it := r.resolve_member_app(ctx, owner, word) {
+							info = it
+							member_known = true
+						}
 					}
 				}
 			}
