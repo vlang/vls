@@ -104,13 +104,6 @@ const semantic_comptime_variables = ['VROOT', 'VMODROOT', 'VEXEROOT', 'FN', 'MET
 // vfmt off
 const digit_chars = [`0`, `1`, `2`, `3`, `4`, `5`, `6`, `7`, `8`, `9`]!
 
-const num_literal_chars = [
-	`0`, `1`, `2`, `3`, `4`, `5`, `6`, `7`, `8`, `9`,
-	`.`, `_`, `x`, `X`, `o`, `O`,
-	`a`, `b`, `c`, `d`, `e`, `f`,
-	`A`, `B`, `C`, `D`, `E`, `F`
-]!
-
 const up_alpha_chars = [
 	`A`, `B`, `C`, `D`, `E`, `F`, `G`, `H`, `I`, `J`, `K`, `L`, `M`,
 	`N`, `O`, `P`, `Q`, `R`, `S`, `T`, `U`, `V`, `W`, `X`, `Y`, `Z`
@@ -595,17 +588,10 @@ fn lex_v_code(line string, from int, to int, line_idx int, mut state LexState, m
 			continue
 		}
 
-		// Number literal (integer or float).
+		// Number literal (integer, float, or `0x`/`0o`/`0b` base literal).
 		if c in digit_chars {
 			start := col
-			for col < n {
-				ch := line[col]
-				if ch in num_literal_chars {
-					col++
-				} else {
-					break
-				}
-			}
+			col = lex_number_end(line, col, n)
 			tokens << LexToken{
 				line:  line_idx
 				start: start
@@ -678,6 +664,92 @@ fn lex_v_code(line string, from int, to int, line_idx int, mut state LexState, m
 	}
 }
 
+// lex_number_end returns the byte index one past a V number literal that begins
+// at `start` in `line` (length `n`). It recognises decimal integers and floats,
+// `0x`/`0o`/`0b` base literals and float exponents, and it will not swallow the
+// dot of a range operator: a `.` directly followed by another `.` ends the
+// number, so `0..limit` lexes as `0`, `..`, `limit`. Base letters are only
+// consumed under their own `0x`/`0o`/`0b` prefix, so an identifier bound such as
+// `0..count` or `5..freq` is not truncated by greedy hex/octal digit greed.
+fn lex_number_end(line string, start int, n int) int {
+	mut i := start
+	// Base literals: 0x / 0o / 0b.
+	if i + 2 <= n && line[i] == `0` && line[i + 1] in [`x`, `X`, `o`, `O`, `b`, `B`] {
+		base := line[i + 1]
+		i += 2
+		for i < n {
+			c := line[i]
+			if is_base_digit(base, c) || c == `_` {
+				i++
+			} else if c == `.` && !(i + 1 < n && line[i + 1] == `.`) {
+				// A hex-float point (`0x1.8`); a range dot does not continue it.
+				i++
+			} else if c in [`p`, `P`] && is_float_exp_tail(line, i, n) {
+				i = lex_exp_digits(line, i + 1, n)
+			} else {
+				break
+			}
+		}
+		return i
+	}
+	// Decimal integer / float / exponent.
+	mut saw_dot := false
+	for i < n {
+		c := line[i]
+		if c.is_digit() || c == `_` {
+			i++
+		} else if c == `.` && !saw_dot && !(i + 1 < n && line[i + 1] == `.`) {
+			// A float point only when not the first dot of a `..` range operator.
+			saw_dot = true
+			i++
+		} else if c in [`e`, `E`] && is_float_exp_tail(line, i, n) {
+			i = lex_exp_digits(line, i + 1, n)
+		} else {
+			break
+		}
+	}
+	return i
+}
+
+// is_base_digit reports whether `c` is a valid digit for a literal with the given
+// base sigil (`x`/`X` hex, `o`/`O` octal, otherwise binary).
+fn is_base_digit(base u8, c u8) bool {
+	return match base {
+		`x`, `X` { is_hex_digit(c) }
+		`o`, `O` { c >= `0` && c <= `7` }
+		else { c == `0` || c == `1` }
+	}
+}
+
+// is_hex_digit reports whether `c` is `0`-`9`, `a`-`f` or `A`-`F`.
+fn is_hex_digit(c u8) bool {
+	return (c >= `0` && c <= `9`) || (c >= `a` && c <= `f`) || (c >= `A` && c <= `F`)
+}
+
+// is_float_exp_tail reports whether the float exponent marker at `at` is really
+// an exponent: it must be followed by digits (optionally signed), so an `e` that
+// begins an identifier (`values[0..end]`) does not start an exponent.
+fn is_float_exp_tail(line string, at int, n int) bool {
+	mut i := at + 1
+	if i < n && line[i] in [`+`, `-`] {
+		i++
+	}
+	return i < n && line[i].is_digit()
+}
+
+// lex_exp_digits advances past the digits (and an optional leading sign) of a
+// float exponent that begins immediately after the `e`/`E`/`p`/`P` marker.
+fn lex_exp_digits(line string, i int, n int) int {
+	mut j := i
+	if j < n && line[j] in [`+`, `-`] {
+		j++
+	}
+	for j < n && (line[j].is_digit() || line[j] == `_`) {
+		j++
+	}
+	return j
+}
+
 // lex_attribute emits the `@[` opener of a V attribute as an `attribute`
 // token and scans the rest of its content. `col` points at the `@` on entry and
 // moves past the closing `]` (or to end-of-line if the attribute spans lines).
@@ -743,13 +815,7 @@ fn lex_attribute_content(line string, col int, n int, line_idx int, mut state Le
 		// Number argument values.
 		if c in digit_chars {
 			start := i
-			for i < n {
-				if line[i] in num_literal_chars {
-					i++
-				} else {
-					break
-				}
-			}
+			i = lex_number_end(line, i, n)
 			tokens << LexToken{
 				line:  line_idx
 				start: start
