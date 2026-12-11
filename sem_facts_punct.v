@@ -239,6 +239,7 @@ fn (mut b FactBuilder) add_control_flow_bindings(i int, scope_idx int) {
 	mut j := i - 1
 	mut paren := 0
 	mut bracket := 0
+	mut brace_bal := 0
 	for j >= 0 {
 		t := b.tokens[j]
 		if t.kind == .punct {
@@ -252,7 +253,24 @@ fn (mut b FactBuilder) add_control_flow_bindings(i int, scope_idx int) {
 				'[' {
 					if bracket > 0 { bracket-- }
 				}
-				'{' { break } // hit previous block
+				'}' {
+					brace_bal++
+				}
+				'{' {
+					// A `{` inside the current header's brackets/parens belongs to
+					// a struct literal or closure (e.g. `for t in [Box{}] {`), not
+					// a block opener: balance it against a preceding `}` and keep
+					// walking so the backward scan still reaches the controlling
+					// `for`/`if`. Only an unmatched `{` at paren/bracket depth 0
+					// ends a previous block and stops the walk.
+					if paren > 0 || bracket > 0 || brace_bal > 0 {
+						if brace_bal > 0 {
+							brace_bal--
+						}
+					} else {
+						break
+					}
+				}
 				else {}
 			}
 		}
@@ -278,6 +296,20 @@ fn (mut b FactBuilder) add_control_flow_bindings(i int, scope_idx int) {
 fn (mut b FactBuilder) add_for_bindings(for_idx int, brace_idx int, scope_idx int) {
 	// Patterns: for mut x in expr {, for i, mut x in expr {, for mut k, mut v in expr {, for mut i := 0; ...
 	// Scan tokens between for_idx and brace_idx.
+	// The element type of a `for ... in <rhs>` loop is needed so an element
+	// variable types its member receiver like a `:=` local does (the fact that
+	// `:=` locals carry a `typ` is what lets `x := Box{}; _ = x.v` resolve a
+	// `mut:` field's mutability). Without it a for-loop element's binding `typ`
+	// stays '', the resolver's receiver types to '', and the field keeps no
+	// `mutable` modifier — the one base kind that was being dropped.
+	mut in_idx := -1
+	for k := for_idx + 1; k < brace_idx && k < b.tokens.len; k++ {
+		if b.tokens[k].kind == .keyword && b.token_text(b.tokens[k]) == 'in' {
+			in_idx = k
+			break
+		}
+	}
+	elem_type := if in_idx >= 0 { b.for_in_element_type(in_idx, brace_idx) } else { '' }
 	mut j := for_idx + 1
 	for j < brace_idx && j < b.tokens.len {
 		t := b.tokens[j]
@@ -288,12 +320,20 @@ fn (mut b FactBuilder) add_for_bindings(for_idx int, brace_idx int, scope_idx in
 			if nj >= 0 && nj < brace_idx {
 				nt := b.tokens[nj]
 				if nt.kind == .identifier {
+					// A `mut` before the element variable (`for mut x in`) makes
+					// that identifier an element when the token right after it is
+					// `in`; only then does it inherit the loop's element type. An
+					// `for mut i, mut x in` pair types only the trailing element
+					// through the `in` branch below, not the index `i`.
+					ntok := b.next_non_comment(nj) or { LexToken{} }
+					mut_elem_typ := if b.token_text(ntok) == 'in' { elem_type } else { '' }
 					b.add_binding(scope_idx, Binding{
 						name:      b.token_text(nt)
 						kind:      .local
 						mutable:   true
 						decl_line: nt.line
 						decl_col:  nt.start
+						typ:       mut_elem_typ
 					})
 				}
 			}
@@ -349,12 +389,85 @@ fn (mut b FactBuilder) add_for_bindings(for_idx int, brace_idx int, scope_idx in
 						mutable:   false
 						decl_line: t.line
 						decl_col:  t.start
+						typ:       elem_type
 					})
 				}
 			}
 		}
 		j++
 	}
+}
+
+// for_in_element_type returns the concrete element type of a `for ... in <rhs>`
+// loop from the RHS tokens between `in_idx` and `brace_idx`, or '' when the RHS
+// does not name a concrete type cheaply (a plain collection-reference RHS like
+// `for t in list` would need host reasoning). It mirrors `fn_local_type_after`'s
+// "only a plainly-typed constructor" scope: this is the file-facts counterpart
+// that types a for-loop element's receiver the way a `:=` local is typed, so
+// `for t in [Box{}] { _ = t.v }` resolves a `mut:` field's mutability exactly
+// like `x := Box{}; _ = x.v` does. Handled forms: an array literal `[Box{}]`
+// (element from its first typed constructor) and a typed array/map literal
+// `[]Box{...}` / `[N]Box{...}` / `map[K]Box{...}` (element from the name after
+// the `]`).
+fn (b &FactBuilder) for_in_element_type(in_idx int, brace_idx int) string {
+	mut depth := 0
+	mut saw_typed_array := false
+	mut j := in_idx + 1
+	for j < brace_idx && j < b.tokens.len {
+		t := b.tokens[j]
+		if t.kind == .comment {
+			j++
+			continue
+		}
+		txt := b.token_text(t)
+		if t.kind == .punct && txt == '[' {
+			depth++
+			j++
+			continue
+		}
+		if t.kind == .punct && txt == ']' {
+			if depth > 0 {
+				depth--
+			}
+			if depth == 0 {
+				saw_typed_array = true
+			}
+			j++
+			continue
+		}
+		if depth > 0 {
+			// Inside the brackets: `[Box{...}]` names its element type by the
+			// identifier immediately followed by `{`/`(` (a typed constructor).
+			if t.kind == .identifier {
+				mut k2 := b.next_non_comment_idx(j)
+				if k2 >= 0 && k2 < brace_idx {
+					k2t := b.tokens[k2]
+					k2txt := b.token_text(k2t)
+					if k2t.kind == .punct && (k2txt == '{' || k2txt == '(') {
+						return txt
+					}
+				}
+			}
+			j++
+			continue
+		}
+		// Depth 0 reached after a closing `]`: the element type of a typed
+		// array/map literal is the name after that `]` (`[]Box{...}`). Without a
+		// `]` first, an identifier here is a bare collection reference, whose
+		// element type this cheap pass cannot know, so it resolves to ''.
+		if saw_typed_array {
+			if t.kind == .identifier {
+				return txt
+			}
+			if t.kind == .punct && (txt == '&' || txt == '?' || txt == '*') {
+				j++
+				continue
+			}
+			return ''
+		}
+		return ''
+	}
+	return ''
 }
 
 fn (b &FactBuilder) for_header_contains_in(from_idx int, brace_idx int) bool {
