@@ -84,6 +84,12 @@ fn (mut app App) handle_semantic_tokens(request Request) Response {
 		}
 	}
 	uri := params.text_document.uri
+	// Ensure the project index scope like every other read feature: the
+	// resolver folds cross-module member facts from the in-memory index, so the
+	// module being imported must be indexed before we answer. The shallow
+	// per-module ensure in `build_app_resolve_ctx` covers that even when this
+	// scope ensure is a no-op on the cache-fast path.
+	app.ensure_index_scope_for_request(app.index_scope_for_uri(uri))
 	mode := app.semantic_tokens_mode_for_uri(uri)
 	if mode == 'none' {
 		return Response{ id: request.id, result: app.remember_semantic_tokens(uri, []) }
@@ -119,6 +125,7 @@ fn (mut app App) handle_semantic_tokens_range(request Request) Response {
 		}
 	}
 	uri := params.text_document.uri
+	app.ensure_index_scope_for_request(app.index_scope_for_uri(uri))
 	mode := app.semantic_tokens_mode_for_uri(uri)
 	if mode == 'none' {
 		return Response{ id: request.id, result: SemanticTokens{ data: [] } }

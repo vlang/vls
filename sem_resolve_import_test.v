@@ -118,6 +118,13 @@ fn sem_tok_p4_new(root string) SemTokP4Fixture {
 	geom_uri := path_to_uri(os.join_path(geom_dir, 'geom.v'))
 	sibling_uri := path_to_uri(os.join_path(geom_dir, 'sibling.v'))
 	f.main_uri = path_to_uri(os.join_path(root, 'main.v'))
+	// The imported module files are written to disk too: `build_app_resolve_ctx`
+	// now shallow-indexes each imported module dir (as a real request does), and
+	// `ensure_dir_shallow_indexed` reads the module's `.v` files from disk the
+	// same way the server does. The injection below stays so the "pre-indexed"
+	// branch is also covered; the disk files keep the shallow walk consistent.
+	os.write_file(os.join_path(geom_dir, 'geom.v'), sem_tok_p4_geom) or { panic('write geom.v: ${err}') }
+	os.write_file(os.join_path(geom_dir, 'sibling.v'), sem_tok_p4_sibling) or { panic('write sibling.v: ${err}') }
 	f.app.symbol_index[geom_uri] = build_index_entry(sem_tok_p4_geom, f.app.position_encoding,
 		sem_tok_p4_geom.hash())
 	f.app.symbol_index[sibling_uri] = build_index_entry(sem_tok_p4_sibling, f.app.position_encoding,
@@ -369,4 +376,168 @@ fn test_semantic_tokens_import_chain_nested_mut_field() {
 			assert t.mod_bits & sem_mod_declaration == 0, 'no declaration leaks onto import chain use'
 		}
 	}
+}
+
+// --- Unindexed imported module (first-request) mutability ------------------
+//
+// The Phase 4 resolver reads imported-module member facts from the in-memory
+// index via `build_app_resolve_ctx`. On a real server the imported module may
+// not have been background-indexed by the time the semantic-tokens request
+// arrives, so the resolver must shallow-index the imported module's directory
+// on demand (the primary fix in `build_app_resolve_ctx`) before folding its
+// `member_mutability`. These fixtures deliberately do NOT pre-inject the
+// imported file into `symbol_index`: the file is only written to disk and must
+// be picked up by `ensure_dir_shallow_indexed` during resolve.
+
+// sem_unindexed_mut_module is the owner's repro: a `pub mut` struct field that
+// is assigned through a module-qualified struct value.
+const sem_unindexed_mut_module = 'module a
+
+pub struct Struct {
+pub mut:
+	field int
+}
+'
+
+// sem_unindexed_main assigns the imported `pub mut` field on line 4
+// (`s.field = 20`).
+const sem_unindexed_mut_main = 'module main
+
+import a
+
+fn main() {
+	mut s := a.Struct{}
+	s.field = 20
+}
+'
+
+// sem_unindexed_plain_module is the controlled non-mut case: `plain` lives
+// under `pub:` (not `pub mut:`), so it must stay `property` without `mutable`.
+const sem_unindexed_plain_module = 'module a
+
+pub struct Struct {
+pub:
+	plain int
+}
+'
+
+const sem_unindexed_plain_main = 'module main
+
+import a
+
+fn main() {
+	mut s := a.Struct{}
+	s.plain = 20
+}
+'
+
+// sem_unindexed_import_app resolves the importer through the app-aware phase 4
+// resolver exactly as `sem_chain_import_app` does, so the primary fix's
+// `ensure_dir_shallow_indexed` runs inside `build_app_resolve_ctx`.
+fn sem_unindexed_import_app(mut app App, uri string, content string) []SemToken {
+	s := stage12_for(content)
+	return resolve_local(mut app, uri, content, 'full', &s)
+}
+
+// sem_unindexed_new writes a v.mod project, an imported module `a`, and the
+// importer `main` to disk, returning the fixture. When `pre_index` is set the
+// imported `a.v` is additionally injected into `symbol_index` (the pre-indexed
+// controlled case); otherwise it is left for the resolver's shallow index to
+// discover on demand.
+fn sem_unindexed_new(root string, module_a string, main_source string, pre_index bool) SemTokP4Fixture {
+	mut f := SemTokP4Fixture{
+		app:  &App{
+			text:       ''
+			open_files: map[string]string{}
+		}
+		root: root
+	}
+	os.mkdir_all(root) or { panic('mkdir root: ${err}') }
+	os.write_file(os.join_path(root, 'v.mod'), "Module { name: 'semtok_unindexed' }\n") or {
+		panic('write v.mod: ${err}')
+	}
+	a_dir := os.join_path(root, 'a')
+	os.mkdir_all(a_dir) or { panic('mkdir a: ${err}') }
+	os.write_file(os.join_path(a_dir, 'a.v'), module_a) or { panic('write a.v: ${err}') }
+	f.main_uri = path_to_uri(os.join_path(root, 'main.v'))
+	os.write_file(os.join_path(root, 'main.v'), main_source) or { panic('write main.v: ${err}') }
+	if pre_index {
+		f.app.symbol_index[path_to_uri(os.join_path(a_dir, 'a.v'))] = build_index_entry(module_a,
+			f.app.position_encoding, module_a.hash())
+	}
+	return f
+}
+
+fn test_semantic_tokens_import_unindexed_mut_field() {
+	root := sem_tok_p4_dir_for('unindexed-mut')
+	// Imported module `a` is on disk but NOT pre-indexed: the shallow-index
+	// during resolve is what makes `Struct.field`'s mutability visible.
+	f := sem_unindexed_new(root, sem_unindexed_mut_module, sem_unindexed_mut_main, false)
+	defer {
+		os.rmdir_all(root) or {}
+	}
+	content := sem_unindexed_mut_main
+	tokens := sem_unindexed_import_app(mut f.app, f.main_uri, content)
+	res_line := 6 // `s.field = 20`
+	mut toks_field := []SemToken{}
+	for t in tokens {
+		if t.line == res_line && sem_tok_p4_word(t, content) == 'field' {
+			toks_field << t
+		}
+	}
+	assert toks_field.len == 1, 'imported Struct.field token exists, got ${toks_field.len}'
+	t := toks_field[0]
+	assert t.type_idx == sem_tok_property, 'imported Struct.field is a property on a fresh index'
+	assert t.mod_bits & sem_mod_mutable != 0, 'imported PubMut Struct.field is mutable on a fresh index'
+	for tok in tokens {
+		if tok.line == res_line {
+			assert tok.mod_bits & sem_mod_declaration == 0, 'no declaration leaks onto unindexed import use'
+		}
+	}
+}
+
+fn test_semantic_tokens_import_preindexed_mut_field_still() {
+	root := sem_tok_p4_dir_for('preindexed-mut')
+	// Controlled: when the imported module is already indexed, mutability
+	// must still resolve — the primary fix's guard must not drop it.
+	f := sem_unindexed_new(root, sem_unindexed_mut_module, sem_unindexed_mut_main, true)
+	defer {
+		os.rmdir_all(root) or {}
+	}
+	content := sem_unindexed_mut_main
+	tokens := sem_unindexed_import_app(mut f.app, f.main_uri, content)
+	res_line := 6
+	mut toks_field := []SemToken{}
+	for t in tokens {
+		if t.line == res_line && sem_tok_p4_word(t, content) == 'field' {
+			toks_field << t
+		}
+	}
+	assert toks_field.len == 1, 'pre-indexed Struct.field token exists, got ${toks_field.len}'
+	t := toks_field[0]
+	assert t.type_idx == sem_tok_property, 'pre-indexed Struct.field is a property'
+	assert t.mod_bits & sem_mod_mutable != 0, 'pre-indexed PubMut Struct.field stays mutable'
+}
+
+fn test_semantic_tokens_import_unindexed_plain_field_no_mutable() {
+	root := sem_tok_p4_dir_for('unindexed-plain')
+	// Controlled: a plain `pub:` (non-mut) imported field must stay `property`
+	// without `mutable`, even when discovered through the shallow index.
+	f := sem_unindexed_new(root, sem_unindexed_plain_module, sem_unindexed_plain_main, false)
+	defer {
+		os.rmdir_all(root) or {}
+	}
+	content := sem_unindexed_plain_main
+	tokens := sem_unindexed_import_app(mut f.app, f.main_uri, content)
+	res_line := 6 // `s.plain = 20`
+	mut toks_plain := []SemToken{}
+	for t in tokens {
+		if t.line == res_line && sem_tok_p4_word(t, content) == 'plain' {
+			toks_plain << t
+		}
+	}
+	assert toks_plain.len == 1, 'imported Struct.plain token exists, got ${toks_plain.len}'
+	t := toks_plain[0]
+	assert t.type_idx == sem_tok_property, 'imported Struct.plain is a property on a fresh index'
+	assert t.mod_bits & sem_mod_mutable == 0, 'plain pub Struct.plain carries no mutable on a fresh index'
 }

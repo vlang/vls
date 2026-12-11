@@ -341,7 +341,22 @@ fn build_app_resolve_ctx(mut app App, uri string, import_paths map[string]string
 		if dir == '' {
 			continue
 		}
-		for indexed_uri in app.indexed_uris_in_dir(dir) {
+		// Ensure the imported module is shallowly indexed so its
+		// `member_mutability` facts are present even on a fresh session whose
+		// module has not been background-indexed yet. Guard on the in-memory
+		// index so the cache-fast path (already-indexed module) pays nothing:
+		// `ensure_dir_shallow_indexed` is throttled by `index_dir_needs_refresh`
+		// but still lists the dir, which we skip entirely when the module's
+		// dir is already in the index. It never runs a compiler and fingerprints
+		// unchanged files, so a first-request miss stays on the request thread.
+		// The dir scan is computed once and reused, so an already-indexed module
+		// costs exactly one `indexed_uris_in_dir` pass, the same as before.
+		mut dir_uris := app.indexed_uris_in_dir(dir)
+		if dir_uris.len == 0 {
+			app.ensure_dir_shallow_indexed(dir)
+			dir_uris = app.indexed_uris_in_dir(dir)
+		}
+		for indexed_uri in dir_uris {
 			entry := app.symbol_index[indexed_uri] or { continue }
 			for item in entry.public_module_completions {
 				if item.label != '' {
