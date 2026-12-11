@@ -164,8 +164,12 @@ fn classify_v_tokens(lines []string, lexed []LexToken, mut state ClassifyState) 
 					// signature, receiver/parameter names, struct fields, enum members,
 					// const/global names and type names. The facts builder records each
 					// such position (and no reference/use site, nor a struct-literal
-					// field key), so a token at one of those positions carries it.
-					if state.facts.is_decl_position(t.line, t.start) {
+					// field key), so a token at one of those positions carries it. An
+					// anonymous function literal's return type is never a real
+					// declaration (it is not even a named fn), so it is exempt even if
+					// a stray decl position was recorded for it.
+					if state.facts.is_decl_position(t.line, t.start)
+						&& !is_anon_fn_return_type(lines[t.line], t.start) {
 						mod_bits |= sem_mod_declaration
 					}
 					tokens << SemToken{
@@ -372,6 +376,53 @@ fn classify_v_identifier_at(line string, start int, end int, word string, import
 		return sem_tok_type
 	}
 	return sem_tok_variable
+}
+
+// is_anon_fn_return_type reports whether the word starting at byte `start` on
+// `line` is the return type of an anonymous function literal that opened earlier
+// on the same line (`foo := fn [..] (params) Type {` or an anon fn that is a
+// parameter type `cb fn () Type `). It returns false for a real `fn name(...)`
+// declaration header. The classifier uses it to exempt anon-fn return types from
+// the `declaration` modifier.
+fn is_anon_fn_return_type(line string, word_start int) bool {
+	// Scan back from the word for a `fn` keyword that is not the line's own
+	// declaration header. Stop at a line-start statement keyword.
+	mut i := word_start - 1
+	mut depth := 0
+	for i >= 0 {
+		c := line[i]
+		if c == `)` {
+			depth++
+			i--
+			continue
+		}
+		if c == `(` {
+			if depth > 0 {
+				depth--
+			}
+			i--
+			continue
+		}
+		if c == `f` && i >= 2 && line[i - 1] == `n` && (i - 2 < 0 || !is_ident_char(line[i - 2])) {
+			// A `fn` immediately followed by `[` or `(` on the same line is an
+			// anonymous literal (a real `fn name(` has the name, not `(`).
+			mut j := i + 2
+			for j < line.len && (line[j] == ` ` || line[j] == `\t`) {
+				j++
+			}
+			if j < line.len && (line[j] == `[` || line[j] == `(`) {
+				return true
+			}
+			return false
+		}
+		// A statement start keyword on the same line ends the scan (the fn we
+		// saw below it was a declaration header, not an anon literal).
+		if c == `{` || c == `;` {
+			return false
+		}
+		i--
+	}
+	return false
 }
 
 // classify_lowercase_type_at reports whether `word` at `line[start..end]` is a lowercase
