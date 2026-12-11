@@ -339,6 +339,28 @@ fn build_app_resolve_ctx(mut app App, uri string, import_paths map[string]string
 	for alias, module_path in import_paths {
 		dir := app.resolve_indexed_import_module_dir(module_path, work_dir)
 		if dir == '' {
+			// No module directory. V also accepts an import satisfied by a
+			// same-directory file whose name differs from its module name
+			// (`imported.v` declaring `module a`): there is no `a/` dir so
+			// `resolve_indexed_import_module_dir` resolves to ''. Fall back to
+			// the current document's directory and fold the member facts of the
+			// indexed sibling(s) whose module name matches `module_path`, exactly
+			// as the same-module sibling loop above does. The directory is first
+			// shallow-indexed so a fresh-session unindexed sibling (the owner's
+			// repro) is picked up by the real on-disk path; it is throttled by
+			// `index_dir_needs_refresh` and never runs a compiler.
+			mut sibling_uris := app.indexed_uris_in_dir(work_dir)
+			if sibling_uris.len == 0 {
+				app.ensure_dir_shallow_indexed(work_dir)
+				sibling_uris = app.indexed_uris_in_dir(work_dir)
+			}
+			for indexed_uri in sibling_uris {
+				entry := app.symbol_index[indexed_uri] or { continue }
+				if entry.module_name != module_path {
+					continue
+				}
+				fold_member_facts(mut ctx, &entry)
+			}
 			continue
 		}
 		// Ensure the imported module is shallowly indexed so its
