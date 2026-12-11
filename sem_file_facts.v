@@ -223,6 +223,13 @@ mut:
 	type_name          string
 	type_kind          TypeKind
 	struct_mut_section bool
+	// Position of the most recent identifier registered as a struct-field NAME.
+	// `is_struct_field_name` compares a same-line identifier's previous token
+	// against this to tell a field's TYPE (the next identifier after a field
+	// name) from a NEW field name (an identifier after a completed type) in a
+	// single-line body like `struct S { a SomeType b OtherType }`.
+	field_name_line int = -1
+	field_name_col  int = -1
 	// fn
 	in_fn_sig              bool
 	fn_sig_paren_depth     int

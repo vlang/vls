@@ -190,6 +190,8 @@ fn (mut b FactBuilder) start_type_decl(i int, kind TypeKind) {
 			b.type_name = name
 			b.type_kind = kind
 			b.struct_mut_section = false
+			b.field_name_line = -1
+			b.field_name_col = -1
 			b.facts.mark_decl(t.line, t.start)
 			b.facts.types << TypeFacts{
 				name: name
