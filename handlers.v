@@ -8879,6 +8879,14 @@ fn parse_document_symbols_from_lines(lines []string, code_lines []string) []Docu
 			name := first_word(stripped[10..])
 			if name != '' {
 				symbols << make_symbol(name, sym_kind_interface, i, raw_line)
+				// Enter the interface body if the opening brace is on the same
+				// line, so its fields are collected like a struct's.
+				if line.contains('{') && !line.contains('}') {
+					in_struct = true
+					in_enum = false
+					in_struct_attribute = false
+					current_parent_idx = symbols.len - 1
+				}
 			}
 		} else if stripped.starts_with('const ') {
 			name := extract_const_name(stripped[6..])

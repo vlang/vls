@@ -115,7 +115,7 @@ fn build_index_entry(content string, enc PositionEncoding, fingerprint int) Inde
 fn build_member_mutability(lines []string, doc_syms []DocumentSymbol) map[string]bool {
 	mut out := map[string]bool{}
 	for sym in doc_syms {
-		if sym.kind != sym_kind_struct {
+		if sym.kind != sym_kind_struct && sym.kind != sym_kind_interface {
 			continue
 		}
 		struct_name := normalize_receiver_type(sym.name)

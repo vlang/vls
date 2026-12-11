@@ -179,10 +179,16 @@ fn (mut b FactBuilder) handle_anon_param_ident(i int, tok LexToken, text string)
 // fn_param_type_after returns the declared type that follows the parameter name
 // at index `i` inside its paren group, or '' when the code is too involved to
 // read cheaply. It skips sigils (`&`, `!`, `?`), generic lists and the `mut`/
-// `shared` markers to land on the type identifier, e.g. `name Type` -> `Type`.
+// `shared` markers to land on the type identifier, then consumes a full bare
+// type: an optional `module.`-qualified name (`geom.Point`) and any `[...]`
+// generic args, whose contents are skipped to their matching `]`. The stored
+// type is the bare name (e.g. `geom.Point`), which `member_receiver_base`
+// later reduces to `Point`.
 fn (b &FactBuilder) fn_param_type_after(i int) string {
 	mut j := i + 1
 	mut limit := 0
+	// Skip leading sigils, generic lists and the `mut`/`shared` markers to land
+	// on the type identifier, e.g. `name &Type` -> `Type`.
 	for j < b.tokens.len && limit < 20 {
 		t := b.tokens[j]
 		if t.kind == .comment {
@@ -192,8 +198,7 @@ fn (b &FactBuilder) fn_param_type_after(i int) string {
 		}
 		txt := b.token_text(t)
 		if t.kind == .identifier {
-			// The type identifier: skip a preceding generic list already handled.
-			return txt
+			break
 		}
 		if t.kind == .keyword && txt in ['mut', 'shared'] {
 			j++
@@ -202,7 +207,7 @@ fn (b &FactBuilder) fn_param_type_after(i int) string {
 		}
 		// `[` opens a type-arg/generic list: skip to its matching `]`.
 		if t.kind == .punct && txt == '[' {
-			j++
+			j = b.skip_until_bracket_close(j)
 			limit++
 			continue
 		}
@@ -215,7 +220,66 @@ fn (b &FactBuilder) fn_param_type_after(i int) string {
 		// End of this parameter: ',' or ')'
 		return ''
 	}
-	return ''
+	if j >= b.tokens.len {
+		return ''
+	}
+	// Consume the type identifier plus any `.ident` module-qualifier segments and
+	// `[...]` generic args. The type ends at the next `,` / `)` delimiter.
+	mut parts := []string{}
+	for j < b.tokens.len && limit < 20 {
+		t := b.tokens[j]
+		if t.kind == .comment {
+			j++
+			limit++
+			continue
+		}
+		txt := b.token_text(t)
+		if t.kind == .identifier {
+			parts << txt
+			j++
+			limit++
+			continue
+		}
+		if t.kind == .punct && (txt == '.' || txt == '[') {
+			if txt == '.' {
+				// The dot that separates the module qualifier from the type.
+				parts << '.'
+				j++
+				limit++
+				continue
+			}
+			// A generic arg list: skip to its matching `]` but do not store it.
+			j = b.skip_until_bracket_close(j)
+			limit++
+			continue
+		}
+		// `,` or `)` ends this parameter.
+		break
+	}
+	return if parts.len == 0 { '' } else { parts.join('') }
+}
+
+// skip_until_bracket_close returns the index one past the `]` matching the `[`
+// at `i` (a comment happened on the way is tolerated; unbalanced input caps the
+// scan at the enclosing limit), or `i + 1` when nothing conclusive is found.
+fn (b &FactBuilder) skip_until_bracket_close(i int) int {
+	mut depth := 0
+	mut j := i
+	for j < b.tokens.len {
+		txt := b.token_text(b.tokens[j])
+		if b.tokens[j].kind == .punct {
+			if txt == '[' {
+				depth++
+			} else if txt == ']' {
+				depth--
+				if depth == 0 {
+					return j + 1
+				}
+			}
+		}
+		j++
+	}
+	return i + 1
 }
 
 fn (mut b FactBuilder) maybe_local_decl(i int, tok LexToken, text string) {
