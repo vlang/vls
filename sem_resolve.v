@@ -197,6 +197,48 @@ fn receiver_type_of(facts &FileFacts, receiver string, line int) string {
 	return ''
 }
 
+// file_member_chain_owner resolves the owner type of a dotted member chain
+// (`o.x`) from the file's own facts: the first element types as a binding, then
+// each `.name` resolves as a field of the running owner via its declared type.
+// When a field's declared type is an anonymous inline struct/union, its
+// synthetic `@anon:...` name is carried forward, so a deeper member (`o.x.a`)
+// resolves `a` inside that nameless body. Returns '' when any step finds no
+// file-local owner. Only anon-typed fields carry a declared type in the facts
+// (named fields leave `MemberFacts.typ` empty), so this resolves exactly the
+// anon-chain case without perturbing the index-driven path for named types.
+fn file_member_chain_owner(facts &FileFacts, chain string, line int) string {
+	mut parts := chain.split('.')
+	if parts.len == 0 {
+		return ''
+	}
+	mut owner := receiver_type_of(facts, parts[0], line)
+	for i in 1 .. parts.len {
+		if owner == '' {
+			return ''
+		}
+		owner = file_field_declared_type(facts, owner, parts[i])
+	}
+	return owner
+}
+
+// file_field_declared_type returns the declared type of the field `name` on the
+// file-local type `owner`, or '' when not found. The type is the member's
+// `MemberFacts.typ`, which is only filled for anonymous inline struct/union
+// field types (their `@anon:...` synthetic name).
+fn file_field_declared_type(facts &FileFacts, owner string, name string) string {
+	for t in facts.types {
+		if t.name != owner {
+			continue
+		}
+		for m in t.members {
+			if m.name == name {
+				return m.typ
+			}
+		}
+	}
+	return ''
+}
+
 // correct walks the classified tokens and upgrades provisional ones from the
 // module table. Non-provisional tokens pass through untouched.
 fn (mut r SemResolver) correct(facts &FileFacts, tokens []SemToken, lines []string) []SemToken {
@@ -768,6 +810,25 @@ fn (mut r SemResolver) correct_app(mut app App, uri string, content string, ctx 
 						if it := r.resolve_member_app(ctx, owner, word) {
 							info = it
 							member_known = true
+						}
+					}
+				}
+				if !member_known {
+					// The index-aware expression_type above cannot type a receiver
+					// whose last field is an anonymous inline struct/union in this
+					// file (`o.x` where `x struct { a int }`): the nameless body
+					// has no indexed type. Resolve such a chain from the file's
+					// own facts, which type `x` back to its synthetic `@anon:...`
+					// name, and answer `a`/`m` from the synthetic type's members.
+					// Named field chains leave MemberFacts.typ empty, so they fall
+					// through to the index path (unchanged behavior).
+					if receiver_expr.contains('.') {
+						own := file_member_chain_owner(facts, receiver_expr, tok.line)
+						if own != '' {
+							if it := r.resolve_member_app(ctx, own, word) {
+								info = it
+								member_known = true
+							}
 						}
 					}
 				}

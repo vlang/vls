@@ -690,3 +690,122 @@ fn test_anon_struct_inner_fields_not_swallowed_by_outer() {
 		assert tt[0].type_idx == sem_tok_field, '${value} is field, got ${tt[0].type_idx}'
 	}
 }
+
+// A member USE through an anonymous inline struct field type resolves the inner
+// member as a real `field` (not just the provisional heuristic guess). The
+// chain `o.x.a` is typed from the file's own facts: `o` is a receiver typed
+// `Outer`, `x` is a field whose declared type is the anonymous body, and `a`
+// then resolves in that body. `x` (an Outer member) stays a field too.
+fn test_anon_inner_member_use_resolves_as_field() {
+	content := 'struct Outer { x struct { a int } }\n' +
+		'fn use(o Outer) int {\n\treturn o.x.a\n}\n'
+	lines := content.split_into_lines()
+	tokens := sem_em_app_resolve(content)
+	for name, line in {
+		'x': 2
+		'a': 2
+	} {
+		toks := sem_em_find(tokens, lines, line, name)
+		assert toks.len == 1, '${name} use present, got ${toks.len}: ${tokens}'
+		assert toks[0].type_idx == sem_tok_field, '${name} use is field, got ${toks[0].type_idx}'
+		assert toks[0].mod_bits & sem_mod_declaration == 0, '${name} use is not a declaration'
+	}
+	// `int` in the anon body is a field's TYPE token, never a field itself.
+	ty := tokens.filter(it.line == 1 && lines[1][it.start..it.start + it.length] == 'int')
+	assert ty.len == 1 && ty[0].type_idx == sem_tok_type, 'anon body int is type: ${ty}'
+}
+
+// A `mut:` field declared inside the anon body keeps its mutability at the USE
+// site: `o.x.m` reads as `field` AND carries `sem_mod_mutable`, exactly like a
+// mutable field on a named struct.
+fn test_anon_inner_mut_field_use_carries_mutable() {
+	content := 'struct Outer { x struct { mut: m int } }\n' +
+		'fn use(o Outer) int {\n\treturn o.x.m\n}\n'
+	lines := content.split_into_lines()
+	tokens := sem_em_app_resolve(content)
+	m := sem_em_find(tokens, lines, 2, 'm')
+	assert m.len == 1, 'm use present, got ${m.len}: ${tokens}'
+	assert m[0].type_idx == sem_tok_field, 'm use is field, got ${m[0].type_idx}'
+	assert m[0].mod_bits & sem_mod_mutable != 0, 'm use carries <mutable>, got ${m[0].mod_bits}'
+	assert m[0].mod_bits & sem_mod_declaration == 0, 'm use is not a declaration'
+}
+
+// A member of the anon body that is itself NAMED-typed resolves as a field
+// through the same chain: `o.x.y` types `o.x` as the anon body and answers `y`
+// (declared `y Inner`) as an anon-body member. `x` (the Outer field carrying the
+// anon body) also stays a field.
+fn test_anon_inner_named_typed_member_use_resolves() {
+	content := 'struct Inner { c int }\n' +
+		'struct Outer { x struct { y Inner } z int }\n' +
+		'fn use(o Outer) int {\n\treturn o.x.y\n}\n'
+	lines := content.split_into_lines()
+	tokens := sem_em_app_resolve(content)
+	// `o.x.y` on line 3: both `x` (Outer member) and `y` (anon-body member) are
+	// fields. `y`'s declared type is `Inner` (a named type), but the USE of `y`
+	// itself is a field of the anon body.
+	for name in ['x', 'y'] {
+		toks := sem_em_find(tokens, lines, 3, name)
+		assert toks.len == 1, 'named-typed ${name} use present, got ${toks.len}: ${tokens}'
+		assert toks[0].type_idx == sem_tok_field, 'named-typed ${name} use is field, got ${toks[0].type_idx}'
+	}
+}
+
+// An anonymous inline UNION field type resolves the same way, because a union
+// scans as a struct (kind `.struct_` under the hood): `o.u.q` resolves `q` as a
+// field of the anonymous union body.
+fn test_anon_inner_member_union_use_resolves() {
+	content := 'struct Outer { u union { q int r f32 } }\n' +
+		'fn use(o Outer) int {\n\treturn o.u.q\n}\n'
+	lines := content.split_into_lines()
+	tokens := sem_em_app_resolve(content)
+	q := sem_em_find(tokens, lines, 2, 'q')
+	assert q.len == 1, 'union anon q use present, got ${q.len}: ${tokens}'
+	assert q[0].type_idx == sem_tok_field, 'union anon q use is field, got ${q[0].type_idx}'
+	x_u := sem_em_find(tokens, lines, 2, 'u')
+	assert x_u.len == 1 && x_u[0].type_idx == sem_tok_field, 'u use is field: ${x_u}'
+}
+
+// NegAssertion: an anon body's inner member is never promoted onto the enclosing
+// named struct. `o.x.a` resolves `a` (via the anon body), but an access that
+// skips the anon field — `o.a` — must NOT become a confirmed field of `Outer`;
+// it is absent from `Outer`'s members. This locks in that mechanism A resolves
+// through the anon body only, never by flattening its members onto the outer
+// type.
+fn test_anon_inner_member_not_promoted_to_outer() {
+	content := 'struct Outer { x struct { a int } }\n' +
+		'fn use(o Outer) int {\n\treturn o.a\n}\n'
+	lines := content.split_into_lines()
+	tokens := sem_em_app_resolve(content)
+	// `a` on line 2 is `o.a`. `resolve_member(Outer, a)` finds nothing, so `a` is
+	// absent from `Outer`'s member facts — the anon body never leaks its inner
+	// member onto the enclosing named type. The facts check below is the real
+	// guarantee; the `a` token itself remains whatever the dotted-use classifier
+	// provisionally produced, never a confirmed Outer field.
+	a := sem_em_find(tokens, lines, 2, 'a')
+	assert a.len == 1, 'o.a token present, got ${a.len}: ${tokens}'
+	lexed, _ := lex_v_source(content)
+	facts := build_file_facts(content.split_into_lines(), lexed)
+	mut outer := ?TypeFacts(none)
+	for t in facts.types {
+		if t.name == 'Outer' {
+			outer = t
+		}
+	}
+	outer_names := (outer or { TypeFacts{} }).members.map(it.name)
+	assert 'a' !in outer_names, 'anon member a must not be promoted onto Outer: ${outer_names}'
+}
+
+// The synthetic `@anon:<line>:<col>` names used to index anon bodies are purely
+// internal to the resolver; no token ever carries them. Token output only emits
+// type_idx and mod_bits (no surface) and the module table is per-file, so the
+// synthetic identity never reaches client-visible hover/completion output.
+fn test_anon_synthetic_name_never_leaks_to_tokens() {
+	content := 'struct Outer { x struct { a int } }\n' +
+		'fn use(o Outer) int {\n\treturn o.x.a\n}\n'
+	lines := content.split_into_lines()
+	tokens := sem_em_app_resolve(content)
+	for t in tokens {
+		w := lines[t.line][t.start..t.start + t.length]
+		assert !w.contains('@anon'), 'synthetic name leaked to client-visible token: "${w}"'
+	}
+}

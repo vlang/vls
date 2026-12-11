@@ -57,9 +57,14 @@ struct MemberFacts {
 	kind     MemberKind
 	mutable  bool
 	embedded bool // true when the member is an embedded type reference (`struct Child { Base }`)
-	typ      string
 	line     int
 	col      int
+mut:
+	// typ is the declared type of the member. Only an anonymous inline
+	// struct/union field type fills it (with the body's `@anon:...` synthetic
+	// name); it is written back after the body's members are collected, so it
+	// must be mutable.
+	typ string
 }
 
 struct TypeFacts {
@@ -277,6 +282,15 @@ mut:
 	in_anon_type           bool
 	anon_type_decl_brace   int = -1
 	anon_outer_mut_section bool // struct_mut_section saved on entering the anon body
+	// anon_synth is the deterministic, position-derived synthetic type name of
+	// the active anonymous inline struct/union body (`@anon:<line>:<col>`, taken
+	// from the body-opening `struct`/`union` keyword). It gives the nameless
+	// body an identity the facts table and the resolver can hold its members
+	// under, so a member USE like `o.x.a` resolves `a` as a field.
+	anon_synth           string
+	anon_owner_type_name string        // the enclosing NAMED type (`Outer`)
+	anon_owner_field     string        // the field whose type is this anon body (`x`)
+	anon_body_members    []MemberFacts // members declared in the active anon body
 }
 
 fn (mut b FactBuilder) cur_scope() int {

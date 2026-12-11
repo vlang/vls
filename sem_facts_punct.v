@@ -116,6 +116,7 @@ fn (mut b FactBuilder) on_punct(i int, tok LexToken, text string) {
 			// section that was active when the anon body opened so the outer
 			// struct's remaining members keep their correct mutability.
 			if b.in_anon_type && b.brace_depth == b.anon_type_decl_brace {
+				b.finalize_anon_type(tok.line, tok.start)
 				b.in_anon_type = false
 				b.anon_type_decl_brace = -1
 				b.struct_mut_section = b.anon_outer_mut_section
