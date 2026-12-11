@@ -16874,6 +16874,37 @@ fn test_cov_interpolation_end_and_string_tokens() {
 	assert interp_toks.len == before, 'empty span appends nothing'
 }
 
+fn test_cov_multiline_string_lexing() {
+	// A '…' string that spans several lines: every continuation line must lex as
+	// literal text (string_text), not as identifiers/code. This is the regression
+	// for the owner's report of a multi-line string whose middle lines were
+	// tokenized as variables.
+	src := "module main\n\nconst val := 'begin\nsome\nstuff\n'\n"
+	lexed, _ := lex_v_source(src)
+	mls := lexed.filter(it.kind == .string_text)
+	assert mls.len == 4, 'four literal segments: opening line + 2 middle + closing quote'
+	// The middle lines are literal text, not identifiers.
+	assert lexed.all(it.line != 3 || it.kind == .string_text), 'line 3 (some) is string'
+	assert lexed.all(it.line != 4 || it.kind == .string_text), 'line 4 (stuff) is string'
+
+	// An interpolation ${…} whose body spans a line boundary inside a multi-line
+	// string: the body is code, the string resumes after its closing brace, and
+	// the interpolation delimiters are tagged.
+	interp_src := "module main\nfn main() {\n\ts := 'a\n\${x +\n1}z\n'\n}\n"
+	i_toks, _ := lex_v_source(interp_src)
+	assert i_toks.any(it.line == 2 && it.kind == .string_text), 'line 2 opening literal'
+	assert i_toks.any(it.line == 3 && it.kind == .identifier), 'interp body identifier (x) is code'
+	assert i_toks.any(it.line == 4 && it.kind == .number), 'interp body number (1) is code'
+	assert i_toks.any(it.line == 4 && it.kind == .string_text), 'interp tail (z) resumes as string'
+	assert i_toks.any(it.kind == .interpolation), 'interpolation delimiters tagged'
+
+	// A raw multi-line string (r'…') skips escapes and spans lines too.
+	raw_src := "module main\nfn main() {\n\ts := r'a\nb\n'\n}\n"
+	r_toks, _ := lex_v_source(raw_src)
+	assert r_toks.any(it.line == 2 && it.kind == .string_text), 'raw opening line'
+	assert r_toks.any(it.line == 3 && it.kind == .string_text), 'raw continuation line'
+}
+
 fn test_cov_tokenize_line_and_encode() {
 	mut state := LexState{}
 	mut toks := []LexToken{}
