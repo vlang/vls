@@ -451,3 +451,69 @@ fn test_real_files_produce_no_phantom_records() {
 		}
 	}
 }
+
+// Bug-1-5 follow-up regression (a80e7d5): a real function whose parameters
+// follow content that leaves the heuristic paren_depth/bracket_depth counters
+// NONZERO must still classify its parameters as `sem_tok_parameter`. Before the
+// fix the depth guard in should_start_fn_sig refused the real `fn` a signature,
+// so `a` in `fn f2(a int)` degraded to `sem_tok_variable`.
+//
+// Both poison cases repro through tokenize_v_source: the first leaves an
+// unbalanced `(` (paren_depth > 0), the second an unbalanced `[`
+// (bracket_depth > 0), yet the following real fn's param must stay a parameter.
+fn test_real_fn_params_survive_stale_paren_and_bracket_depth() {
+	// Poison 1: a real fn after content with an unbalanced `(`.
+	paren := 'fn f1() { x := foo((1)\nfn f2(a int) int { return a }\n'
+	plines := paren.split_into_lines()
+	p_toks := tokenize_v_source(paren).filter(it.line == 1
+		&& plines[1][it.start..it.start + it.length] == 'a')
+	assert p_toks.len >= 1, 'param a tokenized in paren-poison case'
+	for t in p_toks {
+		assert t.type_idx == sem_tok_parameter, 'paren-poison: a must be parameter, got ${t.type_idx}'
+	}
+
+	// Poison 2: a real fn after content with an unbalanced `[`.
+	bracket := 'fn f1() { x := [1 2 3\nfn f2(a int) int { return a }\n'
+	blines := bracket.split_into_lines()
+	b_toks := tokenize_v_source(bracket).filter(it.line == 1
+		&& blines[1][it.start..it.start + it.length] == 'a')
+	assert b_toks.len >= 1, 'param a tokenized in bracket-poison case'
+	for t in b_toks {
+		assert t.type_idx == sem_tok_parameter, 'bracket-poison: a must be parameter, got ${t.type_idx}'
+	}
+}
+
+// Bug-2 behavior must be preserved: anonymous fn literals and fn-typed params
+// must never start (and reset) a real signature, and must not create phantom
+// function records named from their return type. The gate rewrote on top of a
+// statement-boundary test (rather than paren_depth/bracket_depth counters) must
+// still refuse these four cases.
+fn test_anon_fns_still_never_start_a_signature() {
+	// (a) fn-typed parameter inside a param list.
+	facts_a := sem_facts_for('fn run_v_argv_cancelled(args []string, cancelled fn () bool) os.Result {\n\treturn os.Result{}\n}\n')
+	assert sem_facts_fn_name(facts_a, 'run_v_argv_cancelled'), 'enclosing fn keeps its record'
+	assert !sem_facts_fn_name(facts_a, 'bool'), 'no phantom function named bool'
+	assert !sem_facts_fn_name(facts_a, 'os.Result'), 'no phantom function named os.Result'
+
+	// (b) `:=` expression-position anon fn with a generic list.
+	facts_b := sem_facts_for('fn language_member_items(typ string) string {\n\tfill := fn [typ] (text string) string {\n\t\treturn text\n\t}\n\treturn fill(typ)\n}\n')
+	assert sem_facts_fn_name(facts_b, 'language_member_items'), 'enclosing fn keeps its record'
+	assert !sem_facts_fn_name(facts_b, 'string'), 'no phantom function named string'
+	assert !sem_facts_fn_name(facts_b, 'text'), 'no phantom function named text'
+
+	// (c) `:=` expression-position anon fn.
+	facts_c := sem_facts_for('fn h() {\n\tx := fn () int { return 1 }\n}\n')
+	assert !sem_facts_fn_name(facts_c, 'int'), 'no phantom function named int for `x := fn () int`'
+
+	// (d) anon fn passed as an argument inside an open paren group.
+	facts_d := sem_facts_for('fn j() {\n\tarr := [1]\n\t_ := arr.map(fn (v int) int { return v })\n}\n')
+	assert !sem_facts_fn_name(facts_d, 'int'), 'no phantom function named int for arr.map(fn (v int) int)'
+	assert !sem_facts_fn_name(facts_d, 'v'), 'no phantom function named v'
+}
+
+// Helper: build FileFacts for a snippet using the stage of the facts builder used
+// by the corpus. Mirrors facts_tokens/build_file_facts used elsewhere in this file.
+fn sem_facts_for(content string) FileFacts {
+	lines, tokens := facts_tokens(content)
+	return build_file_facts(lines, tokens)
+}
