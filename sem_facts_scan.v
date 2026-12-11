@@ -83,6 +83,8 @@ fn (mut b FactBuilder) on_keyword(i int, tok LexToken, text string) {
 		'fn' {
 			if b.should_start_fn_sig(i) {
 				b.start_fn_sig(tok)
+			} else {
+				b.start_anon_sig(tok)
 			}
 		}
 		'const' {
@@ -203,6 +205,26 @@ fn (mut b FactBuilder) start_fn_sig(tok LexToken) {
 	b.fn_start_line = tok.line
 	b.fn_params = []
 	b.fn_body_scope = -1
+}
+
+// start_anon_sig opens a lightweight signature scope for an anonymous function
+// literal or a function-typed `fn` (one for which should_start_fn_sig returned
+// false). Such a `fn` still has a real parameter list whose names must bind as
+// `.parameter`, but it is NOT a named declaration: it must not emit a
+// FunctionFacts record and must not reset the enclosing real signature. The
+// params are bound into a dedicated scope owned by this `fn` (its body for a
+// literal, or a scope spanning it for a fn type) so they are classified as
+// parameter+declaration without leaking into the enclosing function's param
+// list. The enclosing real fn keeps its own state untouched.
+fn (mut b FactBuilder) start_anon_sig(tok LexToken) {
+	b.in_anon_sig = true
+	b.anon_sig_paren_depth = 0
+	b.anon_sig_paren_seen = false
+	b.anon_sig_brace_depth = b.brace_depth
+	b.anon_params = []
+	b.anon_brace_depth = b.brace_depth
+	b.anon_scope = b.push_scope(tok.line, b.brace_depth)
+	b.anon_mark_depth = b.brace_depth
 }
 
 // should_start_fn_sig reports whether the `fn` keyword at index `i` begins a real

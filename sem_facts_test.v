@@ -517,3 +517,94 @@ fn sem_facts_for(content string) FileFacts {
 	lines, tokens := facts_tokens(content)
 	return build_file_facts(lines, tokens)
 }
+
+// stok filters tokenize_v_source output to the tokens whose source text is
+// `txt` on line `ln`, mirroring the per-test `tok` closure elsewhere in this
+// file.
+fn stok(content string, ln int, txt string) []SemToken {
+	lines := content.split_into_lines()
+	return tokenize_v_source(content).filter(it.line == ln
+		&& lines[it.line][it.start..it.start + it.length] == txt)
+}
+
+// An anonymous function literal assigned with `:=` binds its own parameter
+// names as parameters (kind `sem_tok_parameter`) carrying the `declaration`
+// modifier, without creating a phantom FunctionFacts record. The first paren
+// group after the `fn` is that literal's own param list, not the enclosing
+// function's.
+fn test_anon_fn_literal_params_bind_as_parameter_declaration() {
+	content := 'fn f() {\n\tx := fn (a int, b string) int { return a }\n}\n'
+	assert stok(content, 1, 'a').any(it.type_idx == sem_tok_parameter
+		&& it.mod_bits & sem_mod_declaration != 0), 'anon literal param a is parameter+declaration'
+	assert stok(content, 1, 'b').any(it.type_idx == sem_tok_parameter
+		&& it.mod_bits & sem_mod_declaration != 0), 'anon literal param b is parameter+declaration'
+}
+
+// An anonymous function literal passed as an argument binds its own parameter
+// name as parameter+declaration, even while the enclosing real function's
+// signature is still open around an unbalanced `(` from the call.
+fn test_anon_fn_argument_params_bind_as_parameter_declaration() {
+	content := 'fn j() {\n\tarr := [1]\n\t_ := arr.map(fn (v int) int { return v })\n}\n'
+	assert stok(content, 2, 'v').any(it.type_idx == sem_tok_parameter
+		&& it.mod_bits & sem_mod_declaration != 0), 'anon arg param v is parameter+declaration'
+}
+
+// A fn-typed parameter's own inner parameter list (`cb fn (a int) string`)
+// binds `a` as parameter+declaration bound to the inner fn's signature, while
+// the enclosing real fn keeps its own record, its param `cb` stays
+// parameter+declaration, and no phantom function record is created.
+fn test_fn_typed_param_inner_params_bind_as_parameter_declaration() {
+	content := 'fn outer(cb fn (a int) string) int { return 0 }\n'
+	mut a_ok := false
+	for t in tokenize_v_source(content) {
+		if t.line == 0 && t.type_idx == sem_tok_parameter
+			&& t.mod_bits & sem_mod_declaration != 0 {
+			word := content.split_into_lines()[t.line][t.start..t.start + t.length]
+			if word == 'a' {
+				a_ok = true
+			}
+		}
+	}
+	assert a_ok, 'fn-typed param inner param a is parameter+declaration'
+	assert stok(content, 0, 'cb').any(it.type_idx == sem_tok_parameter
+		&& it.mod_bits & sem_mod_declaration != 0), 'enclosing fn param cb stays parameter+declaration'
+	facts := sem_facts_for(content)
+	assert sem_facts_fn_name(facts, 'outer'), 'enclosing fn keeps its record'
+	assert !sem_facts_fn_name(facts, 'a'), 'no phantom function named a'
+	assert !sem_facts_fn_name(facts, 'int'), 'no phantom function named int'
+	assert !sem_facts_fn_name(facts, 'string'), 'no phantom function named string'
+}
+
+// A function-type alias declaration's own parameter list (`type Cb = fn (x
+// int) string`) binds `x` as parameter+declaration without inventing a
+// function record for the alias or the return type.
+fn test_fn_type_alias_params_bind_as_parameter_declaration() {
+	content := 'type Cb = fn (x int) string\n'
+	assert stok(content, 0, 'x').any(it.type_idx == sem_tok_parameter
+		&& it.mod_bits & sem_mod_declaration != 0), 'fn-type alias param x is parameter+declaration'
+	facts := sem_facts_for(content)
+	assert !sem_facts_fn_name(facts, 'x'), 'no phantom function named x'
+	assert !sem_facts_fn_name(facts, 'string'), 'no phantom function named string'
+}
+
+// The enclosing real function's own parameters must be untouched by anon/fn-type
+// param bindings: they stay parameter+declaration, and a name that appears only
+// as an anon param must not resolve into the enclosing function's body as that
+// anon param (no cross-contamination into the enclosing scope).
+fn test_anon_params_do_not_pollute_enclosing_fn() {
+	content := 'fn outer(cb fn (a int) string, p int) int {\n\treturn p\n}\n'
+	assert stok(content, 0, 'cb').any(it.type_idx == sem_tok_parameter
+		&& it.mod_bits & sem_mod_declaration != 0), 'outer param cb stays parameter+declaration'
+	assert stok(content, 0, 'p').any(it.type_idx == sem_tok_parameter
+		&& it.mod_bits & sem_mod_declaration != 0), 'outer param p stays parameter+declaration'
+	assert stok(content, 0, 'a').any(it.type_idx == sem_tok_parameter
+		&& it.mod_bits & sem_mod_declaration != 0), 'inner fn param a is parameter+declaration'
+	// `return p` — the use of `p` in the body must resolve to outer's param, not
+	// to any anon binding.
+	facts := sem_facts_for(content)
+	p_use := facts.binding_at('p', 1, 8) or {
+		assert false, 'outer param p missing in body'
+		return
+	}
+	assert p_use.kind == .parameter && p_use.decl_line == 0, 'body p resolves to outer param, not anon'
+}

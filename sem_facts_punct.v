@@ -7,6 +7,10 @@ fn (mut b FactBuilder) on_punct(i int, tok LexToken, text string) {
 				b.fn_sig_seen_paren = true
 				b.fn_sig_paren_depth = b.paren_depth
 			}
+			if b.in_anon_sig && !b.anon_sig_paren_seen {
+				b.anon_sig_paren_seen = true
+				b.anon_sig_paren_depth = b.paren_depth
+			}
 			b.paren_depth++
 		}
 		')' {
@@ -34,6 +38,23 @@ fn (mut b FactBuilder) on_punct(i int, tok LexToken, text string) {
 			}
 		}
 		'{' {
+			// An anonymous function literal's body opens here (the enclosing real
+			// fn's body already opened, so in_fn_sig is false). Its anon scope was
+			// already pushed at the `fn` and its params bound as they were
+			// collected, so reuse that scope as the body scope and do NOT push a
+			// duplicate. A fn-typed `fn` inside a still-open real signature (e.g.
+			// `cb fn (a int) string` before the enclosing fn's `{`) is a TYPE: its
+			// signature ends here (this `{` is the enclosing fn's body) and the
+			// enclosing signature branch below proceeds normally.
+			mut anon_body := false
+			if b.in_anon_sig {
+				if !b.in_fn_sig {
+					anon_body = true
+				}
+				b.in_anon_sig = false
+				b.anon_sig_paren_seen = false
+				b.anon_scope = -1
+			}
 			// fn body opens
 			if b.in_fn_sig {
 				scope_idx := b.push_scope(tok.line, b.brace_depth)
@@ -67,6 +88,8 @@ fn (mut b FactBuilder) on_punct(i int, tok LexToken, text string) {
 				}
 				b.in_fn_sig = false
 				b.fn_sig_seen_paren = false
+			} else if anon_body {
+				// literal anon fn body: the scope is already on the stack.
 			} else if b.in_type_decl && b.brace_depth == b.type_decl_brace && b.type_name != '' {
 				// struct/enum body open: do not push binding scope
 				b.struct_mut_section = false
