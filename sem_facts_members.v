@@ -341,12 +341,61 @@ fn (mut b FactBuilder) add_anon_member(name string, _kind MemberKind, mutable bo
 		line:     line
 		col:      col
 	}
+	// Also keep the member on the active anon body so finalize_anon_type can
+	// register it under the body's synthetic name (in addition to the flat
+	// anon_members list the classifier still reads for declaration positions).
+	b.anon_body_members << MemberFacts{
+		name:     name
+		mutable:  mutable
+		embedded: embedded
+		line:     line
+		col:      col
+	}
 	// An anonymous body's members are always field declarations (an anon
 	// struct/union has methods neither here nor enum values), so every one is a
 	// name/type disambiguation anchor.
 	b.field_name_line = line
 	b.field_name_col = col
 	b.facts.mark_decl(line, col)
+}
+
+// finalize_anon_type closes the current anonymous inline struct/union body. It
+// promotes the body's collected members to a synthetic TypeFacts registered
+// under the body's `@anon:...` name, and marks the owning FIELD (`x` in Outer)
+// as having that synthetic declared type. This is what lets the resolver index
+// the nameless body's members (as `ModuleTable.members[<synth>]`) and type a
+// chain like `o.x` back to `<synth>`, so `o.x.a` resolves `a` as a field.
+// The flat `anon_members` list stays populated, so classification is unchanged.
+fn (mut b FactBuilder) finalize_anon_type(_line int, _col int) {
+	if b.anon_synth == '' || b.anon_owner_type_name == '' || b.anon_owner_field == '' {
+		return
+	}
+	// Register the synthetic type holding exactly this body's members. Unions
+	// scan as `.struct_`, so both struct and union anon bodies land here.
+	b.facts.types << TypeFacts{
+		name:    b.anon_synth
+		kind:    .struct_
+		members: b.anon_body_members
+	}
+	// Point the owning field (`x`) at the synthetic type so postfix/chain typing
+	// of `o.x` yields `<synth>` and `resolve_member(<synth>, <member>)` answers.
+	mut idx := -1
+	for k := b.facts.types.len - 1; k >= 0; k-- {
+		if b.facts.types[k].name == b.anon_owner_type_name {
+			idx = k
+			break
+		}
+	}
+	if idx < 0 {
+		return
+	}
+	for j in 0 .. b.facts.types[idx].members.len {
+		if b.facts.types[idx].members[j].name == b.anon_owner_field {
+			b.facts.types[idx].members[j].typ = b.anon_synth
+		}
+	}
+	b.anon_synth = ''
+	b.anon_body_members = []MemberFacts{}
 }
 
 // add_embedded_member records a QUALIFIED embedded type reference

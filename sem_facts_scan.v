@@ -221,7 +221,7 @@ fn (mut b FactBuilder) start_type_decl(i int, kind TypeKind) {
 // The enclosing `struct_mut_section` is saved so a mut:` active around the field
 // carries onto the anon body's own members, exactly as it would for a normal
 // one-line nameless field list.
-fn (mut b FactBuilder) start_anon_type(_i int) {
+fn (mut b FactBuilder) start_anon_type(i int) {
 	if b.in_anon_type {
 		// Nested anonymous inline types are out of scope; keep the outermost
 		// anon body as the active one.
@@ -230,6 +230,28 @@ fn (mut b FactBuilder) start_anon_type(_i int) {
 	b.in_anon_type = true
 	b.anon_type_decl_brace = b.brace_depth
 	b.anon_outer_mut_section = b.struct_mut_section
+	// Synthetic identity for the nameless body, derived from the body-opening
+	// `struct`/`union` keyword position. Deterministic (re-derivable on any
+	// re-lex), collision-free (V type names cannot begin with `@`), and carries
+	// no `.`, so it survives `member_receiver_base`'s `all_after('.')` intact.
+	tok := b.tokens[i]
+	b.anon_synth = '@anon:${tok.line}:${tok.start}'
+	b.anon_body_members = []MemberFacts{}
+	// The owning field (`x` in `Outer`) is the member most recently added to the
+	// enclosing named type being declared: it sits immediately before the `struct`
+	// keyword.
+	b.anon_owner_type_name = b.type_name
+	mut idx := -1
+	for k := b.facts.types.len - 1; k >= 0; k-- {
+		if b.facts.types[k].name == b.type_name {
+			idx = k
+			break
+		}
+	}
+	b.anon_owner_field = ''
+	if idx >= 0 && b.facts.types[idx].members.len > 0 {
+		b.anon_owner_field = b.facts.types[idx].members[b.facts.types[idx].members.len - 1].name
+	}
 }
 
 fn (mut b FactBuilder) handle_mut_keyword(i int) {
