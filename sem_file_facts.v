@@ -299,6 +299,7 @@ fn (mut b FactBuilder) add_binding(scope_idx int, bind Binding) {
 	}
 }
 
+@[direct_array_access]
 fn (mut b FactBuilder) token_text(tok LexToken) string {
 	if tok.line < 0 || tok.line >= b.lines.len {
 		return ''
