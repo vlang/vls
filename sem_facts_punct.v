@@ -39,12 +39,18 @@ fn (mut b FactBuilder) on_punct(i int, tok LexToken, text string) {
 				scope_idx := b.push_scope(tok.line, b.brace_depth)
 				b.fn_body_scope = scope_idx
 				b.fn_body_brace_depth = b.brace_depth
-				b.facts.functions << FunctionFacts{
-					name:          b.fn_name
-					receiver_type: b.fn_receiver_type
-					start_line:    b.fn_start_line
-					end_line:      tok.line
-					params:        b.fn_params.clone()
+				// Drop rather than invent: a signature whose name was never
+				// captured (an operator overload, e.g. `fn (a Vec) + (b Vec) Vec`)
+				// cannot be represented in FunctionFacts, so no phantom record is
+				// added for it.
+				if b.fn_name != '' {
+					b.facts.functions << FunctionFacts{
+						name:          b.fn_name
+						receiver_type: b.fn_receiver_type
+						start_line:    b.fn_start_line
+						end_line:      tok.line
+						params:        b.fn_params.clone()
+					}
 				}
 				if b.fn_receiver_name != '' {
 					b.add_binding(scope_idx, Binding{

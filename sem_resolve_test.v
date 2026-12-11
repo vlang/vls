@@ -76,6 +76,45 @@ fn test_resolver_bare_const_and_global() {
 	assert unknown == none, 'an unknown name resolves to none'
 }
 
+// A bare call to an unresolved name — a stdlib, imported or sibling function the
+// file's own module table does not know — keeps the heuristic `function` kind. It
+// must not be demoted to a `type` just because the fallback SemSymbol{} defaults
+// to class `.typ` (contract sem_resolve.v:8-13): only a real resolved `.typ`
+// answer demotes.
+fn test_resolver_unresolved_bare_call_keeps_function() {
+	content := "fn main() { println('x') }\n"
+	lines := content.split_into_lines()
+	without := tokenize_v_source(content)
+	with := sem_test_resolve(content)
+	// Baseline: `println(` is a function call.
+	base := sem_r_find(without, lines, 0, 'println')
+	assert base.len == 1 && base[0].type_idx == sem_tok_function, 'baseline println is a function'
+	// `println` is not in the file's module table, so resolution must leave the
+	// heuristic kind in place instead of demoting it to a type.
+	use := sem_r_find(with, lines, 0, 'println')
+	assert use.len == 1, 'one println token, got ${use.len}'
+	assert use[0].type_idx == sem_tok_function, 'unresolved bare call keeps the function kind'
+}
+
+// A bare call to a lowercase-named declared type still demotes to `type`: the
+// resolver has a real `.typ` answer for it. This complements the unresolved-call
+// test above and guards the `.typ`-only demotion path.
+fn test_resolver_unresolved_call_keeps_function_but_type_demotes() {
+	content := 'struct widget { x int }\n' +
+		'fn main() { w := widget{5}\n\t_ = widget(w)\n\tunknown_call(w) }\n'
+	lines := content.split_into_lines()
+	without := tokenize_v_source(content)
+	with := sem_test_resolve(content)
+	// `widget(w)` is a type conversion: resolves as `type`.
+	conv := sem_r_find(with, lines, 2, 'widget')
+	assert conv.len == 1 && conv[0].type_idx == sem_tok_type, 'widget(w) demotes to type'
+	base := sem_r_find(without, lines, 2, 'widget')
+	assert base.len == 1 && base[0].type_idx == sem_tok_function, 'baseline widget(w) is a function'
+	// `unknown_call(w)` is not declared anywhere, so it stays a function.
+	uc := sem_r_find(with, lines, 3, 'unknown_call')
+	assert uc.len == 1 && uc[0].type_idx == sem_tok_function, 'unresolved bare call stays a function'
+}
+
 // A reference to a file const keeps its `variable` kind and gains the constant
 // modifier through the classifier's bound path (already phase 2 final).
 fn test_resolver_const_reference_stable() {

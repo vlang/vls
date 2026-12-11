@@ -58,9 +58,21 @@ fn (mut b FactBuilder) handle_fn_sig_identifier(i int, tok LexToken, text string
 	// followed by a generic list first, e.g. `fn (b Box[T]) transform[U](c U)`.
 	// At paren_depth == fn_sig_paren_depth the only identifier that belongs to
 	// the signature is the fn name, so record it even when the next token is `[`.
+	//
+	// An operator overload, however, has no identifier-name between the closed
+	// receiver group and the body: `fn (a Vec) == (other Vec) Vec` puts the
+	// return type at this position. Requiring the name to be followed by a `(`
+	// or `[` (a real name always opens a parameter/generic list) keeps an
+	// operator overload's return type from being captured as a phantom name.
 	if b.fn_name == '' && b.paren_depth == b.fn_sig_paren_depth {
-		b.fn_name = text
-		b.facts.mark_decl(tok.line, tok.start)
+		if next := b.next_non_comment(i) {
+			ntxt := b.token_text(next)
+			if next.kind == .punct && ntxt in ['(', '['] {
+				b.fn_name = text
+				b.facts.mark_decl(tok.line, tok.start)
+				return
+			}
+		}
 		return
 	}
 

@@ -81,7 +81,9 @@ fn (mut b FactBuilder) on_keyword(i int, tok LexToken, text string) {
 			}
 		}
 		'fn' {
-			b.start_fn_sig(tok)
+			if b.should_start_fn_sig(i) {
+				b.start_fn_sig(tok)
+			}
 		}
 		'const' {
 			if b.brace_depth == 0 && b.paren_depth == 0 {
@@ -181,6 +183,11 @@ fn (b &FactBuilder) is_mut_section_label(i int) bool {
 		prev2 := b.prev_non_comment(b.prev_non_comment_idx(i)) or { return true }
 		return prev2.line != prev.line
 	}
+	// A single-line body puts `mut:` right after `{`, or after a `;`/`}` that
+	// ended the previous member — all on the same line, e.g. `struct S { mut: a }`.
+	if prev.kind == .punct && ptxt in ['{', ';', '}', ']'] {
+		return true
+	}
 	return false
 }
 
@@ -196,6 +203,32 @@ fn (mut b FactBuilder) start_fn_sig(tok LexToken) {
 	b.fn_start_line = tok.line
 	b.fn_params = []
 	b.fn_body_scope = -1
+}
+
+// should_start_fn_sig reports whether the `fn` keyword at index `i` begins a real
+// function/method signature rather than an anonymous function literal or a
+// function-typed parameter/field type. A nested `fn` must never start (and reset)
+// a signature: doing so derails an already-open enclosing signature, captures an
+// anon fn's return type as the function name and miscasts its params. It only
+// starts outside open paren/bracket groups and outside expression position.
+fn (b &FactBuilder) should_start_fn_sig(i int) bool {
+	// Inside an open paren group the `fn` is a parameter/argument type or a
+	// callable passed as an argument (`cancelled fn () bool`), not a declaration;
+	// inside brackets it is a generic-arg type or tuple slot. Either way it must
+	// not start a signature (and so cannot reset an already-open one).
+	if b.paren_depth > 0 || b.bracket_depth > 0 {
+		return false
+	}
+	// Expression position: an anon fn literal follows `=`, `:=`, `,`, `return`,
+	// and friends. A real declaration never does.
+	prev := b.prev_non_comment(i) or { return true }
+	if prev.kind == .punct && b.token_text(prev) in [':', '=', ',', '(', '['] {
+		return false
+	}
+	if prev.kind == .keyword && b.token_text(prev) in ['return', 'else', 'or'] {
+		return false
+	}
+	return true
 }
 
 fn (mut b FactBuilder) handle_const(i int) {

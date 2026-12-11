@@ -215,10 +215,13 @@ fn (mut r SemResolver) correct(facts &FileFacts, tokens []SemToken, lines []stri
 			r.correct_bare(mut t, word)
 		} else if tok.type_idx == sem_tok_function && bare_call_before(line_txt, tok) {
 			// A bare call `Name(` where Name is a declared type is a type
-			// conversion or constructor, so it falls to `type`.
-			info := r.resolve_bare(word) or { SemSymbol{} }
-			if info.class == .typ {
-				t.type_idx = sem_tok_type
+			// conversion or constructor, so it falls to `type`. Only a real
+			// `.typ` answer (resolve_bare returning none leaves the provisional
+			// kind in place, per the contract on lines 8-13) demotes the call.
+			if info := r.resolve_bare(word) {
+				if info.class == .typ {
+					t.type_idx = sem_tok_type
+				}
 			}
 		} else if tok.type_idx == sem_tok_method || tok.type_idx == sem_tok_property {
 			// A member access `.name` / `.name(`. Type the receiver and correct
@@ -484,9 +487,13 @@ fn (mut r SemResolver) correct_app(mut app App, uri string, content string, ctx 
 			}
 			if bare_call_before(line_txt, tok) {
 				// `Name(` where Name is a declared type is a conversion/ctor.
-				info := r.resolve_bare(word) or { SemSymbol{} }
-				if info.class == .typ {
-					t.type_idx = sem_tok_type
+				// Only a real `.typ` answer demotes; an unresolved bare call
+				// (e.g. a stdlib/imported/sibling function) keeps its heuristic
+				// `function` kind (contract, lines 8-13).
+				if info := r.resolve_bare(word) {
+					if info.class == .typ {
+						t.type_idx = sem_tok_type
+					}
 				}
 			}
 		} else if tok.type_idx == sem_tok_method || tok.type_idx == sem_tok_property {

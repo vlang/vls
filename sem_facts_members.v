@@ -65,6 +65,11 @@ fn (b &FactBuilder) is_section_label(i int) bool {
 	if prev.kind == .keyword && ptxt == 'pub' {
 		return true
 	}
+	// A single-line body puts `mut:` right after `{`, or after a `;`/`}` (or a
+	// closing attribute `]`) that ended the previous member, all on the same line.
+	if prev.kind == .punct && ptxt in ['{', ';', '}', ']'] {
+		return true
+	}
 	return false
 }
 
@@ -96,7 +101,10 @@ fn (b &FactBuilder) is_enum_member_name(i int) bool {
 	if prev.kind == .punct && ptxt in ['{', ',', '}'] {
 		return true
 	}
-	// after `pub` shouldn't happen in enum
+	// Single-line enum body separates members with whitespace on the same line.
+	if prev.kind == .identifier && prev.line == b.tokens[i].line {
+		return true
+	}
 	return false
 }
 
@@ -108,7 +116,12 @@ fn (b &FactBuilder) is_struct_field_name(i int) bool {
 		return true
 	}
 	ptxt := b.token_text(prev)
-	if prev.kind == .punct && ptxt in ['{', ';'] {
+	if prev.kind == .punct && ptxt in ['{', ';', ':'] {
+		return true
+	}
+	// A single-line body can hold several fields: `struct S { a int b int }`.
+	// The second field's name follows the previous field's type on the same line.
+	if prev.kind == .identifier && prev.line == b.tokens[i].line {
 		return true
 	}
 	// after `pub mut` section keywords handled elsewhere

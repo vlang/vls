@@ -1,5 +1,7 @@
 module main
 
+import os
+
 fn facts_tokens(content string) ([]string, []LexToken) {
 	lines := content.split_into_lines()
 	tokens, _ := lex_v_source(content)
@@ -200,4 +202,252 @@ fn test_declaration_modifier_on_decl_and_use_sites() {
 	limit_use := tok(tokenize_v_source(content), 7, 'limit')
 	use := limit_use.filter(it.mod_bits & sem_mod_constant != 0)
 	assert use.len == 1 && use[0].mod_bits & sem_mod_declaration == 0, 'const use site carries no declaration'
+}
+
+fn sem_facts_fn_name(facts FileFacts, name string) bool {
+	for f in facts.functions {
+		if f.name == name {
+			return true
+		}
+	}
+	return false
+}
+
+// An anonymous function literal's return type must not carry the `declaration`
+// modifier. The sign of a phantom: the `string` (return type) of
+// `fill := fn [typ] (text string) string {` is recorded as a fake function name
+// and flagged as a declaration site. With the fn guard it is neither a phantom
+// function nor a declaration.
+fn test_classify_anon_fn_return_type_carries_no_declaration() {
+	content := 'fn language_member_items(typ string) string {\n' +
+		'\tfill := fn [typ] (text string) string {\n' +
+		'\t\treturn text\n' +
+		'\t}\n' +
+		'\treturn fill(typ)\n}\n'
+	lines := content.split_into_lines()
+	tokens := tokenize_v_source(content)
+	// The return-type `string` of the anon literal sits on line 1. It must not
+	// carry the declaration modifier.
+	mut ret_strings := []SemToken{}
+	for t in tokens {
+		if t.line == 1 && lines[1][t.start..t.start + t.length] == 'string' {
+			ret_strings << t
+		}
+	}
+	// The first `string` is the enclosing fn's return type (a real declaration
+	// site); the second is the anon literal's return type, which must not be a
+	// declaration. The anon literal's return type appears just before `{`.
+	assert ret_strings.len >= 1
+	for i in 1 .. ret_strings.len {
+		assert ret_strings[i].mod_bits & sem_mod_declaration == 0, 'anon fn return type carries no declaration'
+	}
+}
+
+// A `fn`-typed parameter must not derail the enclosing function signature: the
+// anonymous `fn () bool` inside the parameter list previously started (and
+// reset) the signature, capturing `bool` as a phantom function name and losing
+// the real function. The enclosing function keeps its record and params, and no
+// phantom `bool` function is invented.
+fn test_build_file_facts_fn_typed_param_keeps_enclosing_signature() {
+	content := 'fn run_v_argv_cancelled(args []string, cancelled fn () bool) os.Result {\n' +
+		'\treturn os.Result{}\n}\n'
+	lines, tokens := facts_tokens(content)
+	facts := build_file_facts(lines, tokens)
+	assert sem_facts_fn_name(facts, 'run_v_argv_cancelled'), 'real function keeps its record'
+	assert !sem_facts_fn_name(facts, 'bool'), 'no phantom function named bool'
+	assert !sem_facts_fn_name(facts, 'os.Result'), 'no phantom function named os.Result'
+	mut params := []string{}
+	for f in facts.functions {
+		if f.name == 'run_v_argv_cancelled' {
+			params = f.params.map(it.name)
+		}
+	}
+	assert params.len == 2, 'enclosing fn keeps both params, got ${params}'
+	assert 'args' in params && 'cancelled' in params
+}
+
+// An anonymous function literal in expression position must not derail the
+// enclosing signature nor invent a phantom record for its return type. Before the
+// fix `fill := fn [t,e,k,v] (text string) string {` started a nested signature,
+// capturing `string` as a phantom function name and miscasting text/string as
+// receiver/params.
+fn test_build_file_facts_anon_fn_literal_does_not_create_phantom() {
+	content := 'fn language_member_items(typ string) string {\n' +
+		'\tfill := fn [typ] (text string) string {\n' +
+		'\t\treturn text\n' +
+		'\t}\n' +
+		'\treturn fill(typ)\n}\n'
+	lines, tokens := facts_tokens(content)
+	facts := build_file_facts(lines, tokens)
+	assert sem_facts_fn_name(facts, 'language_member_items'), 'enclosing fn keeps its record'
+	assert !sem_facts_fn_name(facts, 'string'), 'no phantom function named string'
+	assert !sem_facts_fn_name(facts, 'text'), 'no phantom function named text'
+}
+
+// A single-line enum body (space-separated members on the same line) declares
+// every member, not just the first. Multiline enums already worked.
+fn test_build_file_facts_single_line_enum_all_members() {
+	content := 'enum Flags { a b c }\n'
+	lines, tokens := facts_tokens(content)
+	facts := build_file_facts(lines, tokens)
+	mut flags := ?TypeFacts(none)
+	for t in facts.types {
+		if t.name == 'Flags' {
+			flags = t
+		}
+	}
+	tf := flags or {
+		assert false, 'Flags type not found'
+		return
+	}
+	assert tf.kind == .enum_
+	names := tf.members.map(it.name)
+	assert 'a' in names, 'member a declared'
+	assert 'b' in names, 'member b declared'
+	assert 'c' in names, 'member c declared'
+	for m in tf.members {
+		assert m.kind == .enum_value
+	}
+}
+
+// A single-line `mut:` section: `struct S { mut: a int }` records field `a` as a
+// mutable member, exactly as the multiline `mut:` section does.
+fn test_build_file_facts_single_line_mut_section() {
+	content := 'struct S {\n\tmut: a int\n\tb int\n}\n'
+	lines, tokens := facts_tokens(content)
+	facts := build_file_facts(lines, tokens)
+	mut s := ?TypeFacts(none)
+	for t in facts.types {
+		if t.name == 'S' {
+			s = t
+		}
+	}
+	tf := s or {
+		assert false, 'S type not found'
+		return
+	}
+	mut a_mut := false
+	mut found_a := false
+	for m in tf.members {
+		if m.name == 'a' {
+			found_a = true
+			a_mut = m.mutable
+		}
+	}
+	assert found_a, 'field a recorded'
+	assert a_mut, 'mut: field a is mutable'
+
+	// The single-line form (body on one line) behaves identically.
+	content2 := 'struct S { mut: a int b int }\n'
+	lines2, tokens2 := facts_tokens(content2)
+	facts2 := build_file_facts(lines2, tokens2)
+	mut s2 := ?TypeFacts(none)
+	for t in facts2.types {
+		if t.name == 'S' {
+			s2 = t
+		}
+	}
+	tf2 := s2 or {
+		assert false, 'S type not found in single-line form'
+		return
+	}
+	mut a2_mut := false
+	mut found_a2 := false
+	mut found_b2 := false
+	for m in tf2.members {
+		if m.name == 'a' {
+			found_a2 = true
+			a2_mut = m.mutable
+		}
+		if m.name == 'b' {
+			found_b2 = true
+		}
+	}
+	assert found_a2 && a2_mut, 'single-line body field a is a mutable member'
+	assert found_b2, 'single-line body field b is also recorded'
+}
+
+// Bug 5 interim stopgap: unrecognizable signatures (operator overloads, anon fn
+// literals, multi-value returns) must not invent phantom records in the module
+// table — neither a function named by a return type nor a
+// `methods['Vec']['Vec']`-style self-method entry. The common case is already
+// dropped because an operator overload's `fn_name` is never captured
+// (`+`, `==`, ... are punctuation, not identifiers), so the signature guard must
+// not fabricate a method entry for it.
+fn test_build_file_facts_operator_overload_invents_no_phantom_method() {
+	content := 'struct Vec { x int\n y int }\n' +
+		'fn (a Vec) + (other Vec) Vec {\n\treturn a\n}\n' +
+		'fn (a Vec) == (other Vec) bool {\n\treturn false\n}\n'
+	lines, tokens := facts_tokens(content)
+	facts := build_file_facts(lines, tokens)
+	table := build_module_table(&facts)
+	// No phantom function named from a return type (e.g. `bool` for the `==`
+	// overload) is invented.
+	assert !sem_facts_fn_name(facts, 'bool'), 'no phantom function named bool'
+	// No operator overload recorded as a member of Vec (would surface as a
+	// methods['Vec'][...] self-entry; here the receiver type must not equal a
+	// member name).
+	if m := table.methods['Vec'] {
+		for name, _ in m {
+			assert name != 'Vec', 'nod phantom methods[Vec][Vec] entry'
+		}
+	}
+	// The two overloads (fn_name '') must not be recorded as functions at all —
+	// dropped rather than invented.
+	for f in facts.functions {
+		assert f.name != '', 'no receiverless phantom fn record invented for operator overload'
+	}
+}
+
+// Real-source regression: the two files Ferret flagged (interop.v and
+// expression_types.v) carry anon-fn literals and fn-typed params. Tokenizing
+// them must not invent phantom function/method entries in the module table — no
+// function named `bool`/`string` from an anon-fn return type, and no
+// `methods[Vec][Vec]` self-method.
+fn test_real_files_produce_no_phantom_records() {
+	paths := ['interop.v', 'expression_types.v']
+	for path in paths {
+		if !os.exists(path) {
+			continue
+		}
+		content := os.read_file(path) or { continue }
+		lines := content.split_into_lines()
+		tokens, _ := lex_v_source(content)
+		facts := build_file_facts(lines, tokens)
+		table := build_module_table(&facts)
+		// No phantom function invented from a builtin return type.
+		for name, _ in table.functions {
+			assert name !in ['bool', 'string', 'int', 'os.Result', 'Vec'], 'phantom bool/string fn in ${path}'
+		}
+		// No self-method inventoried under a type's own name.
+		for recv, methods in table.methods {
+			for name, _ in methods {
+				assert name != recv, 'phantom ${recv}.${name} in ${path}'
+			}
+		}
+	}
+	// Stage-3 resolve over interop.v: `run_v_argv_cancelled` stays a function (not
+	// demoted to a type), and neither it nor a declared helper ever loses its kind.
+	if os.exists('interop.v') {
+		content := os.read_file('interop.v') or { '' }
+		if content != '' {
+			s := stage12_for(content)
+			mut r := new_resolver(build_module_table(&s.facts), s.lines)
+			resolved := r.correct(&s.facts, s.local, s.lines)
+			mut found_ravc := false
+			mut ravc_is_function := false
+			for tok in resolved {
+				line := if tok.line < s.lines.len { s.lines[tok.line] } else { '' }
+				word := token_word(tok, line)
+				if word == 'run_v_argv_cancelled' {
+					found_ravc = true
+					if tok.type_idx == sem_tok_function {
+						ravc_is_function = true
+					}
+				}
+			}
+			assert found_ravc, 'run_v_argv_cancelled tokenized in interop.v'
+			assert ravc_is_function, 'run_v_argv_cancelled resolves as a function, not a type'
+		}
+	}
 }
