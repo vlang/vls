@@ -114,9 +114,20 @@ fn classify_v_tokens(lines []string, lexed []LexToken, mut state ClassifyState) 
 					tok_type = sem_tok_property
 				} else if bound_ok {
 					bind := bound or { Binding{} }
+					// A receiver/parameter binding identifies the token as that
+					// kind wherever it appears in its scope. The local heuristic
+					// answers `variable` (usual) or `type`. `variable` is upgraded
+					// for every parameter/receiver. `type` is only upgraded for an
+					// anonymous/function-typed signature's own parameters (marked
+					// `anon`), whose name the heuristic reads as a type because it
+					// sits inside a nested `fn (...)` paren group. Real functions'
+					// return-tuple types are bound too (a pre-existing quirk), but
+					// they are never `anon`, so they keep reading as `type`.
 					if bind.kind == .receiver && tok_type == sem_tok_variable {
 						tok_type = sem_tok_receiver_parameter
 					} else if bind.kind == .parameter && tok_type == sem_tok_variable {
+						tok_type = sem_tok_parameter
+					} else if bind.kind == .parameter && bind.anon && tok_type == sem_tok_type {
 						tok_type = sem_tok_parameter
 					}
 				}

@@ -138,6 +138,44 @@ fn (mut b FactBuilder) handle_param_ident(i int, tok LexToken, text string) {
 	}
 }
 
+// handle_anon_param_ident binds an identifier inside an anonymous function
+// literal's or a function-typed `fn`'s own parameter list as a `.parameter`
+// into that `fn`'s dedicated anon scope. It mirrors handle_param_ident (same
+// name-position rule, same `mark_decl`) but writes to `anon_params` and the
+// anon scope instead of the enclosing real signature's `fn_params`, so the
+// enclosing function's params and receiver are never touched.
+fn (mut b FactBuilder) handle_anon_param_ident(i int, tok LexToken, text string) {
+	// Only identifiers in the anon signature's own first paren group are params.
+	// Generic-capture bracket names (`fn [a] (x T)`) are outside that group and
+	// fall through to the default heuristic, which classifies them as before.
+	if b.anon_sig_paren_seen && b.paren_depth == b.anon_sig_paren_depth + 1 {
+		prev := b.prev_non_comment(i) or { return }
+		ptxt := b.token_text(prev)
+		is_name_pos := (prev.kind == .punct && ptxt in ['(', ','])
+			|| (prev.kind == .keyword && ptxt in ['mut', 'shared'])
+		if !is_name_pos {
+			return
+		}
+		mut mutable := false
+		if prev.kind == .keyword && ptxt == 'mut' {
+			mutable = true
+		}
+		b.facts.mark_decl(tok.line, tok.start)
+		b.anon_params << Binding{
+			name:      text
+			kind:      .parameter
+			mutable:   mutable
+			decl_line: tok.line
+			decl_col:  tok.start
+			typ:       b.fn_param_type_after(i)
+			anon:      true
+		}
+		// Bind immediately so a fn type (no body) still resolves: the anon scope
+		// already exists on the stack. Binding twice is harmless (map keyed).
+		b.add_binding(b.anon_scope, b.anon_params[b.anon_params.len - 1])
+	}
+}
+
 // fn_param_type_after returns the declared type that follows the parameter name
 // at index `i` inside its paren group, or '' when the code is too involved to
 // read cheaply. It skips sigils (`&`, `!`, `?`), generic lists and the `mut`/

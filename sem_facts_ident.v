@@ -115,6 +115,19 @@ fn (mut b FactBuilder) handle_import(i int) {
 }
 
 fn (mut b FactBuilder) on_identifier(i int, tok LexToken, text string) {
+	// 0) Anonymous / function-typed `fn` signature: bind its own parameter list
+	// into the dedicated anon scope. Checked before the enclosing real signature
+	// so a fn-typed param's inner params (`cb fn (a int) string`) bind to the
+	// inner scope rather than being swallowed by the outer signature handler.
+	// Generic-capture bracket names (`fn [typ] (...)`) deliberately fall through
+	// to the default heuristic below, which is what classified them before.
+	if b.in_anon_sig
+		&& b.anon_sig_paren_seen
+		&& b.paren_depth == b.anon_sig_paren_depth + 1 {
+		b.handle_anon_param_ident(i, tok, text)
+		return
+	}
+
 	// 1) fn signature: capture receiver name/type and function name
 	if b.in_fn_sig {
 		b.handle_fn_sig_identifier(i, tok, text)

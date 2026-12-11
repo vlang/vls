@@ -22,6 +22,11 @@ struct Binding {
 	// local when the builder can see it cheaply ('' when unknown). The resolver
 	// uses it to type a receiver so it can correct method<>property<>function.
 	typ string
+	// anon marks parameters created for an anonymous function literal's or a
+	// function-typed `fn`'s own signature. Only these are allowed to override the
+	// local classifier's `type` answer (see classify_v_identifier_at), so the fix
+	// never re-labels the return types of a real function as parameters.
+	anon bool
 }
 
 struct Scope {
@@ -231,6 +236,17 @@ mut:
 	fn_params              []Binding
 	fn_body_scope          int = -1
 	fn_body_brace_depth    int
+	// anon / fn-type signature: a `fn` that begins a parameter list whose params
+	// must bind as `.parameter` but that is NOT a named declaration (no
+	// FunctionFacts record, no reset of the enclosing real signature).
+	in_anon_sig          bool
+	anon_sig_paren_depth int
+	anon_sig_paren_seen  bool
+	anon_sig_brace_depth int
+	anon_params          []Binding
+	anon_scope           int = -1
+	anon_brace_depth     int // brace_depth of the enclosing body when the anon scope was opened
+	anon_mark_depth      int // block_scope_marks value so the anon `}` pops it
 	// const / global / import
 	in_const_block           bool
 	const_block_paren_depth  int
