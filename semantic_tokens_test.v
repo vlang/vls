@@ -343,3 +343,71 @@ fn test_no_property_token_remains() {
 	// is gone, so this is a compile-time guarantee — here we pin the legend.
 	assert semantic_token_types()[sem_tok_field] == 'field', semantic_token_types().str()
 }
+
+// A struct field USE whose name collides with a builtin TYPE is the field, not
+// the builtin type. The dotted member is routed to the resolver before the
+// bare-name classification, so `fo.bool` stays `field` (resolved from the
+// owner's members) and gains no `defaultLibrary` modifier.
+fn test_builtin_named_type_field_use_is_field() {
+	content := 'struct Foo { bool is_on }\nfn f(fo Foo) {\n\t_ = fo.bool\n}\n'
+	lines := content.split_into_lines()
+	tokens := sem_em_resolve(content)
+	// `fo.bool` on line 2 is a dotted use of the field named `bool`.
+	use := tokens.filter(it.type_idx == sem_tok_field && it.line == 2
+		&& lines[2][it.start..it.start + it.length] == 'bool'
+		&& it.start > 0 && lines[2][it.start - 1] == `.`)
+	assert use.len == 1, 'fo.bool routed to one field token: ${use}'
+	assert use[0].type_idx == sem_tok_field, 'fo.bool is field, got ${use[0].type_idx}'
+	assert use[0].mod_bits & sem_mod_default_library == 0, 'fo.bool carries defaultLibrary: ${use[0]}'
+}
+
+// A struct field USE whose name collides with a builtin FUNCTION is the field,
+// not the builtin function. `b.print` starts provisional field and resolves
+// from Bar's members, never demoting to a function.
+fn test_builtin_named_function_field_use_is_field() {
+	content := 'struct Bar { print int }\nfn f(b Bar) {\n\t_ = b.print\n}\n'
+	lines := content.split_into_lines()
+	tokens := sem_em_resolve(content)
+	use := tokens.filter(it.type_idx == sem_tok_field && it.line == 2
+		&& lines[2][it.start..it.start + it.length] == 'print'
+		&& it.start > 0 && lines[2][it.start - 1] == `.`)
+	assert use.len == 1, 'b.print routed to one field token: ${use}'
+	assert use[0].type_idx == sem_tok_field, 'b.print is field, got ${use[0].type_idx}'
+	assert use[0].mod_bits & sem_mod_default_library == 0, 'b.print carries defaultLibrary: ${use[0]}'
+}
+
+// Bare (non-dotted) builtin names keep their library classification. Only the
+// dotted-use classification changed: `int` in a type-conversion position and a
+// bare `println(...)` call are still a type/function, and `arr.len` stays a
+// field.
+fn test_bare_builtin_classification_unchanged() {
+	content := "fn f() {\n\ta := int(3)\n\tprintln('x')\n\tarr := [1, 2]\n\t_ = arr.len\n}\n"
+	lines := content.split_into_lines()
+	tokens := sem_em_resolve(content)
+	word_has := fn [lines] (tok SemToken, name string) bool {
+		return lines[tok.line][tok.start..tok.start + tok.length] == name
+	}
+	// `int(` in a type-conversion position is still a type.
+	assert tokens.any(it.type_idx == sem_tok_type && word_has(it, 'int')), tokens.str()
+	// A bare `println(` call stays a function.
+	assert tokens.any(it.type_idx == sem_tok_function && word_has(it, 'println')), tokens.str()
+	assert !tokens.any(it.type_idx == sem_tok_field && word_has(it, 'println')), tokens.str()
+	// `arr.len` (dotted, array receiver) stays a field.
+	len_tok := tokens.filter(it.type_idx == sem_tok_field && word_has(it, 'len'))
+	assert len_tok.len == 1, 'arr.len stays field: ${len_tok}'
+}
+
+// NegAssertion: no dotted use of a builtin-named member may carry the
+// `defaultLibrary` modifier. A field/method access is never the default
+// library, whatever name it was given.
+fn test_no_dotted_builtin_use_has_default_library() {
+	content := 'struct Foo { bool is_on }\nstruct Bar { print int }\n' +
+		'fn f(fo Foo, b Bar) {\n\t_ = fo.bool\n\t_ = b.print\n}\n'
+	lines := content.split_into_lines()
+	tokens := sem_em_resolve(content)
+	for tok in tokens {
+		if tok.start > 0 && lines[tok.line][tok.start - 1] == `.` {
+			assert tok.mod_bits & sem_mod_default_library == 0, 'dotted use carries defaultLibrary: ${tok}'
+		}
+	}
+}
