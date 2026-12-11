@@ -582,17 +582,72 @@ fn test_union_members_are_fields() {
 	}
 }
 
-// An embedded/promoted field (`struct W { Foo }`) is a field declaration: V
-// treats the embedded type name as a field the receiver can promote from, so it
-// highlights as a `field` (and carries no type-only annotation).
-fn test_embedded_struct_field_is_field() {
-	content := 'struct W { Foo }'
+// An embedded/promoted name (`struct Child { Base }`) is simultaneously a
+// promotable field AND a type reference. At this type-position the name is a
+// `type` token (like every other type name in a field/embedded position), not a
+// value `field`, and it still carries the `declaration` modifier.
+fn test_embedded_type_reference_struct_is_type() {
+	content := 'struct Child { Base }'
 	lines := content.split_into_lines()
 	tokens := tokenize_v_source(content)
-	fi := sem_em_find(tokens, lines, 0, 'Foo')
-	assert fi.len == 1, 'embedded Foo decl, got ${fi.len}: ${tokens}'
-	assert fi[0].type_idx == sem_tok_field, 'embedded Foo is field, got ${fi[0].type_idx}'
-	assert fi[0].mod_bits & sem_mod_declaration != 0, 'embedded Foo carries <declaration>'
+	base := sem_em_find(tokens, lines, 0, 'Base')
+	assert base.len == 1, 'embedded Base decl, got ${base.len}: ${tokens}'
+	assert base[0].type_idx == sem_tok_type, 'embedded Base is type, got ${base[0].type_idx}'
+	assert base[0].mod_bits & sem_mod_declaration != 0, 'embedded Base carries <declaration>'
+	child := sem_em_find(tokens, lines, 0, 'Child')
+	assert child.len == 1 && child[0].type_idx == sem_tok_type, 'Child is type: ${child}'
+	// NegAssertion: an embedded type reference is never a value `field`.
+	assert base[0].type_idx != sem_tok_field, 'embedded Base must not be field'
+}
+
+// An embedded INTERFACE reference (`interface I { J }`) is a type too.
+fn test_embedded_type_reference_interface_is_type() {
+	content := 'interface I { J }'
+	lines := content.split_into_lines()
+	tokens := tokenize_v_source(content)
+	j := sem_em_find(tokens, lines, 0, 'J')
+	assert j.len == 1, 'embedded J decl, got ${j.len}: ${tokens}'
+	assert j[0].type_idx == sem_tok_type, 'embedded J is type, got ${j[0].type_idx}'
+	assert j[0].mod_bits & sem_mod_declaration != 0, 'embedded J carries <declaration>'
+}
+
+// An ordinary typed value field keeps classifying as `field`, and its type as
+// `type`. An embedded name is only `type` when no type follows it.
+fn test_ordinary_field_still_field() {
+	content := 'struct S { count int }'
+	lines := content.split_into_lines()
+	tokens := tokenize_v_source(content)
+	count := sem_em_find(tokens, lines, 0, 'count')
+	assert count.len == 1 && count[0].type_idx == sem_tok_field, 'count is field: ${count}'
+	int_ := sem_em_find(tokens, lines, 0, 'int')
+	assert int_.len == 1 && int_[0].type_idx == sem_tok_type, 'int is type: ${int_}'
+	// NegAssertion: no ordinary value field is a type.
+	assert count[0].type_idx != sem_tok_type, 'count must not be type'
+}
+
+// A qualified imported embedded name (`struct W { mod.Base }`) is a type.
+fn test_imported_embedded_type_is_type() {
+	content := 'struct W { mod.Base }'
+	lines := content.split_into_lines()
+	tokens := tokenize_v_source(content)
+	base := sem_em_find(tokens, lines, 0, 'Base')
+	assert base.len == 1, 'embedded Base decl, got ${base.len}: ${tokens}'
+	assert base[0].type_idx == sem_tok_type, 'embedded Base is type, got ${base[0].type_idx}'
+}
+
+// A mixed single line holds an ordinary field, its type and an embedded type.
+fn test_mixed_single_line_field_and_embedded_type() {
+	content := 'struct S { a int Base }'
+	lines := content.split_into_lines()
+	tokens := tokenize_v_source(content)
+	a := sem_em_find(tokens, lines, 0, 'a')
+	assert a.len == 1 && a[0].type_idx == sem_tok_field, 'a is field: ${a}'
+	int_ := sem_em_find(tokens, lines, 0, 'int')
+	assert int_.len == 1 && int_[0].type_idx == sem_tok_type, 'int is type: ${int_}'
+	base := sem_em_find(tokens, lines, 0, 'Base')
+	assert base.len == 1, 'embedded Base decl, got ${base.len}: ${tokens}'
+	assert base[0].type_idx == sem_tok_type, 'embedded Base is type, got ${base[0].type_idx}'
+	assert base[0].type_idx != sem_tok_field, 'embedded Base must not be field'
 }
 
 // NegAssertion: inner fields of an anonymous struct body are recorded as

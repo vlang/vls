@@ -53,12 +53,13 @@ enum TypeKind {
 }
 
 struct MemberFacts {
-	name    string
-	kind    MemberKind
-	mutable bool
-	typ     string
-	line    int
-	col     int
+	name     string
+	kind     MemberKind
+	mutable  bool
+	embedded bool // true when the member is an embedded type reference (`struct Child { Base }`)
+	typ      string
+	line     int
+	col      int
 }
 
 struct TypeFacts {
