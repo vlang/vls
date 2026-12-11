@@ -3592,8 +3592,26 @@ fn (mut app App) receiver_type_scope(uri string, content string, receiver_type s
 		// Nested-field inference stores the declaration file's full module path,
 		// which may not have an alias in the requesting file.
 		module_path := parse_import_aliases(content)[qualifier] or { qualifier }
-		dir := app.resolve_indexed_import_module_dir(module_path, os.dir(uri_to_path(uri)))
-		return dir, type_name, true, module_path.all_after_last('.')
+		work_dir := os.dir(uri_to_path(uri))
+		mut dir := app.resolve_indexed_import_module_dir(module_path, work_dir)
+		expected_module := module_path.all_after_last('.')
+		if dir == '' && work_dir != '' {
+			// No module directory: `import a` may be satisfied by a
+			// same-directory file whose name differs from its module name, so
+			// the module's types live in the current directory itself. Resolve
+			// to `work_dir` only when it holds an indexed file of that module;
+			// consumers later filter entries by `expected_module`. (The consumer
+			// that walks the directory shallow-indexes it, so an unindexed
+			// fresh-session sibling is still discovered.)
+			for indexed_uri in app.indexed_uris_in_dir(work_dir) {
+				entry := app.symbol_index[indexed_uri] or { continue }
+				if entry.module_name == expected_module || entry.module_name == module_path {
+					dir = work_dir
+					break
+				}
+			}
+		}
+		return dir, type_name, true, expected_module
 	}
 	return os.dir(uri_to_path(uri)), normalized_type, false, indexed_module_name(content)
 }
