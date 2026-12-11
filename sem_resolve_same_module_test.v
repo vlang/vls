@@ -162,3 +162,112 @@ fn test_semantic_tokens_same_module_literal_key_unmodified() {
 		assert t.mod_bits & sem_mod_declaration == 0, 'literal key has no declaration modifier'
 	}
 }
+
+// Chained / nested member access fixture: `w.inner.x` where `inner` is a
+// field whose type (`Pt`) carries a `pub mut:` field `x`. The mutability of
+// the innermost member must resolve from the concrete type of the whole
+// receiver chain, not from a bare binding lookup. `inner` itself is a plain
+// (non-mut) field of `Wrapper`, so it must stay a property without `mutable`;
+// the plain nested `w.plain.label` must likewise carry no `mutable`.
+const sem_chain_mut = 'module geom
+
+pub struct Pt {
+pub mut:
+	x int
+}
+
+pub struct Inner {
+pub:
+	label string
+}
+
+pub struct Wrapper {
+pub:
+	inner Pt
+	plain Inner
+}
+'
+
+const sem_chain_use = 'module geom
+
+fn chain() int {
+	w := Wrapper{inner: Pt{x: 1}, plain: Inner{label: "p"}}
+	return w.inner.x + w.plain.label.len
+}
+'
+
+// sem_chain_app resolves the chained-access fixture over the in-memory index,
+// reusing the same single-module setup as sem_same_new but for the chain files.
+fn sem_chain_app(mut app App, uri string, content string) []SemToken {
+	s := stage12_for(content)
+	return resolve_local(mut app, uri, content, 'full', &s)
+}
+
+fn test_semantic_tokens_chain_nested_mut_field() {
+	root := sem_chain_dir_for('chain')
+	mut f := SemSameFixture{
+		app:  &App{
+			text:       ''
+			open_files: map[string]string{}
+		}
+		root: root
+	}
+	os.mkdir_all(root) or { panic('mkdir root: ${err}') }
+	os.write_file(os.join_path(root, 'v.mod'), "Module { name: 'sem_chain' }\n") or {
+		panic('write v.mod: ${err}')
+	}
+	mut_uri := path_to_uri(os.join_path(root, 'types.v'))
+	use_uri := path_to_uri(os.join_path(root, 'use.v'))
+	os.write_file(os.join_path(root, 'types.v'), sem_chain_mut) or { panic('write types.v: ${err}') }
+	os.write_file(os.join_path(root, 'use.v'), sem_chain_use) or { panic('write use.v: ${err}') }
+	f.main_uri = use_uri
+	f.app.symbol_index[mut_uri] = build_index_entry(sem_chain_mut, f.app.position_encoding,
+		sem_chain_mut.hash())
+	f.app.symbol_index[use_uri] = build_index_entry(sem_chain_use, f.app.position_encoding,
+		sem_chain_use.hash())
+	defer {
+		os.rmdir_all(root) or {}
+	}
+	content := sem_chain_use
+	tokens := sem_chain_app(mut f.app, f.main_uri, content)
+	// The chain use line: `return w.inner.x + w.plain.label.len` (index 4).
+	res_line := 4
+	mut toks_inner := []SemToken{}
+	mut toks_x := []SemToken{}
+	mut toks_label := []SemToken{}
+	for t in tokens {
+		if t.line != res_line {
+			continue
+		}
+		w := sem_same_word(t, content)
+		match w {
+			'inner' { toks_inner << t }
+			'x' { toks_x << t }
+			'label' { toks_label << t }
+			else {}
+		}
+	}
+	// `w.inner.x`: the innermost `x` resolves from the chain type `Pt`.
+	assert toks_x.len == 1, 'w.inner.x x appears once, got ${toks_x.len}'
+	assert toks_x[0].type_idx == sem_tok_property, 'chain innermost x is a property'
+	assert toks_x[0].mod_bits & sem_mod_mutable != 0, 'chain innermost x carries mutable'
+	// `inner` itself is a plain field of `Wrapper`: property, no mutable.
+	assert toks_inner.len == 1, 'inner appears once'
+	assert toks_inner[0].type_idx == sem_tok_property, 'inner is a property'
+	assert toks_inner[0].mod_bits & sem_mod_mutable == 0, 'inner (plain field) has no mutable'
+	// `w.plain.label`: a plain non-mut member of the nested struct stays
+	// a property without `mutable`.
+	assert toks_label.len == 1, 'w.plain.label label appears once'
+	assert toks_label[0].type_idx == sem_tok_property, 'chain plain member label is a property'
+	assert toks_label[0].mod_bits & sem_mod_mutable == 0, 'plain nested member has no mutable'
+	// No `declaration` leaks onto the use line.
+	for t in tokens {
+		if t.line == res_line {
+			assert t.mod_bits & sem_mod_declaration == 0, 'no declaration leaks onto chain use'
+		}
+	}
+}
+
+fn sem_chain_dir_for(label string) string {
+	return os.join_path(os.temp_dir(), 'vls_chain_${os.getpid()}_${label}')
+}
