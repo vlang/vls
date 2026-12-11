@@ -100,6 +100,16 @@ fn (mut b FactBuilder) finalize() {
 }
 
 fn (mut b FactBuilder) on_keyword(i int, tok LexToken, text string) {
+	// A reserved keyword reused as an enum value (`enum State { type for }`)
+	// lexes as a keyword, not an identifier, so it never reaches
+	// `on_identifier`'s type-member path. Route it into the same member
+	// handling so the facts record it as an enum_value with a member_at entry
+	// and a declaration mark, exactly like a plain-identifier member.
+	if b.in_type_decl && b.type_kind == .enum_ && b.brace_depth == b.type_decl_brace + 1
+		&& b.is_enum_member_name(i) {
+		b.handle_type_member(i, tok, text)
+		return
+	}
 	match text {
 		'module' {
 			if b.is_top_level() {

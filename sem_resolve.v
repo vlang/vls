@@ -20,6 +20,7 @@ enum SymbolClass {
 	variable
 	constant
 	global
+	enum_member
 }
 
 struct SemSymbol {
@@ -155,9 +156,11 @@ fn (mut r SemResolver) resolve_member(owner_type string, name string) ?SemSymbol
 	mut found := true
 	if m := r.table.members[base][name] {
 		if m.kind == .enum_value {
-			// In V a modifiable enum value renders as a method reference.
+			// An enum value member resolves to the enumMember kind at every use
+			// (`Color.red`, `c := Color.red`, `is Color.red`), whichever token
+			// class the classifier guessed for the member name.
 			info = SemSymbol{
-				class: .method
+				class: .enum_member
 			}
 		} else {
 			info = SemSymbol{
@@ -227,13 +230,31 @@ fn (mut r SemResolver) correct(facts &FileFacts, tokens []SemToken, lines []stri
 			// A member access `.name` / `.name(`. Type the receiver and correct
 			// method<>property from the owner's members.
 			receiver := r.receiver_word(tok, line_txt)
-			owner := receiver_type_of(facts, receiver, tok.line)
+			mut owner := receiver_type_of(facts, receiver, tok.line)
+			// An enum value receiver is often the bare type name (`Color.red`,
+			// `State.for`), which is not a binding with a `typ`. Fall back to the
+			// file's own known types so stage 3 resolves a directly-named enum
+			// receiver without the index.
+			if owner == '' && receiver in r.table.types {
+				owner = receiver
+			}
+			// A bare shorthand `.red` has no receiver. The file-local table alone
+			// infers its owner when exactly one file enum declares the member;
+			// the app-based (index/match) union lives in the phase-4 path.
+			if owner == '' && receiver == '' {
+				owner = r.file_local_enum_owner(word)
+			}
 			if owner != '' {
 				info := r.resolve_member(owner, word) or { SemSymbol{} }
 				if tok.type_idx == sem_tok_method && info.class == .property {
 					t.type_idx = sem_tok_property
 				} else if tok.type_idx == sem_tok_property && info.class == .method {
 					t.type_idx = sem_tok_method
+				} else if info.class == .enum_member {
+					// An enum value use (`Color.red`) resolves to enumMember from
+					// any heuristic start (property, method, or — for a reserved
+					// keyword member like `State.for` — keyword).
+					t.type_idx = sem_tok_enum_member
 				}
 				if info.mutable {
 					t.mod_bits |= sem_mod_mutable
@@ -483,6 +504,83 @@ fn (mut r SemResolver) resolve_member_app(ctx &AppResolveCtx, owner string, name
 	return none
 }
 
+// file_local_enum_owner returns the owning enum type name of a shorthand enum
+// value use (`word` is `.red`'s member text) when exactly one file-local enum
+// declares `word` as an enum_value. It needs no app or index, so the pure
+// phase-3 path can use it. Returns '' when none or more than one file-local
+// enum declares the member (ambiguous).
+fn (r &SemResolver) file_local_enum_owner(word string) string {
+	mut owner := ''
+	mut count := 0
+	for type_name, kind in r.table.types {
+		if kind != .enum_ {
+			continue
+		}
+		if m := r.table.members[type_name][word] {
+			if m.kind == .enum_value {
+				owner = type_name
+				count++
+			}
+		}
+	}
+	return if count == 1 { owner } else { '' }
+}
+
+// shorthand_enum_owner infers the owning enum type of a bare shorthand enum
+// value use (`match c { .red {} }`) where the receiver word is empty. It prefers
+// the file-local module table (exactly one file enum declares the member), then
+// the enclosing match subject's type, then the index-aware expected-type
+// context. It never runs IO or a compiler: all helpers read the in-memory index
+// and the file's own facts. Returns '' when the owner cannot be inferred.
+fn (mut r SemResolver) shorthand_enum_owner(mut app App, uri string, content string, lines []string, word string, tok SemToken) string {
+	// File-local table first: cheap, correct for a same-file enum, and used by
+	// the phase-3 `correct` path already.
+	if r.file_local_enum_owner(word) != '' {
+		return r.file_local_enum_owner(word)
+	}
+	// Enclosing `match <subject> {` subject type on the token's line.
+	match_kw := lines[tok.line].index('match ') or { -1 }
+	if match_kw >= 0 {
+		open := lines[tok.line].index('{') or { -1 }
+		if match_kw < open && open < tok.start {
+			subject := lines[tok.line][match_kw + 'match '.len..open].trim_space()
+			if subject != '' {
+				match_type := app.expression_type(uri, content, subject, Position{
+					line: tok.line
+					char: tok.start
+				})
+				if match_type != '' {
+					base := member_receiver_base(match_type)
+					if base in r.table.types && r.table.types[base] == .enum_ {
+						if m := r.table.members[base][word] {
+							if m.kind == .enum_value {
+								return base
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+	// Index-aware expected-type context (cross-module/imported enums), no IO.
+	line := lines[tok.line]
+	before := line[..tok.start].trim_right(' \t')
+	if expected := app.expected_enum_type(uri, content, lines, Position{
+		line: tok.line
+		char: tok.start
+	}, before) {
+		base := member_receiver_base(expected)
+		if base in r.table.types && r.table.types[base] == .enum_ {
+			if m := r.table.members[base][word] {
+				if m.kind == .enum_value {
+					return base
+				}
+			}
+		}
+	}
+	return ''
+}
+
 // StageLocal is the stage 1–2 output a document cache can reuse: lex, the file
 // facts it built, and the local (unresolved) token stream. It depends only on
 // the text, so a resolution-only invalidations (an index change) re-runs stage 3
@@ -595,6 +693,21 @@ fn (mut r SemResolver) correct_app(mut app App, uri string, content string, ctx 
 				}
 			}
 			mut owner := receiver_type_of(facts, receiver, tok.line)
+			// An enum value receiver is often the bare type name (`Color.red`,
+			// `State.for`), which is not a binding with a `typ`. Fall back to the
+			// file's own known types so a directly-named enum receiver resolves
+			// without a full expression scan.
+			if owner == '' && receiver in r.table.types {
+				owner = receiver
+			}
+			// A bare shorthand `.red` has no receiver word. Its owner is inferred
+			// from context: the enclosing match-subject type, or a file-local enum
+			// that declares the member. This is the phase-4 analogue of
+			// `expected_enum_type` / `indexed_enum_members` but from the file's own
+			// module table plus the in-memory index only — no IO or compiler.
+			if owner == '' && receiver == '' {
+				owner = r.shorthand_enum_owner(mut app, uri, content, lines, word, tok)
+			}
 			// Resolve the member against `owner` when the file-local binding type
 			// names a real member. The binding's `typ` can be mis-derived when a
 			// `:=` local is initialized by a function call (`f := new_fixture()`):
@@ -664,6 +777,10 @@ fn (mut r SemResolver) correct_app(mut app App, uri string, content string, ctx 
 					t.type_idx = sem_tok_property
 				} else if tok.type_idx == sem_tok_property && info.class == .method {
 					t.type_idx = sem_tok_method
+				} else if info.class == .enum_member {
+					// An enum value use (`Color.red`, `State.for`, or the shorthand
+					// `.red`) resolves to enumMember from any heuristic start.
+					t.type_idx = sem_tok_enum_member
 				}
 				if info.mutable {
 					t.mod_bits |= sem_mod_mutable

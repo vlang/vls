@@ -22,6 +22,7 @@ const sem_tok_macro = 10
 const sem_tok_parameter = 11
 const sem_tok_receiver_parameter = 12
 const sem_tok_attribute = 13
+const sem_tok_enum_member = 14
 const sem_mod_declaration = 1 << 0
 const sem_mod_constant = 1 << 1
 const sem_mod_mutable = 1 << 2
@@ -84,6 +85,17 @@ fn classify_v_tokens(lines []string, lexed []LexToken, mut state ClassifyState) 
 			.identifier, .keyword {
 				word := line[t.start..end]
 				mut tok_type := classify_v_identifier_at(line, t.start, end, word, state.import_aliases)
+				// A reserved keyword reused as an enum value (`enum State { type for }`)
+				// lexes as a keyword. At a use site the member follows a dot (`State.for`)
+				// or is the shorthand `.for`; conceptually it is a member, so a dotted
+				// keyword is offered to the resolver as a provisional member candidate
+				// (property) rather than frozen as a keyword. Non-dotted keywords stay
+				// keywords (except an enum-body declaration, which the facts builder
+				// marks as a member and the member branch below upgrades to enumMember).
+				is_dotted_keyword_member := tok_type == sem_tok_keyword && dotted_member_use(line, t.start)
+				if is_dotted_keyword_member {
+					tok_type = sem_tok_property
+				}
 				// A `name:` occurrence is either a struct-literal field key (`Foo{ name: x }`,
 				// the named arguments of a `[params]`-struct call) or a `goto` statement label
 				// (`name:`). A goto label is the target of a `goto <name>` elsewhere in the
@@ -110,6 +122,13 @@ fn classify_v_tokens(lines []string, lexed []LexToken, mut state ClassifyState) 
 				if is_goto_label {
 					// A goto label declaration stays a plain `variable` with no binding
 					// annotations (it is not a struct property).
+				} else if is_member_decl && member.kind == .enum_value {
+					// An enum value declaration (`enum Color { red }`) is highlighted
+					// as an enumMember, whatever the lexical kind of its name (a plain
+					// member like `red`, or a reserved keyword reused as a member like
+					// `enum State { type }`). It keeps the `declaration` modifier that
+					// flows from `is_decl_position`.
+					tok_type = sem_tok_enum_member
 				} else if is_field_label {
 					tok_type = sem_tok_property
 				} else if bound_ok {
@@ -397,6 +416,24 @@ fn classify_v_identifier_at(line string, start int, end int, word string, import
 // variadic spread value), never a property.
 fn is_range_operator_dot(line string, dot_idx int) bool {
 	return dot_idx > 0 && line[dot_idx] == `.` && line[dot_idx - 1] == `.`
+}
+
+// dotted_member_use reports whether the word starting at byte `start` on `line`
+// follows a member-access dot (`State.for`, `.for`), i.e. the byte before it is
+// a `.` that is not part of a `..` / `...` range operator. Used to route a
+// reserved keyword reused as an enum value into the resolver's member path.
+fn dotted_member_use(line string, start int) bool {
+	if start <= 0 {
+		return false
+	}
+	mut i := start - 1
+	for i >= 0 && (line[i] == ` ` || line[i] == `\t`) {
+		i--
+	}
+	if i < 0 || line[i] != `.` {
+		return false
+	}
+	return !is_range_operator_dot(line, i)
 }
 
 // is_anon_fn_return_type reports whether the word starting at byte `start` on
