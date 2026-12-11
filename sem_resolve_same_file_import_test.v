@@ -150,7 +150,7 @@ fn sem_same_file_words(decoded []SemDecoded, line int, content string) map[strin
 }
 
 fn (a &SemDecoded) is_property_mutable() bool {
-	return a.type == sem_tok_property && (a.mods & sem_mod_mutable) != 0
+	return a.type == sem_tok_field && (a.mods & sem_mod_mutable) != 0
 }
 
 // The owner's exact layout through the real full handler: s.field, s.inner and
@@ -291,7 +291,7 @@ fn test_semantic_tokens_same_dir_import_plain_field_no_mutable() {
 	words := sem_same_file_words(decoded, 6, sem_same_file_plain_main)
 	assert words['plain'].len == 1, 'plain field token exists'
 	p := words['plain'][0]
-	assert p.type == sem_tok_property, 'plain same-dir field is a property'
+	assert p.type == sem_tok_field, 'plain same-dir field is a field'
 	assert p.mods & sem_mod_mutable == 0, 'plain pub: field carries no mutable'
 }
 

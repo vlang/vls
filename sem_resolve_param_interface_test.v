@@ -171,12 +171,12 @@ fn test_semantic_tokens_param_module_qualified_field_mutable() {
 	// `p.x` (line 5) via a module-qualified parameter — must be mutable.
 	x_param := sem_param_fields(tokens, content, 5, 'x')
 	assert x_param.len == 1, 'p.x appears once at line 5'
-	assert x_param[0].type_idx == sem_tok_property, 'param field p.x is a property'
+	assert x_param[0].type_idx == sem_tok_field, 'param field p.x is a field'
 	assert x_param[0].mod_bits & sem_mod_mutable != 0, 'module-qualified param field p.x is mutable'
 	// `q.x` (line 11) via a ctor-local — must still be mutable.
 	x_local := sem_param_fields(tokens, content, 10, 'x')
 	assert x_local.len == 1, 'q.x appears once at line 11'
-	assert x_local[0].type_idx == sem_tok_property, 'ctor-local field q.x is a property'
+	assert x_local[0].type_idx == sem_tok_field, 'ctor-local field q.x is a field'
 	assert x_local[0].mod_bits & sem_mod_mutable != 0, 'ctor-local field q.x is mutable'
 }
 
@@ -191,7 +191,7 @@ fn test_semantic_tokens_param_plain_struct_field_not_mutable() {
 	// `p.v` (line 15) on a plain struct must be a property with no mutable.
 	v := sem_param_fields(tokens, content, 14, 'v')
 	assert v.len == 1, 'plain field p.v appears once at line 15'
-	assert v[0].type_idx == sem_tok_property, 'plain struct field p.v is a property'
+	assert v[0].type_idx == sem_tok_field, 'plain struct field p.v is a field'
 	assert v[0].mod_bits & sem_mod_mutable == 0, 'plain struct field p.v has no mutable'
 }
 
@@ -206,12 +206,12 @@ fn test_semantic_tokens_interface_mut_field_cross_module() {
 	// `s.size` (line 19) on an imported interface's `mut:` field — mutable.
 	size := sem_param_fields(tokens, content, 18, 'size')
 	assert size.len == 1, 'interface mut: field s.size appears once at line 19'
-	assert size[0].type_idx == sem_tok_property, 'interface mut: field s.size is a property'
+	assert size[0].type_idx == sem_tok_field, 'interface mut: field s.size is a field'
 	assert size[0].mod_bits & sem_mod_mutable != 0, 'interface mut: field s.size carries mutable'
 	// `k.label` (line 23) on a plain interface field — a property, no mutable.
 	label := sem_param_fields(tokens, content, 22, 'label')
 	assert label.len == 1, 'interface plain field k.label appears once at line 23'
-	assert label[0].type_idx == sem_tok_property, 'interface plain field k.label is a property'
+	assert label[0].type_idx == sem_tok_field, 'interface plain field k.label is a field'
 	assert label[0].mod_bits & sem_mod_mutable == 0, 'interface plain field k.label has no mutable'
 }
 
@@ -229,7 +229,7 @@ fn test_semantic_tokens_interface_mut_field_local() {
 	for line in [9, 14] {
 		cnt := sem_param_fields(tokens, content, line, 'cnt')
 		assert cnt.len == 1, 'interface mut: field cnt appears once at line ${line}'
-		assert cnt[0].type_idx == sem_tok_property, 'interface mut: field cnt is a property on line ${line}'
+		assert cnt[0].type_idx == sem_tok_field, 'interface mut: field cnt is a property on line ${line}'
 		assert cnt[0].mod_bits & sem_mod_mutable != 0, 'same-file interface mut: field cnt is mutable on line ${line}'
 	}
 }

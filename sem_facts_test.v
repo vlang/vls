@@ -196,7 +196,7 @@ fn test_declaration_modifier_on_decl_and_use_sites() {
 	assert param_decl.len == 1 && param_decl[0].mod_bits & sem_mod_declaration != 0, 'parameter declaration carries declaration'
 	// The struct-literal field key at the use site must NOT carry declaration.
 	field_key := tok(tokenize_v_source(content), 11, 'count')
-	key := field_key.filter(it.type_idx == sem_tok_property)
+	key := field_key.filter(it.type_idx == sem_tok_field)
 	assert key.len == 1 && key[0].mod_bits & sem_mod_declaration == 0, 'struct-literal field key carries no declaration'
 	// A reference/use site of `limit` (line 7 body) must NOT carry declaration.
 	limit_use := tok(tokenize_v_source(content), 7, 'limit')

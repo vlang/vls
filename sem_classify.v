@@ -15,7 +15,7 @@ const sem_tok_number = 3
 const sem_tok_type = 4 // structs, enums, interfaces; uppercase-named identifiers
 const sem_tok_function = 5
 const sem_tok_method = 6
-const sem_tok_property = 7
+const sem_tok_field = 7
 const sem_tok_variable = 8
 const sem_tok_namespace = 9
 const sem_tok_macro = 10
@@ -78,6 +78,13 @@ fn classify_v_tokens(lines []string, lexed []LexToken, mut state ClassifyState) 
 	mut attribute_depth := 0
 	mut attribute_parens := 0
 	mut interpolation_depth := 0
+	// Open-delimiter stack for the enclosing expression, used to tell a
+	// struct-literal field key (`Foo{ name: x }`, inside `{ ... }`) from a
+	// `[params]`-stack call named-arg key (`Foo(name: x)`, inside `( ... )`).
+	// It is balanced across the whole token stream (not per line), mirrors how
+	// attribute_parens/interpolation_depth are tracked, and is independent of
+	// the `@[...]` attribute bookkeeping (which uses .attribute tokens).
+	mut opens := []u8{}
 	for t in lexed {
 		line := lines[t.line]
 		end := t.start + t.len
@@ -89,17 +96,17 @@ fn classify_v_tokens(lines []string, lexed []LexToken, mut state ClassifyState) 
 				// lexes as a keyword. At a use site the member follows a dot (`State.for`)
 				// or is the shorthand `.for`; conceptually it is a member, so a dotted
 				// keyword is offered to the resolver as a provisional member candidate
-				// (property) rather than frozen as a keyword. Non-dotted keywords stay
+				// (field) rather than frozen as a keyword. Non-dotted keywords stay
 				// keywords (except an enum-body declaration, which the facts builder
 				// marks as a member and the member branch below upgrades to enumMember).
 				is_dotted_keyword_member := tok_type == sem_tok_keyword && dotted_member_use(line, t.start)
 				if is_dotted_keyword_member {
-					tok_type = sem_tok_property
+					tok_type = sem_tok_field
 				}
 				// A `name:` occurrence is either a struct-literal field key (`Foo{ name: x }`,
 				// the named arguments of a `[params]`-struct call) or a `goto` statement label
 				// (`name:`). A goto label is the target of a `goto <name>` elsewhere in the
-				// file. Neither is a local binding: a field key is a property, a goto label is
+				// file. Neither is a local binding: a field key is a field, a goto label is
 				// a bare variable, and both must not inherit the token type or modifier of a
 				// same-named mutable/parameter/receiver binding.
 				is_field_label := occurrence_is_field_label(line, end) && word !in v_keywords
@@ -117,11 +124,11 @@ fn classify_v_tokens(lines []string, lexed []LexToken, mut state ClassifyState) 
 				// rather than by a binding, member declaration or field/goto label. Only
 				// such tokens are offered to the resolver (section 5.2 step 4).
 				provisional := !is_field_label && !is_goto_label && !bound_ok && !is_member_decl
-					&& tok_type in [sem_tok_type, sem_tok_function, sem_tok_method, sem_tok_property,
+					&& tok_type in [sem_tok_type, sem_tok_function, sem_tok_method, sem_tok_field,
 						sem_tok_variable]
 				if is_goto_label {
 					// A goto label declaration stays a plain `variable` with no binding
-					// annotations (it is not a struct property).
+					// annotations (it is not a struct field).
 				} else if is_member_decl && member.kind == .enum_value {
 					// An enum value declaration (`enum Color { red }`) is highlighted
 					// as an enumMember, whatever the lexical kind of its name (a plain
@@ -129,8 +136,21 @@ fn classify_v_tokens(lines []string, lexed []LexToken, mut state ClassifyState) 
 					// `enum State { type }`). It keeps the `declaration` modifier that
 					// flows from `is_decl_position`.
 					tok_type = sem_tok_enum_member
+				} else if is_member_decl && member.kind == .field {
+					// A struct/interface field declaration (`struct S { f int }`)
+					// is highlighted as a field, keeping the <declaration> modifier.
+					tok_type = sem_tok_field
 				} else if is_field_label {
-					tok_type = sem_tok_property
+					// A `name:` key is either a struct-literal key (`Foo{ name: x }`,
+					// inside `{ ... }`) or a `[params]`-call named-arg key
+					// (`Foo(name: x)`, inside `( ... )`), decided by the innermost
+					// open delimiter. A struct-literal key names a field of the
+					// literal's type; a named-arg key maps to the struct's parameter.
+					tok_type = if opens.len > 0 && opens.last() == `(` {
+						sem_tok_parameter
+					} else {
+						sem_tok_field
+					}
 				} else if bound_ok {
 					bind := bound or { Binding{} }
 					// A receiver/parameter binding identifies the token as that
@@ -157,7 +177,7 @@ fn classify_v_tokens(lines []string, lexed []LexToken, mut state ClassifyState) 
 					// decided by the struct definition or the label itself. Keep it unmodified
 					// unless the token is a member declaration under a `mut:` section.
 					if !is_field_label && !is_goto_label
-						&& (tok_type == sem_tok_variable || tok_type == sem_tok_property
+						&& (tok_type == sem_tok_variable || tok_type == sem_tok_field
 							|| tok_type == sem_tok_parameter || tok_type == sem_tok_receiver_parameter) {
 						// A binding in scope (local, parameter, receiver, global) decides its
 						// own mutability; `mut:` struct fields are members, resolved by the
@@ -273,6 +293,26 @@ fn classify_v_tokens(lines []string, lexed []LexToken, mut state ClassifyState) 
 						attribute_parens--
 					}
 				}
+				// Track the enclosing `{ ... }` / `( ... )` for the struct-literal
+				// vs `[params]`-call distinction. Attribute bodies (`@[...]`) use
+				// `.attribute` tokens for `[`/`]` and their own argument parens
+				// (`attribute_parens`); skip those so an attribute arg list does
+				// not pollute the expression opener stack. A `)` / `}` with no
+				// matching opener is simply ignored (e.g. array/compact index
+				// brackets and unbalanced snippets), so the stack stays balanced.
+				if attribute_depth == 0 && interpolation_depth == 0 {
+					match line[t.start] {
+						`{`, `(` {
+							opens << line[t.start]
+						}
+						`}`, `)` {
+							if opens.len > 0 {
+								_ = opens.pop()
+							}
+						}
+						else {}
+					}
+				}
 			}
 			.attribute {
 				first := line[t.start]
@@ -303,13 +343,12 @@ fn classify_v_tokens(lines []string, lexed []LexToken, mut state ClassifyState) 
 				} else if attribute_parens > 0 && occurrence_is_field_label(line, end) {
 					// A `name:` key inside a function-call-style argument list
 					// (`@[attr(name: 1, other: 'x')]`) is a named argument, so it
-					// is a property — just like struct-init and `[params]`-call
-					// field keys.
+					// is a parameter — just like `[params]`-call named-arg keys.
 					tokens << SemToken{
 						line:     t.line
 						start:    t.start
 						length:   t.len
-						type_idx: sem_tok_property
+						type_idx: sem_tok_parameter
 					}
 				} else {
 					tokens << SemToken{
@@ -396,7 +435,7 @@ fn classify_v_identifier_at(line string, start int, end int, word string, import
 		return sem_tok_function
 	}
 	if prev >= 0 && line[prev] == `.` && !is_range_operator_dot(line, prev) {
-		return sem_tok_property
+		return sem_tok_field
 	}
 	// A lowercase-named type (produced by `translated`/`generated` code) in an
 	// unambiguous declaration or function-signature position is a `type`. Ordinary
@@ -413,7 +452,7 @@ fn classify_v_identifier_at(line string, start int, end int, word string, import
 // dot. A member access always has a receiver between its dot and the previous
 // dot, so a dot immediately preceded by another dot can never be one. The
 // identifier that follows such a dot is a range bound (or struct-update /
-// variadic spread value), never a property.
+// variadic spread value), never a field.
 fn is_range_operator_dot(line string, dot_idx int) bool {
 	return dot_idx > 0 && line[dot_idx] == `.` && line[dot_idx - 1] == `.`
 }

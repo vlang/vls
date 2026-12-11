@@ -16,7 +16,7 @@ enum SymbolClass {
 	typ
 	function
 	method
-	property
+	field
 	variable
 	constant
 	global
@@ -164,7 +164,7 @@ fn (mut r SemResolver) resolve_member(owner_type string, name string) ?SemSymbol
 			}
 		} else {
 			info = SemSymbol{
-				class:   .property
+				class:   .field
 				mutable: m.mutable
 			}
 		}
@@ -226,9 +226,9 @@ fn (mut r SemResolver) correct(facts &FileFacts, tokens []SemToken, lines []stri
 					t.type_idx = sem_tok_type
 				}
 			}
-		} else if tok.type_idx == sem_tok_method || tok.type_idx == sem_tok_property {
+		} else if tok.type_idx == sem_tok_method || tok.type_idx == sem_tok_field {
 			// A member access `.name` / `.name(`. Type the receiver and correct
-			// method<>property from the owner's members.
+			// method<>field from the owner's members.
 			receiver := r.receiver_word(tok, line_txt)
 			mut owner := receiver_type_of(facts, receiver, tok.line)
 			// An enum value receiver is often the bare type name (`Color.red`,
@@ -246,13 +246,13 @@ fn (mut r SemResolver) correct(facts &FileFacts, tokens []SemToken, lines []stri
 			}
 			if owner != '' {
 				info := r.resolve_member(owner, word) or { SemSymbol{} }
-				if tok.type_idx == sem_tok_method && info.class == .property {
-					t.type_idx = sem_tok_property
-				} else if tok.type_idx == sem_tok_property && info.class == .method {
+				if tok.type_idx == sem_tok_method && info.class == .field {
+					t.type_idx = sem_tok_field
+				} else if tok.type_idx == sem_tok_field && info.class == .method {
 					t.type_idx = sem_tok_method
 				} else if info.class == .enum_member {
 					// An enum value use (`Color.red`) resolves to enumMember from
-					// any heuristic start (property, method, or — for a reserved
+					// any heuristic start (field, method, or — for a reserved
 					// keyword member like `State.for` — keyword).
 					t.type_idx = sem_tok_enum_member
 				}
@@ -326,7 +326,7 @@ fn module_completion_symbol(item Detail) SemSymbol {
 // Interface data fields under a `mut:` section are folded too: the
 // document-symbol parser emits interface field children and
 // `build_member_mutability` indexes both struct and interface fields, so an
-// interface field read cross-file resolves to `property` + `mutable` exactly
+// interface field read cross-file resolves to `field` + `mutable` exactly
 // like a struct's would.
 fn build_app_resolve_ctx(mut app App, uri string, import_paths map[string]string, module_name string) AppResolveCtx {
 	mut ctx := AppResolveCtx{}
@@ -492,7 +492,7 @@ fn (mut r SemResolver) resolve_member_app(ctx &AppResolveCtx, owner string, name
 	key := '${base}.${name}'
 	if key in ctx.member_mutability {
 		return SemSymbol{
-			class:   .property
+			class:   .field
 			mutable: ctx.member_mutability[key]
 		}
 	}
@@ -681,7 +681,7 @@ fn (mut r SemResolver) correct_app(mut app App, uri string, content string, ctx 
 					}
 				}
 			}
-		} else if tok.type_idx == sem_tok_method || tok.type_idx == sem_tok_property {
+		} else if tok.type_idx == sem_tok_method || tok.type_idx == sem_tok_field {
 			receiver := r.receiver_word(tok, line_txt)
 			// A module-qualified member reference `alias.name` resolves against
 			// the imported module, whatever the heuristic called the member.
@@ -773,9 +773,9 @@ fn (mut r SemResolver) correct_app(mut app App, uri string, content string, ctx 
 				}
 			}
 			if member_known {
-				if tok.type_idx == sem_tok_method && info.class == .property {
-					t.type_idx = sem_tok_property
-				} else if tok.type_idx == sem_tok_property && info.class == .method {
+				if tok.type_idx == sem_tok_method && info.class == .field {
+					t.type_idx = sem_tok_field
+				} else if tok.type_idx == sem_tok_field && info.class == .method {
 					t.type_idx = sem_tok_method
 				} else if info.class == .enum_member {
 					// An enum value use (`Color.red`, `State.for`, or the shorthand

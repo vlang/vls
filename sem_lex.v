@@ -877,7 +877,7 @@ fn lex_attribute_content(line string, col int, n int, line_idx int, mut state Le
 		// Attribute name, possibly qualified (`module.attr`) or a bare config /
 		// condition name (the value of `@[if foo]` or `@[c malloc]`). The span
 		// covers the whole qualified name; whether it renders as `attribute`
-		// or as a `property` named argument is decided in stage 2.
+		// or as a `parameter` named argument is decided in stage 2.
 		if is_ident_start(c) {
 			start := i
 			for i < n {

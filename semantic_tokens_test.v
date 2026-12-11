@@ -36,7 +36,7 @@ fn test_range_bound_is_not_a_property() {
 	split_lines := full.split_into_lines()
 	tokens := tokenize_v_source(full)
 	for name in ['limit', 'count', 'finish'] {
-		toks := tokens.filter(it.type_idx == sem_tok_property
+		toks := tokens.filter(it.type_idx == sem_tok_field
 			&& split_lines[it.line][it.start..it.start + it.length] == name)
 		// A genuine range upper bound must never be a property token.
 		assert toks.len == 0, '${name} became a property: ${tokens}'
@@ -56,19 +56,19 @@ fn test_member_access_preserved_next_to_ranges() {
 	lines := content.split_into_lines()
 	tokens := tokenize_v_source(content)
 	// `s.field` is a real field access.
-	field := tokens.filter(it.type_idx == sem_tok_property
+	field := tokens.filter(it.type_idx == sem_tok_field
 		&& lines[it.line][it.start..it.start + it.length] == 'field')
 	assert field.len == 1, tokens.str()
 	// `s.call()` is a real method call.
 	call := tokens.filter(it.type_idx == sem_tok_method
 		&& lines[it.line][it.start..it.start + it.length] == 'call')
 	assert call.len == 1, tokens.str()
-	// `arr.len` — the member of the range upper-bound expression — stays a property.
-	len_tok := tokens.filter(it.type_idx == sem_tok_property
+	// `arr.len` — the member of the range upper-bound expression — stays a field.
+	len_tok := tokens.filter(it.type_idx == sem_tok_field
 		&& lines[it.line][it.start..it.start + it.length] == 'len')
 	assert len_tok.len == 1, tokens.str()
-	// `arr` (the lower-expr start of the range bound) is a parameter, never a property.
-	assert !tokens.any(it.type_idx == sem_tok_property
+	// `arr` — the lower-expr start of the range bound — must not be a field.
+	assert !tokens.any(it.type_idx == sem_tok_field
 		&& lines[it.line][it.start..it.start + it.length] == 'arr'), tokens.str()
 }
 
@@ -100,13 +100,13 @@ fn test_enum_member_legend_lockstep() {
 	assert types.len == 15, 'legend must have grown to 15 entries, got ${types.len}'
 	// The new entry is the final one: the pre-existing 14 types keep their order.
 	assert types[..14] == ['keyword', 'comment', 'string', 'number', 'type', 'function', 'method',
-		'property', 'variable', 'namespace', 'macro', 'parameter', 'receiverParameter', 'attribute']
+		'field', 'variable', 'namespace', 'macro', 'parameter', 'receiverParameter', 'attribute']
 }
 
 // A plain enum value declaration (`enum Color { red green }`) is an enumMember
 // with the declaration modifier, classified without any resolution; a method
 // declaration in the same file keeps its method kind. (A struct field use
-// `s.f` staying `property` is asserted by the dotted-use test below.)
+// `s.f` staying `field` is asserted by the dotted-use test below.)
 fn test_enum_member_declaration_is_enum_member() {
 	content := 'enum Color { red green }\nstruct S {\n\tf int\n}\nfn (s S) m() {}\n'
 	lines := content.split_into_lines()
@@ -128,8 +128,8 @@ fn test_enum_member_declaration_is_enum_member() {
 }
 
 // Dotted enum value uses resolve to enumMember from the file's own enum under
-// the resolver, while a genuine struct field stays a property, a method call
-// stays a method, and a builtin `.len` stays a property.
+// the resolver, while a genuine struct field stays a field, a method call
+// stays a method, and a builtin `.len` stays a field.
 fn test_enum_member_dotted_use_resolves() {
 	content := 'enum Color { red green }\nstruct S { f int\n\tg int }\n' +
 		'fn (s S) call() {}\nfn main() {\n\t_ := Color.red\n\tc := Color.green\n' +
@@ -153,17 +153,17 @@ fn test_enum_member_dotted_use_resolves() {
 	assert !tokens.any((it.type_idx == sem_tok_enum_member && word_has(it, 'f'))
 		|| (it.type_idx == sem_tok_enum_member && word_has(it, 'call'))
 		|| (it.type_idx == sem_tok_enum_member && word_has(it, 'len'))), tokens.str()
-	// The dotted struct field use is a property, the method call a method, `.len`
-	// a property.
-	field := tokens.filter(it.type_idx == sem_tok_property && word_has(it, 'f')
+	// The dotted struct field use is a field, the method call a method, `.len`
+	// a field.
+	field := tokens.filter(it.type_idx == sem_tok_field && word_has(it, 'f')
 		&& is_dotted_use(it))
-	assert field.len == 1, 'b.f is property: ${field}'
+	assert field.len == 1, 'b.f is field: ${field}'
 	call := tokens.filter(it.type_idx == sem_tok_method && word_has(it, 'call')
 		&& is_dotted_use(it))
 	assert call.len == 1, 'b.call() is method: ${call}'
-	len_tok := tokens.filter(it.type_idx == sem_tok_property && word_has(it, 'len')
+	len_tok := tokens.filter(it.type_idx == sem_tok_field && word_has(it, 'len')
 		&& is_dotted_use(it))
-	assert len_tok.len == 1, 'arr.len is property: ${len_tok}'
+	assert len_tok.len == 1, 'arr.len is field: ${len_tok}'
 }
 
 // sem_em_shorthand collects the tokens of `value` that are used as a bare
@@ -259,4 +259,87 @@ fn test_enum_member_reserved_keyword_value_decl_and_use() {
 		assert toks[0].type_idx == sem_tok_enum_member, '${value} use is enumMember, got ${toks[0].type_idx}'
 		assert toks[0].type_idx != sem_tok_keyword, '${value} use must never be a keyword'
 	}
+}
+
+// A declared struct/interface field (`struct S { f int }`) is a `field` token
+// with the declaration modifier at its declaration site, while an enum member
+// declaration and a method declaration keep their kinds.
+fn test_field_declaration_is_field() {
+	content := 'enum Color { red }\nstruct S {\n\tf int\n\tg int\n}\nfn (s S) m() {}\n'
+	lines := content.split_into_lines()
+	tokens := tokenize_v_source(content)
+	for i, value in ['f', 'g'] {
+		toks := sem_em_find(tokens, lines, 2 + i, value)
+		assert toks.len == 1, '${value} decl, got ${toks.len}: ${tokens}'
+		assert toks[0].type_idx == sem_tok_field, '${value} decl is field, got ${toks[0].type_idx}'
+		assert toks[0].mod_bits & sem_mod_declaration != 0, '${value} decl carries <declaration>'
+	}
+	// The enum member declaration stays enumMember, the method stays method.
+	assert sem_em_find(tokens, lines, 0, 'red')[0].type_idx == sem_tok_enum_member, tokens.str()
+	assert sem_em_find(tokens, lines, 5, 'm')[0].type_idx == sem_tok_method, tokens.str()
+}
+
+// A struct-literal key (`Person{ name: "x", age: 1 }`) is `field` — the key is a
+// field of the literal's type — inside a `{ ... }` group.
+fn test_field_struct_literal_key_is_field() {
+	content := 'struct Person {\n\tname string\n\tage  int\n}\nfn main() {\n\tp := Person{ name: "x", age: 1 }\n}\n'
+	lines := content.split_into_lines()
+	tokens := tokenize_v_source(content)
+	for value in ['name', 'age'] {
+		toks := sem_em_find(tokens, lines, 5, value)
+		assert toks.len == 1, '${value} key, got ${toks.len}: ${tokens}'
+		assert toks[0].type_idx == sem_tok_field, '${value} struct-literal key is field, got ${toks[0].type_idx}'
+		assert toks[0].type_idx != sem_tok_parameter, '${value} struct-literal key is NOT parameter'
+	}
+}
+
+// A named-arg key in a `[params]`-struct call (`build(width: 4, height: 2)`) is
+// `parameter` — it maps to the struct's parameter — because the key lives inside
+// a `( ... )` group, unlike a struct-literal key.
+fn test_field_params_call_named_arg_key_is_parameter() {
+	content := '@[params]\nstruct Opts {\n\twidth  int\n\theight int\n}\nfn build(o Opts) {}\nfn main() {\n\tbuild(width: 4, height: 2)\n}\n'
+	lines := content.split_into_lines()
+	tokens := tokenize_v_source(content)
+	for value in ['width', 'height'] {
+		toks := sem_em_find(tokens, lines, 7, value)
+		assert toks.len == 1, '${value} key, got ${toks.len}: ${tokens}'
+		assert toks[0].type_idx == sem_tok_parameter, '${value} named-arg key is parameter, got ${toks[0].type_idx}'
+		assert toks[0].type_idx != sem_tok_field, '${value} named-arg key is NOT field'
+	}
+}
+
+// An attribute named-arg key (`@[attr(mem_size: 1)]`) is `parameter`, exactly
+// like a `[params]`-call named-argument key.
+fn test_field_attribute_named_arg_key_is_parameter() {
+	content := "@[attr(mem_size: 1, name: 'x')]\nstruct Foo {\n\tx int\n}\n"
+	lines := content.split_into_lines()
+	tokens := tokenize_v_source(content)
+	for value in ['mem_size', 'name'] {
+		toks := sem_em_find(tokens, lines, 0, value)
+		assert toks.len == 1, '${value} attr key, got ${toks.len}: ${tokens}'
+		assert toks[0].type_idx == sem_tok_parameter, '${value} attribute arg key is parameter, got ${toks[0].type_idx}'
+	}
+}
+
+// The legend entry at index 7 is renamed from `property` to `field`, in lockstep
+// with the `sem_tok_field` constant.
+fn test_field_legend_lockstep() {
+	types := semantic_token_types()
+	assert types[sem_tok_field] == 'field', 'legend index 7 is "field", got ${types[sem_tok_field]}'
+	assert types[sem_tok_enum_member] == 'enumMember', types.str()
+	assert types.len == 15, 'legend still 15 entries, got ${types.len}'
+	assert sem_tok_field == 7, 'sem_tok_field keeps value 7, got ${sem_tok_field}'
+}
+
+// The `property` token and constant have been removed and replaced by `field`.
+// The legend no longer advertises `'property'`, and no classifier output may
+// carry the legacy name.
+fn test_no_property_token_remains() {
+	// The legacy name must not appear in the legend at all.
+	assert !('property' in semantic_token_types()), semantic_token_types().str()
+	// A struct field use is a real (non-provisional) `field` only after the
+	// resolver; classify marks the dotted use provisional, so verify the field
+	// name never renders as the legacy `property` constant. The constant itself
+	// is gone, so this is a compile-time guarantee — here we pin the legend.
+	assert semantic_token_types()[sem_tok_field] == 'field', semantic_token_types().str()
 }

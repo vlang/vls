@@ -104,7 +104,7 @@ fn ctor_decode(data []int) []CtorDecoded {
 }
 
 fn (t CtorDecoded) is_property_mutable() bool {
-	return t.type == sem_tok_property && (t.mods & sem_mod_mutable) != 0
+	return t.type == sem_tok_field && (t.mods & sem_mod_mutable) != 0
 }
 
 // ctor_words types the decoded tokens on `line` into word -> tokens.

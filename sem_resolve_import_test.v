@@ -363,12 +363,12 @@ fn test_semantic_tokens_import_chain_nested_mut_field() {
 	// `w.inner.x` and `q.x` both resolve to the same mutable `Pt.x`.
 	assert toks_x.len == 2, 'x appears twice (chained and single-level), got ${toks_x.len}'
 	for it in toks_x {
-		assert it.type_idx == sem_tok_property, 'imported Pt.x is a property'
+		assert it.type_idx == sem_tok_field, 'imported Pt.x is a field'
 		assert it.mod_bits & sem_mod_mutable != 0, 'imported Pt.x is mutable'
 	}
 	// `inner` is a plain (non-mut) field of Wrapper.
 	assert toks_inner.len == 1, 'inner appears once'
-	assert toks_inner[0].type_idx == sem_tok_property, 'imported Wrapper.inner is a property'
+	assert toks_inner[0].type_idx == sem_tok_field, 'imported Wrapper.inner is a field'
 	assert toks_inner[0].mod_bits & sem_mod_mutable == 0, 'plain Wrapper.inner has no mutable'
 	// No `declaration` leaks onto the member-use line.
 	for t in tokens {
@@ -487,7 +487,7 @@ fn test_semantic_tokens_import_unindexed_mut_field() {
 	}
 	assert toks_field.len == 1, 'imported Struct.field token exists, got ${toks_field.len}'
 	t := toks_field[0]
-	assert t.type_idx == sem_tok_property, 'imported Struct.field is a property on a fresh index'
+	assert t.type_idx == sem_tok_field, 'imported Struct.field is a property on a fresh index'
 	assert t.mod_bits & sem_mod_mutable != 0, 'imported PubMut Struct.field is mutable on a fresh index'
 	for tok in tokens {
 		if tok.line == res_line {
@@ -515,7 +515,7 @@ fn test_semantic_tokens_import_preindexed_mut_field_still() {
 	}
 	assert toks_field.len == 1, 'pre-indexed Struct.field token exists, got ${toks_field.len}'
 	t := toks_field[0]
-	assert t.type_idx == sem_tok_property, 'pre-indexed Struct.field is a property'
+	assert t.type_idx == sem_tok_field, 'pre-indexed Struct.field is a field'
 	assert t.mod_bits & sem_mod_mutable != 0, 'pre-indexed PubMut Struct.field stays mutable'
 }
 
@@ -538,6 +538,6 @@ fn test_semantic_tokens_import_unindexed_plain_field_no_mutable() {
 	}
 	assert toks_plain.len == 1, 'imported Struct.plain token exists, got ${toks_plain.len}'
 	t := toks_plain[0]
-	assert t.type_idx == sem_tok_property, 'imported Struct.plain is a property on a fresh index'
+	assert t.type_idx == sem_tok_field, 'imported Struct.plain is a property on a fresh index'
 	assert t.mod_bits & sem_mod_mutable == 0, 'plain pub Struct.plain carries no mutable on a fresh index'
 }
