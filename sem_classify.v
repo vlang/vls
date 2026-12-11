@@ -364,7 +364,7 @@ fn classify_v_identifier_at(line string, start int, end int, word string, import
 		prev--
 	}
 	if call_paren_follows(line, end) {
-		if prev >= 0 && line[prev] == `.` {
+		if prev >= 0 && line[prev] == `.` && !is_range_operator_dot(line, prev) {
 			receiver := identifier_before_dot(line, prev)
 			if receiver in import_aliases {
 				return sem_tok_function
@@ -376,7 +376,7 @@ fn classify_v_identifier_at(line string, start int, end int, word string, import
 		}
 		return sem_tok_function
 	}
-	if prev >= 0 && line[prev] == `.` {
+	if prev >= 0 && line[prev] == `.` && !is_range_operator_dot(line, prev) {
 		return sem_tok_property
 	}
 	// A lowercase-named type (produced by `translated`/`generated` code) in an
@@ -387,6 +387,16 @@ fn classify_v_identifier_at(line string, start int, end int, word string, import
 		return sem_tok_type
 	}
 	return sem_tok_variable
+}
+
+// is_range_operator_dot reports whether the dot at byte `dot_idx` is the second
+// (or third) dot of a `..` / `...` range operator rather than a member-access
+// dot. A member access always has a receiver between its dot and the previous
+// dot, so a dot immediately preceded by another dot can never be one. The
+// identifier that follows such a dot is a range bound (or struct-update /
+// variadic spread value), never a property.
+fn is_range_operator_dot(line string, dot_idx int) bool {
+	return dot_idx > 0 && line[dot_idx] == `.` && line[dot_idx - 1] == `.`
 }
 
 // is_anon_fn_return_type reports whether the word starting at byte `start` on
