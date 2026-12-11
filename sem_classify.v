@@ -142,7 +142,11 @@ fn classify_v_tokens(lines []string, lexed []LexToken, mut state ClassifyState) 
 				} else if is_member_decl && member.kind == .field {
 					// A struct/interface field declaration (`struct S { f int }`)
 					// is highlighted as a field, keeping the <declaration> modifier.
-					tok_type = sem_tok_field
+					// An EMBEDDED type reference (`struct Child { Base }`) is a
+					// type name at a type-position — highlighted as `type`, not a
+					// value field — while still carrying the `declaration` modifier
+					// that flows from `is_decl_position`.
+					tok_type = if member.embedded { sem_tok_type } else { sem_tok_field }
 				} else if is_field_label {
 					// A `name:` key is either a struct-literal key (`Foo{ name: x }`,
 					// inside `{ ... }`) or a `[params]`-call named-arg key
