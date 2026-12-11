@@ -525,3 +525,113 @@ fn test_no_field_type_position_is_field() {
 		assert ty.len == 0, 'field TYPE ${tyname} misclassified as field: ${ty}'
 	}
 }
+
+// An anonymous inline struct used as a field's type is not a top-level type
+// declaration, but its body's fields must still scan and highlight. All of
+// `x`, `a` and `b` are field declarations; the builtin `int` types are types.
+fn test_anon_struct_field_members_are_fields() {
+	content := 'struct Outer { x struct { a int b int } }'
+	lines := content.split_into_lines()
+	tokens := tokenize_v_source(content)
+	for value in ['x', 'a', 'b'] {
+		toks := sem_em_find(tokens, lines, 0, value)
+		assert toks.len == 1, '${value} anon member decl, got ${toks.len}: ${tokens}'
+		assert toks[0].type_idx == sem_tok_field, '${value} is field, got ${toks[0].type_idx}'
+		assert toks[0].mod_bits & sem_mod_declaration != 0, '${value} carries <declaration>'
+	}
+	ints := tokens.filter(it.line == 0 && lines[0][it.start..it.start + it.length] == 'int')
+	assert ints.len == 2, 'two int types, got ${ints.len}: ${ints}'
+	for it in ints {
+		assert it.type_idx == sem_tok_type, 'anon inner int is type, got ${it.type_idx}'
+	}
+}
+
+// The `mut:` section active around an anonymous struct field type carries into
+// its body: the field `x` and the anon body's `v` are both mutable field
+// declarations, and `f32` is a type.
+fn test_anon_struct_field_under_mut_section_stays_mutable() {
+	content := 'struct Outer { mut: x struct { v f32 } }'
+	lines := content.split_into_lines()
+	tokens := tokenize_v_source(content)
+	for value in ['x', 'v'] {
+		toks := sem_em_find(tokens, lines, 0, value)
+		assert toks.len == 1, '${value} decl, got ${toks.len}: ${tokens}'
+		assert toks[0].type_idx == sem_tok_field, '${value} is field, got ${toks[0].type_idx}'
+		assert toks[0].mod_bits & sem_mod_declaration != 0, '${value} carries <declaration>'
+		assert toks[0].mod_bits & sem_mod_mutable != 0, '${value} carries <mutable>'
+	}
+	ty := tokens.filter(it.line == 0 && lines[0][it.start..it.start + it.length] == 'f32')
+	assert ty.len == 1 && ty[0].type_idx == sem_tok_type, 'f32 is type: ${ty}'
+}
+
+// A named `union`'s body is already scanned like a struct (union -> .struct_),
+// so its members are field declarations and its basic types are types. Locked
+// in so anon-union work does not regress named unions.
+fn test_union_members_are_fields() {
+	content := 'union U { a int b f32 }'
+	lines := content.split_into_lines()
+	tokens := tokenize_v_source(content)
+	for value in ['a', 'b'] {
+		toks := sem_em_find(tokens, lines, 0, value)
+		assert toks.len == 1, '${value} union member, got ${toks.len}: ${tokens}'
+		assert toks[0].type_idx == sem_tok_field, '${value} is field, got ${toks[0].type_idx}'
+	}
+	for tyname in ['int', 'f32'] {
+		ty := tokens.filter(it.line == 0 && lines[0][it.start..it.start + it.length] == tyname)
+		assert ty.len >= 1 && ty[0].type_idx == sem_tok_type, '${tyname} is type: ${ty}'
+	}
+}
+
+// An embedded/promoted field (`struct W { Foo }`) is a field declaration: V
+// treats the embedded type name as a field the receiver can promote from, so it
+// highlights as a `field` (and carries no type-only annotation).
+fn test_embedded_struct_field_is_field() {
+	content := 'struct W { Foo }'
+	lines := content.split_into_lines()
+	tokens := tokenize_v_source(content)
+	fi := sem_em_find(tokens, lines, 0, 'Foo')
+	assert fi.len == 1, 'embedded Foo decl, got ${fi.len}: ${tokens}'
+	assert fi[0].type_idx == sem_tok_field, 'embedded Foo is field, got ${fi[0].type_idx}'
+	assert fi[0].mod_bits & sem_mod_declaration != 0, 'embedded Foo carries <declaration>'
+}
+
+// NegAssertion: inner fields of an anonymous struct body are recorded as
+// anonymous members, never attached to the enclosing named struct. The outer
+// struct keeps only its own members, and a field that follows the anon body on
+// the same line still resolves as an outer field.
+fn test_anon_struct_inner_fields_not_swallowed_by_outer() {
+	content := 'struct Outer { x struct { a int b int } y int }'
+	lexed, _ := lex_v_source(content)
+	facts := build_file_facts(content.split_into_lines(), lexed)
+	mut outer := ?TypeFacts(none)
+	for t in facts.types {
+		if t.name == 'Outer' {
+			outer = t
+		}
+	}
+	tf := outer or {
+		assert false, 'Outer type not found'
+		return
+	}
+	// The inner fields `a`/`b` must not appear as members of `Outer`.
+	for m in tf.members {
+		assert m.name !in ['a', 'b'], 'inner anon field ${m.name} swallowed by Outer'
+	}
+	// Outer's own fields are present: `x` (the anon-typed field) and `y`.
+	outer_names := tf.members.map(it.name)
+	assert 'x' in outer_names, 'Outer field x present: ${outer_names}'
+	assert 'y' in outer_names, 'Outer field y present: ${outer_names}'
+	// The inner anon members are still recorded as anonymous members, so their
+	// declarations classify as fields.
+	assert facts.anon_members.any(it.name == 'a' && it.name != ''), 'anon member a recorded'
+	assert facts.anon_members.any(it.name == 'b'), 'anon member b recorded'
+	// At the token level, `a`/`b` are field declarations and the trailing `y`
+	// (an outer field after the anon body) is a field too.
+	toks := tokenize_v_source(content)
+	tlines := content.split_into_lines()
+	for value in ['a', 'b', 'y'] {
+		tt := sem_em_find(toks, tlines, 0, value)
+		assert tt.len == 1, '${value} is one field, got ${tt.len}: ${toks}'
+		assert tt[0].type_idx == sem_tok_field, '${value} is field, got ${tt[0].type_idx}'
+	}
+}
