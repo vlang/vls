@@ -413,29 +413,40 @@ fn classify_v_identifier_at(line string, start int, end int, word string, import
 	if word in import_aliases {
 		return sem_tok_namespace
 	}
-	base_type := classify_v_identifier(word)
-	if base_type >= 0 {
-		return base_type
-	}
 	mut prev := start - 1
 	for prev >= 0 && (line[prev] == ` ` || line[prev] == `\t`) {
 		prev--
 	}
-	if call_paren_follows(line, end) {
-		if prev >= 0 && line[prev] == `.` && !is_range_operator_dot(line, prev) {
+	// A dotted member use (`receiver.name`, `.name`) is decided by the
+	// receiver's own members, never by a builtin name that the bare-name
+	// classification further down would otherwise claim first. So route any
+	// word that follows a real member-access dot into the resolver's member
+	// path (field/method) before consulting `classify_v_identifier`. This lets
+	// a struct/interface field named after a builtin type or function
+	// (`x.int`, `e.bool`, `f.print`) be the field it is, and leaves `.int` to
+	// mean "the field, and only the field" (never the type `int`). A
+	// range-operator dot is not a member access, so a range bound is never
+	// routed here.
+	member_dot := prev >= 0 && line[prev] == `.` && !is_range_operator_dot(line, prev)
+	if member_dot {
+		if call_paren_follows(line, end) {
 			receiver := identifier_before_dot(line, prev)
 			if receiver in import_aliases {
 				return sem_tok_function
 			}
 			return sem_tok_method
 		}
+		return sem_tok_field
+	}
+	base_type := classify_v_identifier(word)
+	if base_type >= 0 {
+		return base_type
+	}
+	if call_paren_follows(line, end) {
 		if is_method_declaration_identifier(line, start) {
 			return sem_tok_method
 		}
 		return sem_tok_function
-	}
-	if prev >= 0 && line[prev] == `.` && !is_range_operator_dot(line, prev) {
-		return sem_tok_field
 	}
 	// A lowercase-named type (produced by `translated`/`generated` code) in an
 	// unambiguous declaration or function-signature position is a `type`. Ordinary
