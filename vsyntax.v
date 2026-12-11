@@ -100,6 +100,7 @@ fn apostrophe_closes_string(text string, from int) bool {
 // count as whitespace too: a lifetime can follow the `[` of a generic
 // declaration on an earlier line, and stopping at the newline would make the
 // scanners read its apostrophe as a string opener.
+@[direct_array_access]
 fn previous_nonspace_byte(text string, i int) int {
 	mut j := i - 1
 	for j >= 0 && (text[j] == ` ` || text[j] == `\t` || text[j] == `\n` || text[j] == `\r`) {
@@ -117,6 +118,7 @@ fn previous_nonspace_byte(text string, i int) int {
 // that walk one line at a time use it to preserve the delimiter (`[`, `,`,
 // …) a multiline generic list leaves at the end of the previous line, so a
 // `'a` opening the next line is still recognised as a lifetime.
+@[direct_array_access]
 fn line_trailer_byte(line string) int {
 	stripped := line.all_before('//').trim_space()
 	if stripped == '' {
@@ -128,6 +130,7 @@ fn line_trailer_byte(line string) int {
 // leading_lifetime recognises a lifetime at the very start of a fragment.
 // Callers have already established that the fragment is a type, so no further
 // context is needed. `^` is only a lifetime here, never the XOR operator.
+@[direct_array_access]
 fn leading_lifetime(text string) (string, int) {
 	if text.len == 0 || !(text[0] in [`'`, `^`]) {
 		return '', 0
@@ -145,6 +148,7 @@ fn leading_lifetime(text string) (string, int) {
 // strip_lifetime_prefix removes leading lifetime annotations from a type
 // string, leaving the underlying type. It is used when a type is compared by
 // its base name; displays keep the annotation.
+@[direct_array_access]
 fn strip_lifetime_prefix(typ string) string {
 	mut t := typ.trim_space()
 	for {
