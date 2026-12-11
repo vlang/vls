@@ -551,7 +551,16 @@ fn (mut r SemResolver) correct_app(mut app App, uri string, content string, ctx 
 			}
 			mut owner := receiver_type_of(facts, receiver, tok.line)
 			if owner == '' {
-				owner = app.expression_type(uri, content, receiver, Position{
+				// A chain receiver (`w.inner.x`) is not a bare binding: `inner`
+				// is a field of `w`, so typing the bare `receiver` returns ''.
+				// Extract the full member chain on the token's line and type
+				// that instead, so `owner` is the concrete type of the whole
+				// expression (`Pt` for `w.inner`), which resolves the field
+				// and its mutability. For a single-level receiver (`q.x`) the
+				// full expression is just `q` and behaves as before.
+				receiver_expr := member_expression_at_cursor(line_txt, tok.start,
+					app.position_encoding)
+				owner = app.expression_type(uri, content, receiver_expr, Position{
 					line: tok.line
 					char: tok.start
 				})

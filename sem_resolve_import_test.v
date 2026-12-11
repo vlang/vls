@@ -275,3 +275,98 @@ fn test_semantic_tokens_p4_latency_budget() {
 		'app-aware p50=${p50_app:.2} ms (budget ≤ 2 ms)')
 	assert p50_app <= 2.0, 'resolve app p50 ${p50_app:.2} ms exceeds the 2 ms budget'
 }
+
+// Chained / nested member access across a module boundary. The owner hits this
+// through a module-typed struct: `w.inner.x` where `w` is a local of the
+// imported `a.Wrapper`. The innermost member `x` must resolve as a mutable
+// property from the concrete chain type `Pt`, the same as the single-level
+// `q.x`.
+const sem_chain_module = 'module a
+
+pub struct Pt {
+pub mut:
+	x int
+}
+
+pub struct Wrapper {
+pub:
+	inner Pt
+}
+'
+
+const sem_chain_main = 'module main
+
+import a
+
+fn f() int {
+	w := a.Wrapper{inner: a.Pt{x: 1}}
+	q := a.Pt{x: 1}
+	return w.inner.x + q.x
+}
+'
+
+fn sem_chain_import_app(mut app App, uri string, content string) []SemToken {
+	s := stage12_for(content)
+	return resolve_local(mut app, uri, content, 'full', &s)
+}
+
+fn test_semantic_tokens_import_chain_nested_mut_field() {
+	root := sem_tok_p4_dir_for('chained')
+	mut f := SemTokP4Fixture{
+		app:  &App{
+			text:       ''
+			open_files: map[string]string{}
+		}
+		root: root
+	}
+	os.mkdir_all(root) or { panic('mkdir root: ${err}') }
+	os.write_file(os.join_path(root, 'v.mod'), "Module { name: 'semtok_chain' }\n") or {
+		panic('write v.mod: ${err}')
+	}
+	a_dir := os.join_path(root, 'a')
+	os.mkdir_all(a_dir) or { panic('mkdir a: ${err}') }
+	a_uri := path_to_uri(os.join_path(a_dir, 'a.v'))
+	// Write the module file to disk too: the chain type walk resolves the
+	// field's type through the indexed type members, which read indexed
+	// source from disk like the completion path does.
+	os.write_file(os.join_path(a_dir, 'a.v'), sem_chain_module) or { panic('write a.v: ${err}') }
+	f.main_uri = path_to_uri(os.join_path(root, 'main.v'))
+	f.app.symbol_index[a_uri] = build_index_entry(sem_chain_module, f.app.position_encoding,
+		sem_chain_module.hash())
+	defer {
+		os.rmdir_all(root) or {}
+	}
+	content := sem_chain_main
+	tokens := sem_chain_import_app(mut f.app, f.main_uri, content)
+	// Member-use line: `return w.inner.x + q.x` (index 7).
+	res_line := 7
+	mut toks_x := []SemToken{}
+	mut toks_inner := []SemToken{}
+	for t in tokens {
+		if t.line != res_line {
+			continue
+		}
+		w := sem_tok_p4_word(t, content)
+		match w {
+			'x' { toks_x << t }
+			'inner' { toks_inner << t }
+			else {}
+		}
+	}
+	// `w.inner.x` and `q.x` both resolve to the same mutable `Pt.x`.
+	assert toks_x.len == 2, 'x appears twice (chained and single-level), got ${toks_x.len}'
+	for it in toks_x {
+		assert it.type_idx == sem_tok_property, 'imported Pt.x is a property'
+		assert it.mod_bits & sem_mod_mutable != 0, 'imported Pt.x is mutable'
+	}
+	// `inner` is a plain (non-mut) field of Wrapper.
+	assert toks_inner.len == 1, 'inner appears once'
+	assert toks_inner[0].type_idx == sem_tok_property, 'imported Wrapper.inner is a property'
+	assert toks_inner[0].mod_bits & sem_mod_mutable == 0, 'plain Wrapper.inner has no mutable'
+	// No `declaration` leaks onto the member-use line.
+	for t in tokens {
+		if t.line == res_line {
+			assert t.mod_bits & sem_mod_declaration == 0, 'no declaration leaks onto import chain use'
+		}
+	}
+}
