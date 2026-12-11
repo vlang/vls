@@ -35,9 +35,9 @@ struct LexToken {
 }
 
 // LexState carries only the lexical state that outlives a single token: a
-// block comment or an `@[...]` attribute can span lines, and a `'` opening a
-// continuation line consults the previous line's trailing byte. Semantic
-// facts (bindings, scopes, aliases) never live here.
+// block comment, an `@[...]` attribute or a string literal can span lines, and
+// a `'` opening a continuation line consults the previous line's trailing
+// byte. Semantic facts (bindings, scopes, aliases) never live here.
 struct LexState {
 mut:
 	in_block_comment bool
@@ -47,6 +47,30 @@ mut:
 	// `(...)` argument list of a function-call-style attribute (`@[attr(...)]`);
 	// carried across lines for multi-line call-style attributes.
 	attribute_parens int
+	// string_quote is the open quote of a string literal whose closing quote
+	// was not reached on the line where it started. It is 0 outside a literal,
+	// and `raw_string` marks a `r'…'`/`r"…"` literal, which skips escapes. Both
+	// let a `'begin\nsome\nstuff\n'` string's continuation lines keep lexing as
+	// literal text instead of identifiers (the same rule the index and
+	// fast-diagnostics scanners already apply across lines).
+	string_quote u8
+	raw_string   bool
+	// interpolations is the stack of `…${…` literal contexts suspended while
+	// their interpolation body is lexed. Each frame holds the quote (and raw
+	// flag) of the literal that resumes after the matching `}`, so a `${…}` in
+	// a multi-line string whose body also spans lines reopens the literal on the
+	// line after its closing brace. Empty outside an interpolation body.
+	interpolations []LexInterp
+}
+
+// LexInterp is one suspended string-literal context while a `…${…` interpolation
+// body is being lexed. Its brace_depth counts nested `{` inside the body so the
+// matching `}` can resume the literal, regardless of line boundaries.
+struct LexInterp {
+mut:
+	quote       u8
+	raw         bool
+	brace_depth int
 }
 
 // lex_v_source lexes the whole file: every line in order, carrying the
@@ -146,7 +170,282 @@ fn lex_v_line(line string, line_idx int, mut state LexState, mut tokens []LexTok
 			return
 		}
 	}
+	// A multi-line string literal continuing from an earlier line takes over the
+	// whole line: its continuation lines (the `some`/`stuff` of a
+	// `'begin\nsome\nstuff\n'` string) must lex as literal text, not as code.
+	if state.string_quote != 0 {
+		lex_string_region(line, 0, n, line_idx, mut state, mut tokens)
+		return
+	}
+	// An interpolation body whose `${` was on an earlier line and whose `}` has
+	// not been seen yet continues here as code until it balances, then reopens
+	// the suspended literal for the rest of the line (and possibly the next).
+	if state.interpolations.len > 0 {
+		lex_interp_region(line, col, n, line_idx, mut state, mut tokens)
+		return
+	}
 	lex_v_code(line, col, n, line_idx, mut state, mut tokens)
+}
+
+// lex_string_region scans `line[start..to]` as a string literal whose opening
+// quote was on an earlier line (so the literal text here is not code). It emits
+// the literal text, lexes any `${…}` it finds (recursing into its code body),
+// and when a closing quote is reached it terminates the literal and either
+// returns to code for the rest of the line or stays open for the next line.
+// It keeps `state.string_quote` and `state.interpolations` set so the next line
+// resumes in the same context.
+fn lex_string_region(line string, start int, to int, line_idx int, mut state LexState, mut tokens []LexToken) {
+	mut segment_start := start
+	mut col := start
+	for col < to {
+		ch := line[col]
+		if !state.raw_string && ch == `\\` {
+			col += 2
+			continue
+		}
+		if ch == state.string_quote {
+			// The literal closes on this line. Include the closing quote in the
+			// token (matching lex_v_string, whose closing quote is inside the
+			// literal token), reset the literal context, and lex whatever
+			// follows: back into an interpolation body if one is open, else
+			// ordinary code.
+			append_string_token(mut tokens, line_idx, segment_start, col + 1)
+			state.string_quote = 0
+			state.raw_string = false
+			if col + 1 < to {
+				if state.interpolations.len > 0 {
+					lex_interp_region(line, col + 1, to, line_idx, mut state, mut tokens)
+				} else {
+					lex_v_code(line, col + 1, to, line_idx, mut state, mut tokens)
+				}
+			}
+			return
+		}
+		if !state.raw_string && ch == `$` && col + 1 < to && line[col + 1] == `{` {
+			close := interpolation_end(line, col + 1, to)
+			append_string_token(mut tokens, line_idx, segment_start, col)
+			tokens << LexToken{
+				line:  line_idx
+				start: col
+				len:   2
+				kind:  .interpolation
+			}
+			if close < 0 {
+				// The `${` does not balance on this line: suspend the literal,
+				// push its context, and lex the interpolation body on this and
+				// later lines as code until a `}` balances it.
+				state.interpolations << LexInterp{
+					quote: state.string_quote
+					raw:   state.raw_string
+				}
+				state.string_quote = 0
+				state.raw_string = false
+				if col + 2 < to {
+					lex_interp_region(line, col + 2, to, line_idx, mut state, mut tokens)
+				}
+				return
+			}
+			lex_v_code(line, col + 2, close, line_idx, mut state, mut tokens)
+			tokens << LexToken{
+				line:  line_idx
+				start: close
+				len:   1
+				kind:  .interpolation
+			}
+			col = close + 1
+			segment_start = col
+			continue
+		}
+		col++
+	}
+	// The whole line is literal text and the string is still open.
+	append_string_token(mut tokens, line_idx, segment_start, col)
+}
+
+// lex_interp_region scans `line[start..to]` as the code body of an interpolation
+// whose opening `${` was on an earlier line (a non-empty interpolations stack).
+// It lexes the body as code, tracking nested `{`/`}` (records and map/struct
+// literals) and any strings the body opens, and when a `}` balances the body it
+// terminates the interpolation and resumes the suspended string literal. A body
+// that does not balance on this line is lexed as code to end-of-line and the
+// stack is left for the next line, mirroring the index scanner's cross-line rule.
+fn lex_interp_region(line string, start int, to int, line_idx int, mut state LexState, mut tokens []LexToken) {
+	mut col := start
+	if state.string_quote != 0 {
+		// The interpolation body opened a string on an earlier line; finish it
+		// here before lexing more of the body.
+		lex_string_region(line, col, to, line_idx, mut state, mut tokens)
+		return
+	}
+	// Find the column of the `}` that balances the outermost interpolation body
+	// on this line, tracking braces and hopping over strings and comments the
+	// body contains. `to + 1` means the balancing `}` is on a later line.
+	close_col := interp_brace_end(line, col, to, mut state)
+	if close_col > to {
+		// The body's `}` is not on this line. If the body opened a string that
+		// did not close on this line, `interp_brace_end` left `state.string_quote`
+		// set; the rest of the line is then literal text, not code. Otherwise lex
+		// the line as code; the next line resumes via the still-open stack.
+		if state.string_quote != 0 {
+			lex_string_region(line, col, to, line_idx, mut state, mut tokens)
+		} else {
+			lex_v_code(line, col, to, line_idx, mut state, mut tokens)
+		}
+		return
+	}
+	// The body closes on this line: lex its code, emit the `}` delimiter, then
+	// resume the suspended literal for the rest of the line.
+	lex_v_code(line, col, close_col, line_idx, mut state, mut tokens)
+	tokens << LexToken{
+		line:  line_idx
+		start: close_col
+		len:   1
+		kind:  .interpolation
+	}
+	closed := state.interpolations.pop()
+	state.string_quote = closed.quote
+	state.raw_string = closed.raw
+	if close_col + 1 < to {
+		lex_string_region(line, close_col + 1, to, line_idx, mut state, mut tokens)
+	}
+}
+
+// lifetime_at_bounded is lifetime_at for an interpolation body: `'name` at a
+// type-argument position (`read['a](x)`) is a lifetime. The closing-quote
+// lookahead that lifetime_at uses to tell `'a` from `'hello world'` must not
+// search past `to` (the end of the body's code region), because the suspended
+// literal's own quote can lie beyond it on the line.
+fn lifetime_at_bounded(text string, i int, prev_nonspace int, to int) (string, int) {
+	if i < 0 || i >= text.len || to > text.len {
+		return '', i
+	}
+	if text[i] != `'` {
+		return '', i
+	}
+	mut j := i + 1
+	for j < to && is_ident_char(text[j]) {
+		j++
+	}
+	if j == i + 1 {
+		return '', i
+	}
+	name := text[i + 1..j]
+	type_prefix := [`&`, `[`, `,`, `?`, `!`, `(`]
+	if !type_prefix.any(prev_nonspace == int(it)) {
+		return '', i
+	}
+	if j < to && text[j] !in [` `, `\t`, `,`, `]`, `)`] {
+		return '', i
+	}
+	if (prev_nonspace == int(`[`) || prev_nonspace == int(`,`)) && name.len > 1 {
+		return '', i
+	}
+	// A closing quote within the body's own region still marks this `'` as a
+	// string opener (`${foo('a')}`). Only a quote beyond `to` — belonging to
+	// the suspended literal — is ignored, so a generic lifetime like
+	// `read['a](x)` in a body before a trailing literal quote is recognised.
+	if apostrophe_closes_string(text[j..to], 0) {
+		return '', i
+	}
+	return name, j
+}
+
+// interp_brace_end returns the column of the `}` that balances the outermost
+// interpolation body on this line, or the sentinel `to + 1` when that `}` is on
+// a later line. Braces nested in the body are counted (starting from the depth
+// already accumulated on previous lines), and strings and comments inside the
+// body are skipped so a `}` within them is not mistaken for the closing brace.
+// A string inside the body that does not close on this line sets
+// `state.string_quote` (and `raw_string`) so the next line resumes it in string
+// context before continuing the body.
+fn interp_brace_end(line string, start int, to int, mut state LexState) int {
+	mut col := start
+	depth := state.interpolations[state.interpolations.len - 1].brace_depth
+	mut cur := depth
+	for col < to {
+		c := line[col]
+		if c == `\\` {
+			col += 2
+			continue
+		}
+		// A `'` inside the body is a lifetime annotation at a type argument
+		// (`read['a](x)`), not a string opener; skip its name like the code
+		// scanner does, so a generic-lifetime list is not mistaken for string
+		// content and does not swallow the body's closing `}`.
+		if c == `'` {
+			mut prev := previous_nonspace_byte(line, col)
+			if prev == 0 {
+				prev = state.prev_trailer
+			}
+			type_prefix := [`&`, `[`, `,`, `?`, `!`, `(`]
+			if type_prefix.any(prev == int(it)) {
+				mut j := col + 1
+				for j < to && is_ident_char(line[j]) {
+					j++
+				}
+				if j > col + 1 {
+					col = j
+					continue
+				}
+			}
+		}
+		// A string literal the body opened: skip it to its closing quote.
+		if c == `'` || c == `"` || c == 96 {
+			quote := c
+			col++
+			for col < to && line[col] != quote {
+				if line[col] == `\\` {
+					col++
+				}
+				col++
+			}
+			if col >= to {
+				// Unterminated on this line: carry the open string to the next.
+				state.string_quote = quote
+				state.raw_string = false
+				return to + 1
+			}
+			col++
+			continue
+		}
+		if (c == `r` || c == `c`) && col + 1 < to
+			&& (line[col + 1] == `'` || line[col + 1] == `"`) {
+			quote := line[col + 1]
+			col += 2
+			for col < to && line[col] != quote {
+				if line[col] == `\\` {
+					col++
+				}
+				col++
+			}
+			if col >= to {
+				state.string_quote = quote
+				state.raw_string = c == `r`
+				return to + 1
+			}
+			col++
+			continue
+		}
+		if c == `{` {
+			cur++
+			col++
+			continue
+		}
+		if c == `}` {
+			if cur == 0 {
+				return col
+			}
+			cur--
+			col++
+			continue
+		}
+		if col + 1 < to && c == `/` && line[col + 1] == `/` {
+			// Line comment runs to end of line.
+			return to + 1
+		}
+		col++
+	}
+	return to + 1
 }
 
 // lex_v_code scans `line[from..to]` as V code and appends its tokens. It is
@@ -202,16 +501,19 @@ fn lex_v_code(line string, from int, to int, line_idx int, mut state LexState, m
 		// String with prefix: c"…", r"…", c'…', r'…'
 		if (c == `c` || c == `r`) && col + 1 < n && (line[col + 1] == `"` || line[col + 1] == `'`) {
 			start := col
+			is_raw := c == `r`
 			col++ // skip prefix
 			quote := line[col]
 			col++ // skip opening quote
+			mut closed := false
 			for col < n {
-				if line[col] == `\\` {
+				if !is_raw && line[col] == `\\` {
 					col += 2
 					continue
 				}
 				if line[col] == quote {
 					col++
+					closed = true
 					break
 				}
 				col++
@@ -221,6 +523,12 @@ fn lex_v_code(line string, from int, to int, line_idx int, mut state LexState, m
 				start: start
 				len:   col - start
 				kind:  .string_text
+			}
+			// A raw string literal may legitimately span lines. Remember the
+			// open literal so the next line continues it as string text.
+			if !closed {
+				state.string_quote = quote
+				state.raw_string = is_raw
 			}
 			continue
 		}
@@ -234,7 +542,17 @@ fn lex_v_code(line string, from int, to int, line_idx int, mut state LexState, m
 			if prev_nonspace == 0 {
 				prev_nonspace = state.prev_trailer
 			}
-			_, life_end := lifetime_at(line, col, prev_nonspace)
+			mut life_end := -1
+			if state.interpolations.len > 0 {
+				// Inside an interpolation body a `'name` at a type-argument
+				// position is a generic lifetime (`read['a](x)`). lifetime_at's
+				// closing-quote lookahead cannot see it correctly here — the
+				// surrounding literal's own quote can lie ahead — so use the
+				// bounded form that does not backtrack past the body.
+				_, life_end = lifetime_at_bounded(line, col, prev_nonspace, n)
+			} else {
+				_, life_end = lifetime_at(line, col, prev_nonspace)
+			}
 			if life_end > col {
 				tokens << LexToken{
 					line:  line_idx
@@ -543,6 +861,7 @@ fn lex_v_string(line string, start int, to int, line_idx int, mut state LexState
 	quote := line[start]
 	mut segment_start := start
 	mut col := start + 1
+	mut closed := false
 	for col < to {
 		ch := line[col]
 		if ch == `\\` {
@@ -551,20 +870,32 @@ fn lex_v_string(line string, start int, to int, line_idx int, mut state LexState
 		}
 		if ch == quote {
 			col++
+			closed = true
 			break
 		}
 		if ch == `$` && col + 1 < to && line[col + 1] == `{` {
 			close := interpolation_end(line, col + 1, to)
-			if close < 0 {
-				col++
-				continue
-			}
 			append_string_token(mut tokens, line_idx, segment_start, col)
 			tokens << LexToken{
 				line:  line_idx
 				start: col
 				len:   2
 				kind:  .interpolation
+			}
+			if close < 0 {
+				// The `${…` body does not balance on this line: suspend the
+				// literal, push its context, and lex the interpolation body on
+				// this and later lines as code (mirroring lex_string_region).
+				state.interpolations << LexInterp{
+					quote: quote
+					raw:   false
+				}
+				if col + 2 < to {
+					lex_interp_region(line, col + 2, to, line_idx, mut state, mut tokens)
+				}
+				// Consume the rest of this line: the whole remainder belongs to
+				// the interpolation body, so the caller must not re-lex it.
+				return to
 			}
 			lex_v_code(line, col + 2, close, line_idx, mut state, mut tokens)
 			tokens << LexToken{
@@ -583,6 +914,11 @@ fn lex_v_string(line string, start int, to int, line_idx int, mut state LexState
 		col = to
 	}
 	append_string_token(mut tokens, line_idx, segment_start, col)
+	// The quote did not close on this line: remember the open literal so the
+	// next line's scan continues it as string text instead of code.
+	if !closed {
+		state.string_quote = quote
+	}
 	return col
 }
 
