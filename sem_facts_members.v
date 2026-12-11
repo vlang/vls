@@ -102,7 +102,9 @@ fn (b &FactBuilder) is_enum_member_name(i int) bool {
 		return true
 	}
 	// Single-line enum body separates members with whitespace on the same line.
-	if prev.kind == .identifier && prev.line == b.tokens[i].line {
+	// The previous member may itself be a reserved keyword reused as a value
+	// (`enum State { a type for }`), so a keyword prev is a member boundary too.
+	if prev.kind in [.identifier, .keyword] && prev.line == b.tokens[i].line {
 		return true
 	}
 	return false
