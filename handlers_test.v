@@ -10461,7 +10461,7 @@ fn test_semantic_tokens_classify_functions_methods_and_properties() {
 	assert tokens.any(it.line == 1 && it.start == 1 && it.type_idx == sem_tok_variable)
 	assert tokens.any(it.line == 1 && it.start == 5 && it.type_idx == sem_tok_method)
 	assert tokens.any(it.line == 1 && it.start == 11 && it.type_idx == sem_tok_variable)
-	assert tokens.any(it.line == 1 && it.start == 15 && it.type_idx == sem_tok_property)
+	assert tokens.any(it.line == 1 && it.start == 15 && it.type_idx == sem_tok_field)
 }
 
 fn test_semantic_tokens_classify_imported_namespace_calls() {
@@ -10506,7 +10506,7 @@ fn test_semantic_tokens_constant_and_mutable_modifiers_without_coloring_properti
 		&& content.split_into_lines()[it.line][it.start..it.start + it.length] == 'people')
 	assert people_tokens.len == 3
 	assert people_tokens.all(it.mod_bits == 0), 'immutable local gets no modifier'
-	assert tokens.any(it.line == 2 && it.start == 8 && it.type_idx == sem_tok_property
+	assert tokens.any(it.line == 2 && it.start == 8 && it.type_idx == sem_tok_field
 		&& it.mod_bits == 0)
 	assert tokens.any(it.line == 4 && it.start == 1 && it.type_idx == sem_tok_variable
 		&& it.mod_bits == sem_mod_mutable)
@@ -10547,21 +10547,21 @@ fn test_semantic_tokens_mutable_modifier_on_mut_struct_fields() {
 	lines := content.split_into_lines()
 	tokens := tokenize_v_source(content)
 	// Declaration of a field under `mut:` carries the mutable modifier.
-	count_decl := tokens.filter(it.line == 2 && it.type_idx == sem_tok_variable
+	count_decl := tokens.filter(it.line == 2 && it.type_idx == sem_tok_field
 		&& lines[2][it.start..it.start + it.length] == 'count')
 	assert count_decl.len == 1 && count_decl[0].mod_bits == (sem_mod_mutable | sem_mod_declaration)
-	name_decl := tokens.filter(it.line == 3 && it.type_idx == sem_tok_variable
+	name_decl := tokens.filter(it.line == 3 && it.type_idx == sem_tok_field
 		&& lines[3][it.start..it.start + it.length] == 'name')
 	assert name_decl.len == 1 && name_decl[0].mod_bits == (sem_mod_mutable | sem_mod_declaration)
 	// A field under the default (immutable) section gets no modifier.
-	pub_decl := tokens.filter(it.line == 5 && it.type_idx == sem_tok_variable
+	pub_decl := tokens.filter(it.line == 5 && it.type_idx == sem_tok_field
 		&& lines[5][it.start..it.start + it.length] == 'pub_count')
 	assert pub_decl.len == 1 && pub_decl[0].mod_bits == sem_mod_declaration
 }
 
 fn test_semantic_tokens_struct_init_fields_do_not_inherit_variable_mutability() {
 	// A mutable local and a struct-init field label share a name. The field label must
-	// stay unmodified (a `property`), while the mutable variable keeps its modifier.
+	// stay unmodified (a `field`), while the mutable variable keeps its modifier.
 	content := 'struct Foo {\n\tname string\nmut:\n\tscore int\n}\n\nfn main() {\n' +
 		'\tmut name := 1\n\tf := Foo{\n\t\tname: 2\n\t\tscore: 3\n\t}\n\tdump(name)\n}\n'
 	lines := content.split_into_lines()
@@ -10574,27 +10574,27 @@ fn test_semantic_tokens_struct_init_fields_do_not_inherit_variable_mutability() 
 		&& lines[12][it.start..it.start + it.length] == 'name')
 	assert name_var_use.len == 1 && name_var_use[0].mod_bits == sem_mod_mutable, 'mutable variable use stays mutable'
 	// The struct-init field label `name:` must NOT pick up the mutable-variable modifier.
-	name_label := tokens.filter(it.line == 9 && it.type_idx == sem_tok_property
+	name_label := tokens.filter(it.line == 9 && it.type_idx == sem_tok_field
 		&& lines[9][it.start..it.start + it.length] == 'name')
 	assert name_label.len == 1 && name_label[0].mod_bits == 0, 'struct-init field label keeps the field unmodified'
 	// An immutable struct field label stays unmodified too.
-	score_label := tokens.filter(it.line == 10 && it.type_idx == sem_tok_property
+	score_label := tokens.filter(it.line == 10 && it.type_idx == sem_tok_field
 		&& lines[10][it.start..it.start + it.length] == 'score')
 	assert score_label.len == 1 && score_label[0].mod_bits == 0, 'mutable (struct-defined) field label is still not a local variable'
 }
 
 fn test_semantic_tokens_params_struct_call_label_not_marked_mutable_by_local() {
 	// A `[params]` struct call uses `foo(field: value)` named arguments. When an
-	// immutable params-struct field shares a name with a mutable local, the field label
-	// must not be coloured as mutable.
+	// immutable params-struct field shares a name with a mutable local, the named-
+	// argument key must not be coloured as mutable.
 	content := 'struct Opts {\n\tname string\n}\n\nfn make(opts Opts) int {\n\treturn 0\n}\n\n' +
 		'fn main() {\n\tmut name := 1\n\tmake(\n\t\tname: 5\n\t)\n\tdump(name)\n}\n'
 	lines := content.split_into_lines()
 	tokens := tokenize_v_source(content)
-	// The named-argument field label `name:` is a field, not the mutable variable.
-	field_label := tokens.filter(it.line == 11 && it.type_idx == sem_tok_property
+	// The named-argument key `name:` is a parameter (not the mutable variable).
+	field_label := tokens.filter(it.line == 11 && it.type_idx == sem_tok_parameter
 		&& lines[11][it.start..it.start + it.length] == 'name')
-	assert field_label.len == 1 && field_label[0].mod_bits == 0, '[params] call field label is not inheriting a mutable modifier'
+	assert field_label.len == 1 && field_label[0].mod_bits == 0, '[params] call named-arg key is not inheriting a mutable modifier'
 	// The mutable local still is mutable.
 	name_var := tokens.filter(it.line == 9 && it.type_idx == sem_tok_variable
 		&& lines[9][it.start..it.start + it.length] == 'name')
@@ -10750,19 +10750,18 @@ fn test_semantic_tokens_lowercase_named_types() {
 fn test_semantic_tokens_v_attribute_call_named_args() {
 	// A function-call-style attribute with named arguments:
 	// `@[attr(arg1: 1, arg2: 'str')]`. The attribute name is `attribute`; the
-	// named-arg keys are `property` (like struct/`[params]` field keys); the
-	// values keep their natural types.
+	// named-arg keys are `parameter`; the values keep their natural types.
 	content := "@[custom(mem_size: 1, name: 'str')]\nstruct Foo {\n\tx int\n}\n"
 	lines := content.split_into_lines()
 	tokens := tokenize_v_source(content)
 	// The attribute name stays `attribute`.
 	attr_name := tokens.filter(it.line == 0 && lines[0][it.start..it.start + it.length] == 'custom')
 	assert attr_name.len == 1 && attr_name[0].type_idx == sem_tok_attribute, 'call-style attribute name is attribute'
-	// The named-arg keys are `property`.
+	// The named-arg keys are `parameter` (they map to the attribute's arguments).
 	mem_key := tokens.filter(it.line == 0 && lines[0][it.start..it.start + it.length] == 'mem_size')
-	assert mem_key.len == 1 && mem_key[0].type_idx == sem_tok_property, 'named arg key `mem_size` is property'
+	assert mem_key.len == 1 && mem_key[0].type_idx == sem_tok_parameter, 'named arg key `mem_size` is parameter'
 	name_key := tokens.filter(it.line == 0 && lines[0][it.start..it.start + it.length] == 'name')
-	assert name_key.len == 1 && name_key[0].type_idx == sem_tok_property, 'named arg key `name` is property'
+	assert name_key.len == 1 && name_key[0].type_idx == sem_tok_parameter, 'named arg key `name` is parameter'
 	// None of the call-style keys carries a modifier.
 	assert mem_key[0].mod_bits == 0 && name_key[0].mod_bits == 0, 'named arg keys have no modifier'
 	// The values keep their natural types.
@@ -10936,7 +10935,7 @@ fn test_semantic_tokens_generic_functions_methods_and_calls() {
 		&& lines[16][it.start..it.start + it.length] == 'first')
 	assert first_call.len == 1, 'non-generic method call stays a method'
 	// A generic fn/method call must NOT be classified as a property.
-	assert !tokens.any(it.line == 15 && it.type_idx == sem_tok_property
+	assert !tokens.any(it.line == 15 && it.type_idx == sem_tok_field
 		&& lines[15][it.start..it.start + it.length] == 'transform'), 'generic method call is not property'
 	// Locals stay variables.
 	x_loc := tokens.filter(it.line == 14 && it.type_idx == sem_tok_variable
@@ -15194,7 +15193,7 @@ fn test_semantic_tokens_leave_string_interpolations_out_of_the_string() {
 		'variable:name',
 		'string: and ',
 		'type:Kind',
-		'property:x',
+		'field:x',
 		"string:'",
 	]
 	// An unbraced `\$name` is text (V interpolates only `\${}`), and so is an escaped `\\\${`.
@@ -16847,7 +16846,7 @@ fn test_cov_classify_identifier_and_dot_helpers() {
 	// line[8] == `q`), and 'zzz_save_qq'.len == 11 so end is 5 + 11 == 16.
 	assert classify_v_identifier_at('zzz_fn_qq(x)', 0, 9, 'zzz_fn_qq', aliases) == sem_tok_function, 'call'
 	assert classify_v_identifier_at('user.zzz_save_qq()', 5, 16, 'zzz_save_qq', aliases) == sem_tok_method, 'method call'
-	assert classify_v_identifier_at('user.zzz_prop_qq', 5, 16, 'zzz_prop_qq', aliases) == sem_tok_property, 'property'
+	assert classify_v_identifier_at('user.zzz_prop_qq', 5, 16, 'zzz_prop_qq', aliases) == sem_tok_field, 'property'
 	assert classify_v_identifier_at('import os', 7, 9, 'os', aliases) == sem_tok_namespace, 'import name'
 	aliased := {
 		'nh': true

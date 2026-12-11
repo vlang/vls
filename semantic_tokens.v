@@ -8,8 +8,8 @@ import os
 // semantic_token_types returns the ordered list of token-type names that forms
 // the server's SemanticTokensLegend. Indices must match the sem_tok_* constants.
 fn semantic_token_types() []string {
-	return ['keyword', 'comment', 'string', 'number', 'type', 'function', 'method', 'property',
-		'variable', 'namespace', 'macro', 'parameter', 'receiverParameter', 'attribute', 'enumMember']
+	return ['keyword', 'comment', 'string', 'number', 'type', 'function', 'method', 'field', 'variable',
+		'namespace', 'macro', 'parameter', 'receiverParameter', 'attribute', 'enumMember']
 }
 
 // semantic_token_modifiers returns the ordered list of modifier names.

@@ -168,7 +168,7 @@ fn test_resolver_callable_field_is_property() {
 	with := sem_test_resolve(content)
 	use := sem_r_find(with, lines, 2, 'callback')
 	assert use.len == 1, 'one callback() call, got ${use.len}'
-	assert use[0].type_idx == sem_tok_property, 'callable field `.callback()` is a property'
+	assert use[0].type_idx == sem_tok_field, 'callable field `.callback()` is a field'
 	base := sem_r_find(without, lines, 2, 'callback')
 	assert base.len == 1 && base[0].type_idx == sem_tok_method, 'baseline callback() is a method'
 }
@@ -186,7 +186,7 @@ fn test_resolver_method_reference_is_method() {
 	assert use.len == 1, 'one mag reference, got ${use.len}'
 	assert use[0].type_idx == sem_tok_method, 'method reference `.mag` is a method'
 	base := sem_r_find(without, lines, 4, 'mag')
-	assert base.len == 1 && base[0].type_idx == sem_tok_property, 'baseline `.mag` is a property'
+	assert base.len == 1 && base[0].type_idx == sem_tok_field, 'baseline `.mag` is a field'
 }
 
 // A field access on a receiver typed as a file struct is a `property`. The
@@ -200,7 +200,7 @@ fn test_resolver_field_access_is_property() {
 	tokens := sem_test_resolve(content)
 	use := sem_r_find(tokens, lines, 3, 'x')
 	assert use.len == 1, 'one x access, got ${use.len}'
-	assert use[0].type_idx == sem_tok_property, 'field access `.x` is a property'
+	assert use[0].type_idx == sem_tok_field, 'field access `.x` is a field'
 }
 
 // The resolver never re-spans: token positions and lengths are byte-identical

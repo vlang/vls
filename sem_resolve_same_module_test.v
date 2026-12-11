@@ -128,10 +128,10 @@ fn test_semantic_tokens_same_module_sibling_field_mutability() {
 		}
 	}
 	assert toks_w.len == 1, 'a.w appears once on the use line'
-	assert toks_w[0].type_idx == sem_tok_property, 'sibling pub mut: field a.w is a property'
+	assert toks_w[0].type_idx == sem_tok_field, 'sibling pub mut: field a.w is a field'
 	assert toks_w[0].mod_bits & sem_mod_mutable != 0, 'sibling pub mut: field a.w carries mutable'
 	assert toks_v.len == 1, 'b.v appears once on the use line'
-	assert toks_v[0].type_idx == sem_tok_property, 'sibling plain field b.v is a property'
+	assert toks_v[0].type_idx == sem_tok_field, 'sibling plain field b.v is a field'
 	assert toks_v[0].mod_bits & sem_mod_mutable == 0, 'sibling plain field b.v has no mutable'
 	assert toks_double.len == 1, 'a.double() appears once on the use line'
 	assert toks_double[0].type_idx == sem_tok_method, 'sibling-file method double resolves as method'
@@ -249,16 +249,16 @@ fn test_semantic_tokens_chain_nested_mut_field() {
 	}
 	// `w.inner.x`: the innermost `x` resolves from the chain type `Pt`.
 	assert toks_x.len == 1, 'w.inner.x x appears once, got ${toks_x.len}'
-	assert toks_x[0].type_idx == sem_tok_property, 'chain innermost x is a property'
+	assert toks_x[0].type_idx == sem_tok_field, 'chain innermost x is a field'
 	assert toks_x[0].mod_bits & sem_mod_mutable != 0, 'chain innermost x carries mutable'
 	// `inner` itself is a plain field of `Wrapper`: property, no mutable.
 	assert toks_inner.len == 1, 'inner appears once'
-	assert toks_inner[0].type_idx == sem_tok_property, 'inner is a property'
+	assert toks_inner[0].type_idx == sem_tok_field, 'inner is a field'
 	assert toks_inner[0].mod_bits & sem_mod_mutable == 0, 'inner (plain field) has no mutable'
 	// `w.plain.label`: a plain non-mut member of the nested struct stays
 	// a property without `mutable`.
 	assert toks_label.len == 1, 'w.plain.label label appears once'
-	assert toks_label[0].type_idx == sem_tok_property, 'chain plain member label is a property'
+	assert toks_label[0].type_idx == sem_tok_field, 'chain plain member label is a field'
 	assert toks_label[0].mod_bits & sem_mod_mutable == 0, 'plain nested member has no mutable'
 	// No `declaration` leaks onto the use line.
 	for t in tokens {

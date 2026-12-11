@@ -124,7 +124,7 @@ fn sem_loop_mut_dict(decoded []MutDecoded, line int, content string) map[string]
 }
 
 fn sem_loop_mut_is_property_mutable(t MutDecoded) bool {
-	return t.type == sem_tok_property && (t.mods & sem_mod_mutable) != 0
+	return t.type == sem_tok_field && (t.mods & sem_mod_mutable) != 0
 }
 
 // Internal path: the cache-aware `semantic_tokens_for` pipeline must mark the
@@ -143,19 +143,19 @@ fn test_semantic_tokens_loop_mut_field_internal_pipeline() {
 	// Loop-var field on line 9.
 	loop_toks := sem_loop_mut_v_token(tokens, 9, sem_loop_mut_source)
 	assert loop_toks.len == 1, 'loop-var field v on line 9 exists'
-	assert loop_toks[0].type_idx == sem_tok_property, 'loop-var t.v is a property'
+	assert loop_toks[0].type_idx == sem_tok_field, 'loop-var t.v is a field'
 	assert loop_toks[0].mod_bits & sem_mod_mutable != 0, 'loop-var t.v is mutable (k7:m4)'
 
 	// `mut` local control on line 12.
 	mut_toks := sem_loop_mut_v_token(tokens, 12, sem_loop_mut_source)
 	assert mut_toks.len == 1, 'mut-local field v on line 12 exists'
-	assert mut_toks[0].type_idx == sem_tok_property, 'mut-local m.v is a property'
+	assert mut_toks[0].type_idx == sem_tok_field, 'mut-local m.v is a field'
 	assert mut_toks[0].mod_bits & sem_mod_mutable != 0, 'mut-local m.v is mutable (k7:m4)'
 
 	// `:=` local control on line 14.
 	assign_toks := sem_loop_mut_v_token(tokens, 14, sem_loop_mut_source)
 	assert assign_toks.len == 1, ':= local field v on line 14 exists'
-	assert assign_toks[0].type_idx == sem_tok_property, ':= local a.v is a property'
+	assert assign_toks[0].type_idx == sem_tok_field, ':= local a.v is a field'
 	assert assign_toks[0].mod_bits & sem_mod_mutable != 0, ':= local a.v is mutable (k7:m4)'
 }
 

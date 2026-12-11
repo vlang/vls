@@ -131,7 +131,7 @@ fn sem_arg_mut_dict(decoded []ArgDecoded, line int, content string) map[string]A
 }
 
 fn sem_arg_mut_is_property_mutable(t ArgDecoded) bool {
-	return t.type == sem_tok_property && (t.mods & sem_mod_mutable) != 0
+	return t.type == sem_tok_field && (t.mods & sem_mod_mutable) != 0
 }
 
 // A per-state parameter for the "isolated vs project-scope" comparison.
@@ -157,9 +157,9 @@ fn test_semantic_tokens_arg_mut_internal_pipeline_both_states() {
 
 		tokens := app.semantic_tokens_for(main_uri, sem_arg_mut_source, 'full')
 		d := sem_arg_mut_dict_of(tokens, sem_arg_mut_use_line, sem_arg_mut_source)
-		assert d['app'].type_idx == sem_tok_property, '${st.label}: arg field app is a property'
+		assert d['app'].type_idx == sem_tok_field, '${st.label}: arg field app is a field'
 		assert d['app'].mod_bits & sem_mod_mutable != 0, '${st.label}: arg field app is mutable (k7:m4)'
-		assert d['root'].type_idx == sem_tok_property, '${st.label}: arg field root is a property'
+		assert d['root'].type_idx == sem_tok_field, '${st.label}: arg field root is a field'
 		assert d['root'].mod_bits & sem_mod_mutable != 0, '${st.label}: arg field root is mutable (k7:m4)'
 	}
 }
