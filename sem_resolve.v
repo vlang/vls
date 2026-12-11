@@ -298,10 +298,44 @@ fn module_completion_symbol(item Detail) SemSymbol {
 
 // build_app_resolve_ctx collects the imported-module symbol tables and the field
 // mutability facts the resolver may use, without IO: only indexed entries that
-// already live in-memory are consulted.
-fn build_app_resolve_ctx(mut app App, uri string, import_paths map[string]string) AppResolveCtx {
+// already live in-memory are consulted. It also folds the current document's own
+// module's sibling files, so a same-module (import-free) field or method that a
+// sibling file declares resolves cross-file exactly like an imported one does.
+//
+// Known, deliberately unhandled gap: interface data fields under a `mut:`
+// section never get `mutable` cross-file, because the document-symbol parser
+// does not emit interface field children and `build_member_mutability` only
+// indexes struct fields. V interfaces mainly declare methods, so this is an
+// edge case; it is documented rather than widening the parse.
+fn build_app_resolve_ctx(mut app App, uri string, import_paths map[string]string, module_name string) AppResolveCtx {
 	mut ctx := AppResolveCtx{}
 	work_dir := os.dir(uri_to_path(uri))
+	// Same-module siblings: this file lives in its module's directory, so the
+	// module's other files are the indexed entries of that directory that belong
+	// to the same module and are active build sources. `indexed_uris_in_dir`
+	// reads only the in-memory index and `active_indexed_source_file_names` is
+	// the existing, cached active-source set the request path already uses
+	// elsewhere, so no new disk walk or compile happens here. Folding the current
+	// document's own file is harmless: its members are already answered by the
+	// phase 3 module table.
+	if module_name != '' {
+		sibling_uris := app.indexed_uris_in_dir(work_dir)
+		if sibling_uris.len > 0 {
+			cur_name := os.file_name(uri_to_path(uri))
+			active_test_name := if cur_name.ends_with('_test.v') { cur_name } else { '' }
+			active_names := app.active_indexed_source_file_names(work_dir, active_test_name)
+			for indexed_uri in sibling_uris {
+				entry := app.symbol_index[indexed_uri] or { continue }
+				if entry.module_name != module_name {
+					continue
+				}
+				if os.file_name(uri_to_path(indexed_uri)) !in active_names {
+					continue
+				}
+				fold_member_facts(mut ctx, &entry)
+			}
+		}
+	}
 	for alias, module_path in import_paths {
 		dir := app.resolve_indexed_import_module_dir(module_path, work_dir)
 		if dir == '' {
@@ -314,39 +348,47 @@ fn build_app_resolve_ctx(mut app App, uri string, import_paths map[string]string
 					ctx.import_symbols['${alias}.${item.label}'] = module_completion_symbol(item)
 				}
 			}
-			for k, v in entry.member_mutability {
-				ctx.member_mutability[k] = v
-			}
-			for sym in entry.doc_symbols {
-				if sym.kind == sym_kind_struct {
-					base := normalize_receiver_type(sym.name)
-					if base != '' {
-						for field in sym.children {
-							if field.kind == sym_kind_field {
-								ctx.member_mutability['${base}.${field.name}'] = ctx.member_mutability['${base}.${field.name}'] or { false }
-							}
-						}
+			fold_member_facts(mut ctx, &entry)
+		}
+	}
+	return ctx
+}
+
+// fold_member_facts copies an indexed entry's field-mutability and method facts
+// into the resolve context, without IO. Struct children are also scanned for
+// member_mutability because an already-indexed entry may hold a filtered field
+// view; folding both keeps the two sources consistent.
+fn fold_member_facts(mut ctx AppResolveCtx, entry &IndexEntry) {
+	for k, v in entry.member_mutability {
+		ctx.member_mutability[k] = v
+	}
+	for sym in entry.doc_symbols {
+		if sym.kind == sym_kind_struct {
+			base := normalize_receiver_type(sym.name)
+			if base != '' {
+				for field in sym.children {
+					if field.kind == sym_kind_field {
+						ctx.member_mutability['${base}.${field.name}'] = ctx.member_mutability['${base}.${field.name}'] or { false }
 					}
-				} else if sym.kind == sym_kind_method {
-					// Method symbols are named `(recv &Type) name`; recover the
-					// receiver's bare type and the method name.
-					name := sym.name
-					if name.starts_with('(') {
-						if close := name.index(')') {
-							if space := name.index_after(' ', close + 1) {
-								base := member_receiver_base(name[1..close])
-								method_name := name[space + 1..].trim_space()
-								if base != '' && method_name != '' {
-									ctx.type_methods['${base}.${method_name}'] = true
-								}
-							}
+				}
+			}
+		} else if sym.kind == sym_kind_method {
+			// Method symbols are named `(recv &Type) name`; recover the
+			// receiver's bare type and the method name.
+			name := sym.name
+			if name.starts_with('(') {
+				if close := name.index(')') {
+					if space := name.index_after(' ', close + 1) {
+						base := member_receiver_base(name[1..close])
+						method_name := name[space + 1..].trim_space()
+						if base != '' && method_name != '' {
+							ctx.type_methods['${base}.${method_name}'] = true
 						}
 					}
 				}
 			}
 		}
 	}
-	return ctx
 }
 
 // member_receiver_base reduces a receiver/owner type to the bare struct name
@@ -441,7 +483,7 @@ fn resolve_local(mut app App, uri string, content string, mode string, s &StageL
 	if mode == 'none' {
 		return []SemToken{}
 	}
-	mut ctx := build_app_resolve_ctx(mut app, uri, parse_import_aliases(content))
+	mut ctx := build_app_resolve_ctx(mut app, uri, parse_import_aliases(content), indexed_module_name(content))
 	mut r := new_resolver(build_module_table(&s.facts), s.lines)
 	return r.correct_app(mut app, uri, content, &ctx, &s.facts, s.local, s.lines)
 }
