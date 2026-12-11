@@ -121,10 +121,28 @@ fn (b &FactBuilder) is_struct_field_name(i int) bool {
 	if prev.kind == .punct && ptxt in ['{', ';', ':'] {
 		return true
 	}
+	// After a closing `]` on the same line the previous member's type has just
+	// closed. Whether this identifier is a new field name depends on what the
+	// bracket enclosed (see square_close_precedes_field).
+	if prev.kind == .punct && ptxt == ']' {
+		return b.square_close_precedes_field(b.prev_non_comment_idx(i))
+	}
+	// A field TYPE may open with a sigil (`&Node`, `[]int`) or a generic/pointer
+	// paren; the identifier that follows one is part of that type, never a name.
+	if prev.kind == .punct && ptxt in ['&', '[', '(', '*', '?', '!'] {
+		return false
+	}
 	// A single-line body can hold several fields: `struct S { a int b int }`.
-	// The second field's name follows the previous field's type on the same line.
+	// The second field's name follows the previous field's type on the same
+	// line. The previous identifier is itself a field name exactly when it sits
+	// at the position of the last identifier we registered as a field name; a
+	// field name is followed on the same line by its TYPE, not another name. So:
+	//   - prev is a just-registered field name  -> current is that field's TYPE
+	//     (skip it, do NOT mark a member).
+	//   - prev is a completed type (e.g. `b` after `int`, `SomeType` after `a`)
+	//     -> current IS a new field name.
 	if prev.kind == .identifier && prev.line == b.tokens[i].line {
-		return true
+		return !(prev.line == b.field_name_line && prev.start == b.field_name_col)
 	}
 	// after `pub mut` section keywords handled elsewhere
 	if prev.kind == .keyword && ptxt in ['mut', 'pub'] {
@@ -132,6 +150,59 @@ fn (b &FactBuilder) is_struct_field_name(i int) bool {
 		return false
 	}
 	return false
+}
+
+// square_close_precedes_field reports whether the `]` at token index `close_idx`
+// closes a type bracket after which the next identifier is a NEW field name,
+// rather than a further type token of the current field. It scans back to the
+// matching `[` on the same line and decides:
+//   - The bracket is empty (`[]`) or holds only literals (`[N]`), i.e. it is an
+//     array-type bracket whose element type still follows -> false.
+//   - The bracket is a `map[K]` key list (the token before `[` is `map`) -> the
+//     value type `V` of `map[K]V` still follows -> false.
+//   - Otherwise the bracket closes a generic (`Box[T]`), a completed type ->
+//     true (the next identifier is a field name).
+fn (b &FactBuilder) square_close_precedes_field(close_idx int) bool {
+	if close_idx < 0 {
+		return false
+	}
+	mut depth := 0
+	mut open_idx := -1
+	mut inside_ident := false
+	for j := close_idx; j >= 0; j-- {
+		t := b.tokens[j]
+		if t.line != b.tokens[close_idx].line {
+			break
+		}
+		if t.kind == .punct && b.token_text(t) == ']' {
+			depth++
+		} else if t.kind == .punct && b.token_text(t) == '[' {
+			depth--
+			if depth == 0 {
+				open_idx = j
+				break
+			}
+		} else if depth > 0 && t.kind == .identifier {
+			// A non-bracket identifier between `[` and `]`: a generic/type argument.
+			inside_ident = true
+		}
+	}
+	if open_idx <= 0 || !inside_ident {
+		// Empty (`[]`) or literal-only (`[N]`) array bracket: element type follows.
+		return false
+	}
+	mut pre := open_idx - 1
+	for pre >= 0 && b.tokens[pre].kind == .comment {
+		pre--
+	}
+	if pre < 0 {
+		return true
+	}
+	// `map[K]V`: the map value type follows the key bracket.
+	if b.tokens[pre].kind == .identifier && b.token_text(b.tokens[pre]) == 'map' {
+		return false
+	}
+	return true
 }
 
 fn (mut b FactBuilder) add_type_member(name string, kind MemberKind, mutable bool, line int, col int) {
@@ -153,6 +224,15 @@ fn (mut b FactBuilder) add_type_member(name string, kind MemberKind, mutable boo
 		mutable: mutable
 		line:    line
 		col:     col
+	}
+	// Record the position of a just-registered FIELD NAME so `is_struct_field_name`
+	// can tell the name from its same-line TYPE (the next identifier). Only a
+	// `.field` member occupies the "name" slot: enum values and interface methods
+	// have no following type token on the line, so they never participate in the
+	// name/type disambiguation.
+	if kind == .field {
+		b.field_name_line = line
+		b.field_name_col = col
 	}
 	b.facts.mark_decl(line, col)
 }

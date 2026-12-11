@@ -411,3 +411,117 @@ fn test_no_dotted_builtin_use_has_default_library() {
 		}
 	}
 }
+
+// A field whose TYPE is a user-declared type follows the field name on the same
+// line (`f SomeType`). The type token is a `type`, never a `field`, and the
+// field name keeps `field` + <declaration>. Regression for the field's type
+// being mis-registered as a `.field` member of the struct.
+fn test_field_type_token_is_type_not_field() {
+	content := 'struct S { f SomeType }'
+	lines := content.split_into_lines()
+	tokens := tokenize_v_source(content)
+	// `f` stays a field declaration; `SomeType` is a type.
+	name := sem_em_find(tokens, lines, 0, 'f')
+	assert name.len == 1, 'field decl present: ${name}'
+	assert name[0].type_idx == sem_tok_field, 'f is field, got ${name[0].type_idx}'
+	assert name[0].mod_bits & sem_mod_declaration != 0, 'f carries <declaration>'
+	ty := sem_em_find(tokens, lines, 0, 'SomeType')
+	assert ty.len == 1, 'type token present: ${ty}'
+	assert ty[0].type_idx == sem_tok_type, 'the field TYPE is type, got ${ty[0].type_idx}'
+}
+
+// A single-line multi-field body `a int b int` registers both `a` and `b` as
+// fields and the keyword-type `int` tokens (which lex as identifiers) as types.
+// Previously the `int` tokens were also mis-registered as fields.
+fn test_single_line_multi_field_types_are_type() {
+	content := 'struct S { a int b int }'
+	lines := content.split_into_lines()
+	tokens := tokenize_v_source(content)
+	for value in ['a', 'b'] {
+		toks := sem_em_find(tokens, lines, 0, value)
+		assert toks.len == 1, '${value} decl: ${toks}'
+		assert toks[0].type_idx == sem_tok_field, '${value} is field, got ${toks[0].type_idx}'
+		assert toks[0].mod_bits & sem_mod_declaration != 0, '${value} carries <declaration>'
+	}
+	ints := tokens.filter(it.line == 0 && lines[0][it.start..it.start + it.length] == 'int')
+	assert ints.len == 2, 'two int type tokens, got ${ints.len}: ${ints}'
+	for it in ints {
+		assert it.type_idx == sem_tok_type, 'int type token is type, got ${it.type_idx}'
+	}
+}
+
+// A field whose type is a user-declared, uppercase type name (`cfg Config`): the
+// field name is a `field`, the type token is a `type`.
+fn test_field_config_type_is_type() {
+	content := 'struct C { cfg Config }'
+	lines := content.split_into_lines()
+	tokens := tokenize_v_source(content)
+	name := sem_em_find(tokens, lines, 0, 'cfg')
+	assert name.len == 1 && name[0].type_idx == sem_tok_field, 'cfg is field: ${name}'
+	ty := sem_em_find(tokens, lines, 0, 'Config')
+	assert ty.len == 1 && ty[0].type_idx == sem_tok_type, 'Config is type: ${ty}'
+}
+
+// A one-line body holding pointers, arrays, generics and a map distinguishes
+// every field name (a `field`) from its type tokens (a `type`): `p &Node`,
+// `arr []int`, `g Box[int]` and `m map[string]int`.
+fn test_field_pointer_array_generic_map_types_on_one_line() {
+	content := 'struct S { p &Node arr []int g Box[int] m map[string]int }'
+	lines := content.split_into_lines()
+	tokens := sem_em_resolve(content)
+	name_has := fn [lines] (tok SemToken, name string) bool {
+		return lines[tok.line][tok.start..tok.start + tok.length] == name
+	}
+	// Every field NAME is a field token.
+	for name in ['p', 'arr', 'g', 'm'] {
+		field := tokens.filter(it.type_idx == sem_tok_field && name_has(it, name))
+		assert field.len == 1, '${name} is a field: ${field}'
+	}
+	// Every TYPE token is a type, not a field.
+	for tyname in ['Node', 'int', 'Box', 'string'] {
+		ty := tokens.filter(it.type_idx == sem_tok_type && name_has(it, tyname))
+		assert ty.len >= 1, '${tyname} is a type: ${ty}'
+	}
+	// NegAssertion: no token in this struct declaration carrying a type token's
+	// text that sits at a TYPE position may be a field. Concretely, the builtin
+	// type names used as field types (`Node`/`int`/`Box`/`string`) must never
+	// read as `field`.
+	assert !tokens.any(it.type_idx == sem_tok_field
+		&& (name_has(it, 'Node') || name_has(it, 'Box') || name_has(it, 'string'))), tokens.str()
+}
+
+// Field declarations under a `mut:` section stay fields and carry the mutable
+// modifier, and their keyword types read as types (`a int b int`).
+fn test_mut_section_fields_stay_mutable_field() {
+	content := 'struct S { mut: a int b int }'
+	lines := content.split_into_lines()
+	tokens := tokenize_v_source(content)
+	for value in ['a', 'b'] {
+		toks := sem_em_find(tokens, lines, 0, value)
+		assert toks.len == 1, '${value} decl: ${toks}'
+		assert toks[0].type_idx == sem_tok_field, '${value} is field, got ${toks[0].type_idx}'
+		assert toks[0].mod_bits & sem_mod_declaration != 0, '${value} carries <declaration>'
+		// m=5 = declaration(1) | mutable(4)
+		assert toks[0].mod_bits & sem_mod_mutable != 0, '${value} carries <mutable>'
+	}
+	for it in tokens.filter(it.line == 0 && lines[0][it.start..it.start + it.length] == 'int') {
+		assert it.type_idx == sem_tok_type, 'int in mut: section is type, got ${it.type_idx}'
+	}
+}
+
+// NegAssertion: a field's TYPE position must never carry the `field` token. Check
+// a spread of field-type shapes (`name type`, pointers, arrays, generics, maps)
+// and assert no token that is a type of a declared field reads as a field.
+fn test_no_field_type_position_is_field() {
+	content := 'struct A { g Foo }\nstruct B { x Some }\nstruct C { p &Ptr }\n' +
+		'struct D { arr []Raw }\nstruct E { k Box[Lik] }\nstruct F { m map[Key]Val }\n'
+	lines := content.split_into_lines()
+	tokens := sem_em_resolve(content)
+	type_names := ['Foo', 'Some', 'Ptr', 'Raw', 'Lik', 'Key', 'Val']
+	for tyname in type_names {
+		ty := tokens.filter(it.type_idx == sem_tok_field
+			&& lines[it.line][it.start..it.start + it.length] == tyname)
+		// Each of these is a field's TYPE token, which must never be a field.
+		assert ty.len == 0, 'field TYPE ${tyname} misclassified as field: ${ty}'
+	}
+}
