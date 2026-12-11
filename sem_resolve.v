@@ -302,11 +302,11 @@ fn module_completion_symbol(item Detail) SemSymbol {
 // module's sibling files, so a same-module (import-free) field or method that a
 // sibling file declares resolves cross-file exactly like an imported one does.
 //
-// Known, deliberately unhandled gap: interface data fields under a `mut:`
-// section never get `mutable` cross-file, because the document-symbol parser
-// does not emit interface field children and `build_member_mutability` only
-// indexes struct fields. V interfaces mainly declare methods, so this is an
-// edge case; it is documented rather than widening the parse.
+// Interface data fields under a `mut:` section are folded too: the
+// document-symbol parser emits interface field children and
+// `build_member_mutability` indexes both struct and interface fields, so an
+// interface field read cross-file resolves to `property` + `mutable` exactly
+// like a struct's would.
 fn build_app_resolve_ctx(mut app App, uri string, import_paths map[string]string, module_name string) AppResolveCtx {
 	mut ctx := AppResolveCtx{}
 	work_dir := os.dir(uri_to_path(uri))
@@ -363,7 +363,7 @@ fn fold_member_facts(mut ctx AppResolveCtx, entry &IndexEntry) {
 		ctx.member_mutability[k] = v
 	}
 	for sym in entry.doc_symbols {
-		if sym.kind == sym_kind_struct {
+		if sym.kind == sym_kind_struct || sym.kind == sym_kind_interface {
 			base := normalize_receiver_type(sym.name)
 			if base != '' {
 				for field in sym.children {
