@@ -209,25 +209,49 @@ fn (mut b FactBuilder) start_fn_sig(tok LexToken) {
 // function/method signature rather than an anonymous function literal or a
 // function-typed parameter/field type. A nested `fn` must never start (and reset)
 // a signature: doing so derails an already-open enclosing signature, captures an
-// anon fn's return type as the function name and miscasts its params. It only
-// starts outside open paren/bracket groups and outside expression position.
+// anon fn's return type as the function name and miscasts its params.
+//
+// The decision is made purely from statement-scope cues (the preceding token and
+// whether it sits on the same line), never from the heuristic paren_depth /
+// bracket_depth counters: those can be left NONZERO mid-file by an earlier
+// imprecisely-parsed construct, and when they are, every subsequent real `fn`
+// would be wrongly refused a signature (bug-1-5 regression). A real top-level fn
+// opens a fresh statement and is never immediately preceded by an
+// expression-position token or a name on the same line.
 fn (b &FactBuilder) should_start_fn_sig(i int) bool {
-	// Inside an open paren group the `fn` is a parameter/argument type or a
-	// callable passed as an argument (`cancelled fn () bool`), not a declaration;
-	// inside brackets it is a generic-arg type or tuple slot. Either way it must
-	// not start a signature (and so cannot reset an already-open one).
-	if b.paren_depth > 0 || b.bracket_depth > 0 {
-		return false
-	}
-	// Expression position: an anon fn literal follows `=`, `:=`, `,`, `return`,
-	// and friends. A real declaration never does.
 	prev := b.prev_non_comment(i) or { return true }
-	if prev.kind == .punct && b.token_text(prev) in [':', '=', ',', '(', '['] {
+	ptxt := b.token_text(prev)
+
+	// Expression or argument position: an anon fn literal follows `=`, `:=`, `:`,
+	// `,`, `(`, `[` or `.`, e.g. `x := fn () int {...}`, `arr.map(fn (v int) int
+	// {...})` or `name: fn () int {...}`. A real declaration never does.
+	//
+	// Only these statement/argument-openers are rejected. Arithmetic, bitwise and
+	// comparison operators (`+ - * / % > < & | ^ ! ~`) are deliberately NOT in
+	// the list: they legitimately precede real `fn` declarations mid-file, e.g.
+	// the `]!` of a `const ... = [...]!` or the `>` of a C interop
+	// `#include <....h>` before the next function, and rejecting them would
+	// wrongly refuse a real signature (bug-1-5 regression, again).
+	if prev.kind == .punct && ptxt in [':', '=', ',', '(', '[', '.'] {
 		return false
 	}
-	if prev.kind == .keyword && b.token_text(prev) in ['return', 'else', 'or'] {
+
+	// `return fn ...`, `else fn ...`, `or fn ...`: an expression, not a declaration.
+	if prev.kind == .keyword && ptxt in ['return', 'else', 'or', 'in'] {
 		return false
 	}
+
+	// A fn-typed parameter/field type or an anon coercion follows the enclosing
+	// identifier on the same line (`cancelled fn () bool`), so `fn` there is not
+	// at a statement boundary. A real declaration is preceded by a fresh-line
+	// token, `}`, `;`, `pub` or an attribute closer.
+	if prev.kind == .identifier && prev.line == b.tokens[i].line {
+		return false
+	}
+
+	// Remaining predecessors (`}`, `;`, `pub`, `]` of an attribute/generic
+	// closer, a number/identifier on an earlier line, or the start of the file)
+	// are real-declaration boundaries.
 	return true
 }
 
