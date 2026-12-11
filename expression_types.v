@@ -871,6 +871,49 @@ fn (mut app App) static_function_return_type(uri string, content string, type_na
 	return ''
 }
 
+// imported_static_function_return_type returns what `alias.Type.method(...)`
+// returns, resolved from the imported module's in-memory index. It mirrors
+// static_function_return_type for a type declared in another (imported) module:
+// the requesting file names the call `alias.Type.method(args)`, and the static
+// function is indexed under `Type.method` in the imported module's directory.
+// The return type is qualified (`ma.DeviceConfig`) so a `:=` bound local keeps
+// the owner's type and its `mut:` fields stay mutable.
+fn (mut app App) imported_static_function_return_type(uri string, content string, alias string, type_name string, method_name string) string {
+	module_path := parse_import_aliases(content)[alias] or { return '' }
+	dir := app.resolve_indexed_import_module_dir(module_path, os.dir(uri_to_path(uri)))
+	if dir == '' || !os.is_dir(dir) {
+		return ''
+	}
+	app.ensure_dir_shallow_indexed(dir)
+	normalized_dir := normalized_index_path(dir)
+	expected_module := module_path.all_after_last('.')
+	prefix := '${type_name}.'
+	mut return_types := map[string]bool{}
+	for indexed_uri, entry in app.symbol_index {
+		if normalized_index_path(os.dir(uri_to_path(indexed_uri))) != normalized_dir
+			|| entry.module_name != expected_module {
+			continue
+		}
+		for symbol in entry.doc_symbols {
+			if symbol.kind != sym_kind_function || !symbol.name.starts_with(prefix)
+				|| symbol.name.all_after(prefix) != method_name
+				|| !source_declaration_is_public(indexed_uri, symbol, app) {
+				continue
+			}
+			source := app.index_source_for(indexed_uri) or { continue }
+			mut source_index := map[string]string{}
+			parse_fn_signatures_into(source, '', mut source_index)
+			if return_type := source_index[symbol.name] {
+				return_types[return_type] = true
+			}
+		}
+	}
+	if return_types.len != 1 {
+		return ''
+	}
+	return qualify_member_type(return_types.keys()[0], '${alias}.${type_name}')
+}
+
 // member_expression_at_cursor returns the expression whose member is completed at
 // `cursor_col`: `pts[0]` in `pts[0].fi`, `make_point()` in `make_point().`,
 // `'abc'` in `'abc'.`. It is empty for a bare `.`.
@@ -1309,6 +1352,29 @@ fn (mut app App) operand_type(uri string, content string, text string, position 
 				}
 				if after[0] == `(` {
 					return app.function_return_type_raw(uri, content, qualified), after[close + 1..]
+				}
+			}
+			// `geo.Point.origin()`, `ma.DeviceConfig.new()`: a static-method
+			// call on an imported type. Resolve the method's return type from the
+			// imported module's index so a `:=` bound local keeps the owner's
+			// type and its `mut:` fields stay mutable (`cfg.data_callback = 1` on
+			// a `ma.DeviceConfig.new()` local). Falls through unresolved when the
+			// method is not an indexed public static function of the type.
+			if after.starts_with('.') && is_type_name(member) {
+				mut m_end := 1
+				for m_end < after.len && is_ident_char(after[m_end]) {
+					m_end++
+				}
+				method := after[1..m_end]
+				rest_after := after[m_end..]
+				if method != '' && rest_after.starts_with('(') {
+					close := matching_delimiter(rest_after, 0, `(`, `)`)
+					if close >= 0 {
+						typ := app.imported_static_function_return_type(uri, content, name, member, method)
+						if typ != '' {
+							return typ, rest_after[close + 1..]
+						}
+					}
 				}
 			}
 			return '', text
