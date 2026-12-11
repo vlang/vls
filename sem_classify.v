@@ -57,6 +57,9 @@ fn build_classify_state(facts FileFacts, import_aliases map[string]bool, goto_la
 			member_at['${mb.line}:${mb.col}'] = mb
 		}
 	}
+	for mb in facts.anon_members {
+		member_at['${mb.line}:${mb.col}'] = mb
+	}
 	return ClassifyState{
 		import_aliases:   import_aliases
 		goto_label_names: goto_labels

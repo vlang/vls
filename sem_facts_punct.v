@@ -111,6 +111,15 @@ fn (mut b FactBuilder) on_punct(i int, tok LexToken, text string) {
 				b.type_name = ''
 				b.struct_mut_section = false
 			}
+			// close an anonymous inline struct/union body: its `}` puts
+			// brace_depth back at anon_type_decl_brace. Restore the mut
+			// section that was active when the anon body opened so the outer
+			// struct's remaining members keep their correct mutability.
+			if b.in_anon_type && b.brace_depth == b.anon_type_decl_brace {
+				b.in_anon_type = false
+				b.anon_type_decl_brace = -1
+				b.struct_mut_section = b.anon_outer_mut_section
+			}
 			// close fn body scope
 			if b.fn_body_scope >= 0 && b.scope_stack.len > 1 && b.cur_scope() == b.fn_body_scope
 				&& b.brace_depth == b.fn_body_brace_depth {

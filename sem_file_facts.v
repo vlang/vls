@@ -95,6 +95,14 @@ mut:
 	labels      map[string]bool
 	scopes      []Scope
 	line_scope  []int
+	// anon_members records the member declarations of anonymous inline
+	// struct/union field types (`struct Outer { x struct { a int } }`). An
+	// anonymous type has no name, so its members cannot be indexed under a
+	// type (resolution keyed by owner type name is out of scope), but their
+	// declaration positions must still classify as `field`. Keeping them here
+	// (rather than on a TypeFacts.members) ensures they are never swallowed as
+	// fields of the enclosing NAMED struct.
+	anon_members []MemberFacts
 	// decl_positions holds the `"line:col"` of every declaration site the
 	// classifier should annotate with the `declaration` modifier: function and
 	// method names, receivers, parameters, struct/enum members, const/global
@@ -261,6 +269,13 @@ mut:
 	global_block_paren_depth int
 	in_import_group          bool
 	import_group_paren_depth int
+	// anon inline struct/union as a field type: `x struct { a int }`. Its body
+	// members are scanned like a transient (nameless) type-decl whose fields
+	// still highlight as `field`, without being attributed to the enclosing
+	// named struct. Modeled on the anon-fn pattern (`start_anon_sig`).
+	in_anon_type           bool
+	anon_type_decl_brace   int = -1
+	anon_outer_mut_section bool // struct_mut_section saved on entering the anon body
 }
 
 fn (mut b FactBuilder) cur_scope() int {

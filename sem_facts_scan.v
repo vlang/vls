@@ -128,6 +128,14 @@ fn (mut b FactBuilder) on_keyword(i int, tok LexToken, text string) {
 		'struct', 'union' {
 			if b.is_top_level() {
 				b.start_type_decl(i, .struct_)
+			} else if b.in_type_decl && b.brace_depth == b.type_decl_brace + 1 {
+				// An anonymous inline struct/union used as a field's type
+				// (`x struct { a int }`) inside a named type body. It is not a
+				// top-level declaration, but its body's fields must still be
+				// scanned and highlighted. Enter a transient "anon type body"
+				// mode so handle_type_member fires at the anon body's inner
+				// depth; the members are recorded without a name.
+				b.start_anon_type(i)
 			}
 		}
 		'enum' {
@@ -204,9 +212,30 @@ fn (mut b FactBuilder) start_type_decl(i int, kind TypeKind) {
 	}
 }
 
+// start_anon_type opens the scan of the body of an anonymous inline struct/union
+// field type. The `struct`/`union` keyword sits directly inside a named type
+// body (brace_depth == type_decl_brace + 1), so the anon body's contents live
+// one deeper (type_decl_brace + 2). Members there are recorded as anonymous
+// members: their declaration positions highlight as `field`, but they are not
+// attached to any named type (an anon type has no name to index members under).
+// The enclosing `struct_mut_section` is saved so a mut:` active around the field
+// carries onto the anon body's own members, exactly as it would for a normal
+// one-line nameless field list.
+fn (mut b FactBuilder) start_anon_type(_i int) {
+	if b.in_anon_type {
+		// Nested anonymous inline types are out of scope; keep the outermost
+		// anon body as the active one.
+		return
+	}
+	b.in_anon_type = true
+	b.anon_type_decl_brace = b.brace_depth
+	b.anon_outer_mut_section = b.struct_mut_section
+}
+
 fn (mut b FactBuilder) handle_mut_keyword(i int) {
 	// mut: / pub mut: inside struct body toggles mutable section.
-	if b.in_type_decl && b.brace_depth == b.type_decl_brace + 1 {
+	if (b.in_type_decl && b.brace_depth == b.type_decl_brace + 1)
+		|| (b.in_anon_type && b.brace_depth == b.anon_type_decl_brace + 1) {
 		if b.is_mut_section_label(i) {
 			b.struct_mut_section = true
 		}
@@ -215,7 +244,8 @@ fn (mut b FactBuilder) handle_mut_keyword(i int) {
 
 fn (mut b FactBuilder) handle_pub_keyword(i int) {
 	// pub: or pub mut: section label inside struct body
-	if b.in_type_decl && b.brace_depth == b.type_decl_brace + 1 {
+	if (b.in_type_decl && b.brace_depth == b.type_decl_brace + 1)
+		|| (b.in_anon_type && b.brace_depth == b.anon_type_decl_brace + 1) {
 		// pub mut:
 		j := b.next_non_comment_idx(i)
 		if j >= 0 {

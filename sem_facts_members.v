@@ -43,7 +43,14 @@ fn (mut b FactBuilder) handle_type_member(i int, tok LexToken, text string) {
 				}
 				// field: identifier followed by a type-ish token or keyword type
 				if b.is_struct_field_name(i) {
-					b.add_type_member(text, .field, b.struct_mut_section, tok.line, tok.start)
+					if b.in_anon_type && b.brace_depth == b.anon_type_decl_brace + 1 {
+						// An anonymous inline struct/union body: record the
+						// member declaration (field token) without attaching it
+						// to the enclosing named type.
+						b.add_anon_member(text, .field, b.struct_mut_section, tok.line, tok.start)
+					} else {
+						b.add_type_member(text, .field, b.struct_mut_section, tok.line, tok.start)
+					}
 				}
 			}
 		}
@@ -118,7 +125,7 @@ fn (b &FactBuilder) is_struct_field_name(i int) bool {
 		return true
 	}
 	ptxt := b.token_text(prev)
-	if prev.kind == .punct && ptxt in ['{', ';', ':'] {
+	if prev.kind == .punct && ptxt in ['{', ';', ':', '}'] {
 		return true
 	}
 	// After a closing `]` on the same line the previous member's type has just
@@ -234,5 +241,26 @@ fn (mut b FactBuilder) add_type_member(name string, kind MemberKind, mutable boo
 		b.field_name_line = line
 		b.field_name_col = col
 	}
+	b.facts.mark_decl(line, col)
+}
+
+// add_anon_member records a member declaration inside an anonymous inline
+// struct/union body. It marks the declaration position (so the classifier turns
+// it into a `field`) and updates the same-line name/type disambiguation position
+// exactly like add_type_member — but it does NOT append to any named type's
+// member list, so an inner field is never swallowed as a field of the enclosing
+// named struct.
+fn (mut b FactBuilder) add_anon_member(name string, _kind MemberKind, mutable bool, line int, col int) {
+	b.facts.anon_members << MemberFacts{
+		name:    name
+		mutable: mutable
+		line:    line
+		col:     col
+	}
+	// An anonymous body's members are always field declarations (an anon
+	// struct/union has methods neither here nor enum values), so every one is a
+	// name/type disambiguation anchor.
+	b.field_name_line = line
+	b.field_name_col = col
 	b.facts.mark_decl(line, col)
 }
