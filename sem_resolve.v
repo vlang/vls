@@ -491,7 +491,13 @@ struct StageLocal {
 mut:
 	lines []string
 	facts FileFacts
-	local []SemToken
+	// import_aliases is the alias -> module path map for `content`, parsed once
+	// in stage12_for and reused by resolution so the expensive line scanner is
+	// not run twice for the same document. It is carried by the sem-tok cache
+	// (SemDocCache keys StageLocal by the content fingerprint), so no global
+	// state is involved.
+	import_aliases map[string]string
+	local          []SemToken
 }
 
 // stage12_for runs stages 1–2 (lex, facts, classify) over `content`. It is the
@@ -501,15 +507,17 @@ fn stage12_for(content string) StageLocal {
 	lines := content.split_into_lines()
 	lexed, _ := lex_v_source(content)
 	mut import_aliases := map[string]bool{}
-	for alias, _ in parse_import_aliases(content) {
+	import_items := parse_import_aliases(content)
+	for alias, _ in import_items {
 		import_aliases[alias] = true
 	}
 	facts := build_file_facts(lines, lexed)
 	mut state := build_classify_state(facts, import_aliases, facts.labels)
 	return StageLocal{
-		lines: lines
-		facts: facts
-		local: classify_v_tokens(lines, lexed, mut state)
+		lines:          lines
+		facts:          facts
+		import_aliases: import_items
+		local:          classify_v_tokens(lines, lexed, mut state)
 	}
 }
 
@@ -520,7 +528,7 @@ fn resolve_local(mut app App, uri string, content string, mode string, s &StageL
 	if mode == 'none' {
 		return []SemToken{}
 	}
-	mut ctx := build_app_resolve_ctx(mut app, uri, parse_import_aliases(content), indexed_module_name(content))
+	mut ctx := build_app_resolve_ctx(mut app, uri, s.import_aliases, indexed_module_name(content))
 	mut r := new_resolver(build_module_table(&s.facts), s.lines)
 	return r.correct_app(mut app, uri, content, &ctx, &s.facts, s.local, s.lines)
 }
