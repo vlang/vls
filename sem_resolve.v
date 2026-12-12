@@ -577,38 +577,36 @@ fn build_app_resolve_ctx(mut app App, uri string, import_paths map[string]string
 }
 
 // fold_member_facts copies an indexed entry's field-mutability and method facts
-// into the resolve context, without IO. Struct children are also scanned for
-// member_mutability because an already-indexed entry may hold a filtered field
-// view; folding both keeps the two sources consistent.
+// into the resolve context, without IO. member_mutability is the single per-file
+// source of field mutability (built once in build_index_entry: every struct and
+// interface field, mutable or not, plus the anon fold), so it is copied wholesale
+// rather than re-derived from the doc_symbols children.
 fn fold_member_facts(mut ctx AppResolveCtx, entry &IndexEntry) {
+	// member_mutability is the single per-file source of field mutability (3c):
+	// build_member_mutability plus the anon fold already record every struct and
+	// interface field, mutable or not, so a straight copy needs no re-derivation
+	// from the doc_symbols children (the copy below and a child re-scan used to
+	// both walk the same symbols and disagree on nothing but cost).
 	for k, v in entry.member_mutability {
 		ctx.member_mutability[k] = v
 	}
 	for k, v in entry.anon_field_types {
 		ctx.anon_field_types[k] = v
 	}
+	// Method symbols are named `(recv &Type) name`; recover the receiver's bare
+	// type and the method name, and record it as a known method on that type.
 	for sym in entry.doc_symbols {
-		if sym.kind == sym_kind_struct || sym.kind == sym_kind_interface {
-			base := normalize_receiver_type(sym.name)
-			if base != '' {
-				for field in sym.children {
-					if field.kind == sym_kind_field {
-						ctx.member_mutability['${base}.${field.name}'] = ctx.member_mutability['${base}.${field.name}'] or { false }
-					}
-				}
-			}
-		} else if sym.kind == sym_kind_method {
-			// Method symbols are named `(recv &Type) name`; recover the
-			// receiver's bare type and the method name.
-			name := sym.name
-			if name.starts_with('(') {
-				if close := name.index(')') {
-					if space := name.index_after(' ', close + 1) {
-						base := method_receiver_type(name)
-						method_name := name[space + 1..].trim_space()
-						if base != '' && method_name != '' {
-							ctx.type_methods['${base}.${method_name}'] = true
-						}
+		if sym.kind != sym_kind_method {
+			continue
+		}
+		name := sym.name
+		if name.starts_with('(') {
+			if close := name.index(')') {
+				if space := name.index_after(' ', close + 1) {
+					base := method_receiver_type(name)
+					method_name := name[space + 1..].trim_space()
+					if base != '' && method_name != '' {
+						ctx.type_methods['${base}.${method_name}'] = true
 					}
 				}
 			}

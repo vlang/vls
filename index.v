@@ -78,11 +78,14 @@ fn build_index_entry(content string, enc PositionEncoding, fingerprint int) Inde
 	}
 	mut member_mutability := build_member_mutability(lines, doc_syms)
 	// Anonymous inline struct/union body members are not top-level struct
-	// fields, so the doc-symbol scan above misses them. Fold the facts-derived
-	// anon view (qualified synthetic names + their mut status) into the same
-	// map, so a cross-file USE of an anon member resolves exactly like a named
-	// struct field's.
-	anon := anon_index_extract(content, lines)
+	// fields, so the doc-symbol scan above misses them. Build the facts view once
+	// (the single per-file parse — 3b) and fold its anon `member_mut` / `field_type`
+	// (qualified synthetic names + their mut status) into the same map, so a
+	// cross-file USE of an anon member resolves exactly like a named struct
+	// field's.
+	lexed, _ := lex_v_source(content)
+	facts := build_file_facts(lines, lexed)
+	anon := facts_anon_index(facts)
 	for k, v in anon.member_mut {
 		member_mutability[k] = v
 	}
@@ -150,18 +153,16 @@ mut:
 	field_type map[string]string // "Owner.field" -> "<@anon:module:line:col>"
 }
 
-// anon_index_extract folds the anonymous inline struct/union bodies in `content`
-// into the cross-file index view. It reuses build_file_facts (the same pass the
-// resolver runs for a file's own declarations), so the synthetic name, members
-// and mut status are exactly what a same-file USE would see. It runs at
+// facts_anon_index folds the anonymous inline struct/union bodies already parsed
+// into `facts` into the cross-file index view. It reads the same facts builder
+// the resolver runs for a file's own declarations, so the synthetic name, member
+// set and mut status are exactly what a same-file USE would see. It runs at
 // index-build time only, never on the resolve/request path.
-fn anon_index_extract(content string, lines []string) AnonIndexData {
+fn facts_anon_index(facts FileFacts) AnonIndexData {
 	mut data := AnonIndexData{
 		member_mut: map[string]bool{}
 		field_type: map[string]string{}
 	}
-	lexed, _ := lex_v_source(content)
-	facts := build_file_facts(lines, lexed)
 	for ty in facts.types {
 		if !ty.name.starts_with('@anon:') {
 			continue
