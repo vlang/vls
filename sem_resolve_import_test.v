@@ -1456,3 +1456,157 @@ fn main() {
 	assert ar[0].type_idx == sem_tok_method, 'qualified imported method w.area (no call) is a method, got ${ar[0].type_idx}'
 	assert ar[0].type_idx != sem_tok_field, 'qualified imported method w.area (no call) must not be a field'
 }
+
+// ---------------------------------------------------------------------------
+// Plan 11: mutability of a member of an imported anonymous inline struct.
+// `import util { No }` where `No.st` is a `pub` anon `struct { pub mut: val }`:
+// the USE `b.st.val` must resolve `val` as `field` + `sem_mod_mutable`. Before
+// the fix the anon body of an imported module was invisible to the file-local
+// chain owner walk, so `val` fell back to `field`/`m0`.
+// ---------------------------------------------------------------------------
+
+// sem_p11_anon_mod is the owner's `No` shape: a `pub` anon body field whose
+// inner member `val` is declared under `pub mut:`.
+const sem_p11_anon_mod = 'module util
+
+pub struct No {
+pub:
+	value int
+	foo   string
+	st    struct {
+	pub mut:
+		val int
+	}
+}
+'
+
+fn test_targeted_import_anon_member_mutable() {
+	root := sem_targeted_dir('anon_mut')
+	mut f := sem_targeted_index(root, {
+		'util': sem_p11_anon_mod
+	}, "Module { name: 'starget_anonmut' }\n")
+	defer {
+		os.rmdir_all(root) or {}
+	}
+	content := 'module main
+
+import util { No }
+
+fn foo(b No) int {
+	return b.st.val
+}
+'
+	tokens := sem_targeted_resolve(mut f, content)
+	// `b.st.val` is on line 5.
+	val := sem_tok_p4_word_at(tokens, content, 5, 'val')
+	assert val.len == 1, 'b.st.val use on line 5, got ${val.len}: ${tokens}'
+	assert val[0].type_idx == sem_tok_field, 'imported anon val is a field, got ${val[0].type_idx}'
+	assert val[0].mod_bits & sem_mod_mutable != 0, 'imported anon pub mut val carries sem_mod_mutable'
+}
+
+// Qualified owner: a receiver declared as `mod.No` (not the bare targeted `No`).
+// The anon-field key is `No.st`, so the chain owner is normalized through
+// member_receiver_base before the anon_field_types lookup.
+fn test_qualified_import_anon_member_mutable() {
+	root := sem_targeted_dir('anon_qual')
+	mut f := sem_targeted_index(root, {
+		'util': sem_p11_anon_mod
+	}, "Module { name: 'starget_anonqual' }\n")
+	defer {
+		os.rmdir_all(root) or {}
+	}
+	content := 'module main
+
+import util
+
+fn foo(b util.No) int {
+	return b.st.val
+}
+'
+	tokens := sem_targeted_resolve(mut f, content)
+	// `b.st.val` on line 5 (qualified receiver `util.No`).
+	val := sem_tok_p4_word_at(tokens, content, 5, 'val')
+	assert val.len == 1, 'qualified b.st.val use on line 5, got ${val.len}: ${tokens}'
+	assert val[0].type_idx == sem_tok_field, 'qualified imported anon val is a field, got ${val[0].type_idx}'
+	assert val[0].mod_bits & sem_mod_mutable != 0, 'qualified imported anon pub mut val carries sem_mod_mutable'
+}
+
+// Non-mutable anon member must stay non-mutable: `a` is not under `mut:` inside
+// the anon body, so it carries no `sem_mod_mutable` (the fix must not over-apply).
+fn test_targeted_import_anon_member_non_mutable() {
+	anon_plain := 'module util
+
+pub struct No {
+pub:
+	st struct {
+		a int
+	}
+}
+'
+	root := sem_targeted_dir('anon_plain')
+	mut f := sem_targeted_index(root, {
+		'util': anon_plain
+	}, "Module { name: 'starget_anonplain' }\n")
+	defer {
+		os.rmdir_all(root) or {}
+	}
+	content := 'module main
+
+import util { No }
+
+fn foo(b No) int {
+	return b.st.a
+}
+'
+	tokens := sem_targeted_resolve(mut f, content)
+	st := sem_tok_p4_word_at(tokens, content, 5, 'st')
+	assert st.len == 1, 'one b.st reference on line 5, got ${st.len}'
+	assert st[0].type_idx == sem_tok_field, 'imported anon st is a field'
+	assert st[0].mod_bits & sem_mod_mutable == 0, 'plain anon st carries no mutable'
+	a := sem_tok_p4_word_at(tokens, content, 5, 'a')
+	assert a.len == 1, 'one b.st.a use on line 5, got ${a.len}'
+	assert a[0].type_idx == sem_tok_field, 'imported non-mut anon a is a field'
+	assert a[0].mod_bits & sem_mod_mutable == 0, 'non-mut anon a carries no mutable'
+}
+
+// Plan 10/9 regression: an imported function referenced WITHOUT a call (owner's
+// `boo`) must keep reading `sem_tok_function` through both the qualified
+// (`a.boo`) and bare (`boo`) forms, never a field or variable. Guards that the
+// Plan 11 anon-chain fallback does not perturb these refs.
+fn test_imported_function_refs_boo_stay_function() {
+	boo_mod := 'module a
+
+pub fn boo() int {
+	return 1
+}
+'
+	root := sem_targeted_dir('boo')
+	mut f := sem_targeted_index(root, {
+		'a': boo_mod
+	}, "Module { name: 'starget_boo' }\n")
+	defer {
+		os.rmdir_all(root) or {}
+	}
+	content := 'module main
+
+import a { boo }
+
+fn main() {
+	func := a.boo
+	func2 := boo
+	_ = func
+	_ = func2
+}
+'
+	tokens := sem_targeted_resolve(mut f, content)
+	// `a.boo` on line 5 is a function reference (no call).
+	aq := sem_tok_p4_word_at(tokens, content, 5, 'boo')
+	assert aq.len == 1, 'one a.boo ref on line 5, got ${aq.len}'
+	assert aq[0].type_idx == sem_tok_function, 'qualified a.boo ref is a function, got ${aq[0].type_idx}'
+	assert aq[0].type_idx != sem_tok_field, 'qualified a.boo ref must not be a field'
+	// bare `boo` on line 6 (`func2 := boo`) is a function reference.
+	bq := sem_tok_p4_word_at(tokens, content, 6, 'boo')
+	assert bq.len == 1, 'one bare boo ref on line 6, got ${bq.len}'
+	assert bq[0].type_idx == sem_tok_function, 'bare boo ref is a function, got ${bq[0].type_idx}'
+	assert bq[0].type_idx != sem_tok_variable, 'bare boo ref must not be a variable'
+}

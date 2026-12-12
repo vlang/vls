@@ -253,6 +253,27 @@ fn file_field_declared_type(facts &FileFacts, owner string, name string) string 
 	return ''
 }
 
+// ctx_member_chain_owner types a dotted member chain (`b.st`) whose final owner
+// is an anonymous body in an imported module: it walks each field through
+// ctx.anon_field_types ("Owner.field" -> synthetic "@anon:...") and carries the
+// synthetic name forward, so `b.st.val` resolves `val` inside the body. Mirrors
+// file_member_chain_owner (which reads the using file's own facts) for the
+// imported case. Returns '' when any step is not a known anon-typed field.
+fn ctx_member_chain_owner(ctx &AppResolveCtx, facts &FileFacts, chain string, line int) string {
+	mut parts := chain.split('.')
+	if parts.len < 2 {
+		return ''
+	}
+	mut owner := receiver_type_of(facts, parts[0], line)
+	if owner == '' {
+		return ''
+	}
+	for i in 1 .. parts.len {
+		owner = ctx.anon_field_types['${member_receiver_base(owner)}.${parts[i]}'] or { return '' }
+	}
+	return owner
+}
+
 // correct walks the classified tokens and upgrades provisional ones from the
 // module table. Non-provisional tokens pass through untouched.
 fn (mut r SemResolver) correct(facts &FileFacts, tokens []SemToken, lines []string) []SemToken {
@@ -343,6 +364,12 @@ mut:
 	// type) sits under a `mut:` / `pub mut:` section, keyed by "Type.field".
 	// Presence of a key already means the name is a field of that type.
 	member_mutability map[string]bool
+	// anon_field_types maps an inheriting real type's anon-typed field
+	// ("Owner.field") to the field body's module-qualified synthetic type name
+	// ("@anon:module:line:col"), for imported modules. A member access chained
+	// through such a field (`b.st.val`) types `st` to the synthetic name so the
+	// final member's mutability resolves inside the anonymous body.
+	anon_field_types map[string]string
 	// type_methods records which names are methods on an indexed type, keyed
 	// by "Type.name", so a receiver's method call resolves without the index's
 	// disk-walking member lookup.
@@ -539,6 +566,9 @@ fn build_app_resolve_ctx(mut app App, uri string, import_paths map[string]string
 fn fold_member_facts(mut ctx AppResolveCtx, entry &IndexEntry) {
 	for k, v in entry.member_mutability {
 		ctx.member_mutability[k] = v
+	}
+	for k, v in entry.anon_field_types {
+		ctx.anon_field_types[k] = v
 	}
 	for sym in entry.doc_symbols {
 		if sym.kind == sym_kind_struct || sym.kind == sym_kind_interface {
@@ -932,7 +962,10 @@ fn (mut r SemResolver) correct_app(mut app App, uri string, content string, ctx 
 					// Named field chains leave MemberFacts.typ empty, so they fall
 					// through to the index path (unchanged behavior).
 					if receiver_expr.contains('.') {
-						own := file_member_chain_owner(facts, receiver_expr, tok.line)
+						mut own := file_member_chain_owner(facts, receiver_expr, tok.line)
+						if own == '' {
+							own = ctx_member_chain_owner(ctx, facts, receiver_expr, tok.line)
+						}
 						if own != '' {
 							if it := r.resolve_member_app(ctx, own, word) {
 								info = it
