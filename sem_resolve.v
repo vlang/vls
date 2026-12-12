@@ -54,6 +54,12 @@ struct SemResolver {
 mut:
 	bare_memo   map[string]SemSymbol
 	member_memo map[string]SemSymbol
+	// imported_bare holds the bare targeted-import names (keyed WITHOUT a module
+	// alias) for this file, built in resolve_local from the app resolve context.
+	// It lets a bare symbol pulled in by `import a { X }` resolve to its real
+	// class. File-local symbols always win (checked first in resolve_bare). The
+	// pure phase-3 path never populates it, so it stays empty there.
+	imported_bare map[string]SemSymbol
 }
 
 // build_module_table folds a FileFacts into the resolver's symbol tables.
@@ -101,15 +107,18 @@ fn build_module_table(facts &FileFacts) ModuleTable {
 // new_resolver builds a resolver from its module table and the file's lines.
 fn new_resolver(table ModuleTable, lines []string) SemResolver {
 	return SemResolver{
-		table:       table
-		lines:       lines
-		bare_memo:   map[string]SemSymbol{}
-		member_memo: map[string]SemSymbol{}
+		table:         table
+		lines:         lines
+		bare_memo:     map[string]SemSymbol{}
+		member_memo:   map[string]SemSymbol{}
+		imported_bare: map[string]SemSymbol{}
 	}
 }
 
 // resolve_bare answers what a bare (unqualified) identifier in this file's own
-// module is. It never invents an answer: an unknown name yields none.
+// module is. It consults the file's module table first (file-local symbols
+// shadow any imported name — V's rule), then the bare targeted-import names this
+// file pulls in. It never invents an answer: an unknown name yields none.
 fn (mut r SemResolver) resolve_bare(name string) ?SemSymbol {
 	if name in r.bare_memo {
 		return r.bare_memo[name]
@@ -134,6 +143,11 @@ fn (mut r SemResolver) resolve_bare(name string) ?SemSymbol {
 		info = SemSymbol{
 			class: .function
 		}
+	} else if name in r.imported_bare {
+		// A bare targeted-import name (`import a { X }`), checked only after the
+		// file's own table so a file-local symbol shadows an imported one. The
+		// class is the module completion's class, keyed without an alias.
+		info = r.imported_bare[name]
 	} else {
 		found = false
 	}
@@ -365,12 +379,18 @@ fn module_completion_symbol(item Detail) SemSymbol {
 // module's sibling files, so a same-module (import-free) field or method that a
 // sibling file declares resolves cross-file exactly like an imported one does.
 //
+// Targeted (symbol) imports are folded too: `import_facts` carries each alias's
+// `ImportFact{ names, renamed }` (from `handle_import`), and every name that is a
+// real export of that module is registered again keyed WITHOUT the alias — a bare
+// `X` from `import a { X as Y }` becomes `import_symbols['Y']` with the class of
+// the module's exported `X`, so a bare targeted use resolves like a qualified one.
+//
 // Interface data fields under a `mut:` section are folded too: the
 // document-symbol parser emits interface field children and
 // `build_member_mutability` indexes both struct and interface fields, so an
 // interface field read cross-file resolves to `field` + `mutable` exactly
 // like a struct's would.
-fn build_app_resolve_ctx(mut app App, uri string, import_paths map[string]string, module_name string) AppResolveCtx {
+fn build_app_resolve_ctx(mut app App, uri string, import_paths map[string]string, import_facts map[string]ImportFact, module_name string) AppResolveCtx {
 	mut ctx := AppResolveCtx{}
 	work_dir := os.dir(uri_to_path(uri))
 	// Same-module siblings: this file lives in its module's directory, so the
@@ -399,7 +419,24 @@ fn build_app_resolve_ctx(mut app App, uri string, import_paths map[string]string
 			}
 		}
 	}
-	for alias, module_path in import_paths {
+	// Merge the import iteration sources. `import_paths` (parse_import_aliases)
+	// drives qualified `alias.name` and member-mutability resolution; it is
+	// preserved verbatim so that behavior never regresses. `import_facts`
+	// (the lexer-accurate facts) additionally captures every targeted `{ ... }`
+	// name AND the inline group form `import ( a { X } b { Y } )`, which the
+	// line-based `parse_import_bindings` mis-parses. Aliases that only appear in
+	// facts are added here so a targeted import still resolves even when the
+	// alias map is incomplete.
+	mut iter_paths := map[string]string{}
+	for k, v in import_paths {
+		iter_paths[k] = v
+	}
+	for alias, fact in import_facts {
+		if alias !in iter_paths {
+			iter_paths[alias] = fact.module_path
+		}
+	}
+	for alias, module_path in iter_paths {
 		dir := app.resolve_indexed_import_module_dir(module_path, work_dir)
 		if dir == '' {
 			// No module directory. V also accepts an import satisfied by a
@@ -441,14 +478,39 @@ fn build_app_resolve_ctx(mut app App, uri string, import_paths map[string]string
 			app.ensure_dir_shallow_indexed(dir)
 			dir_uris = app.indexed_uris_in_dir(dir)
 		}
+		// This alias's module exports by label, collected so a bare targeted name
+		// is confirmed against a real export (V rejects a targeted import that
+		// names a non-export at compile time) and typed from that export's class.
+		mut export_symbols := map[string]SemSymbol{}
 		for indexed_uri in dir_uris {
 			entry := app.symbol_index[indexed_uri] or { continue }
 			for item in entry.public_module_completions {
 				if item.label != '' {
-					ctx.import_symbols['${alias}.${item.label}'] = module_completion_symbol(item)
+					sym := module_completion_symbol(item)
+					ctx.import_symbols['${alias}.${item.label}'] = sym
+					if item.label !in export_symbols {
+						export_symbols[item.label] = sym
+					}
 				}
 			}
 			fold_member_facts(mut ctx, &entry)
+		}
+		// Targeted (symbol) import names: register each bare name (keyed WITHOUT
+		// the alias) so a bare use resolves. A rename `B as C` maps the bare
+		// local `C` to the module's exported `B` for its class. Only a name that
+		// is a real export of this module is promoted; an unknown one is never
+		// invented, so the heuristic kind stands.
+		if fact := import_facts[alias] {
+			for name in fact.names {
+				export := if renamed := fact.renamed[name] {
+					renamed
+				} else {
+					name
+				}
+				if sym := export_symbols[export] {
+					ctx.import_symbols[name] = sym
+				}
+			}
 		}
 	}
 	return ctx
@@ -668,8 +730,18 @@ fn resolve_local(mut app App, uri string, content string, mode string, s &StageL
 	if mode == 'none' {
 		return []SemToken{}
 	}
-	mut ctx := build_app_resolve_ctx(mut app, uri, s.import_aliases, indexed_module_name(content))
+	mut ctx := build_app_resolve_ctx(mut app, uri, s.import_aliases, s.facts.imports,
+		indexed_module_name(content))
 	mut r := new_resolver(build_module_table(&s.facts), s.lines)
+	// Fold the bare targeted-import names from the resolve context into the
+	// resolver so both the phase-3 `correct_bare` and the phase-4 `correct_app`
+	// bare paths type them. Bare keys never contain a dot; qualified `alias.`
+	// keys always do, so a no-dot key is unambiguously a bare targeted name.
+	for key, sym in ctx.import_symbols {
+		if !key.contains('.') {
+			r.imported_bare[key] = sym
+		}
+	}
 	return r.correct_app(mut app, uri, content, &ctx, &s.facts, s.local, s.lines)
 }
 

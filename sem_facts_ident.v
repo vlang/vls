@@ -42,46 +42,13 @@ fn (mut b FactBuilder) handle_import(i int) {
 			} else {
 				''
 			}
-			mut names := []string{}
-			mut nk := k + 1
-			mut pending := ''
-			mut pending_as := false
-			for nk < b.tokens.len {
-				nt := b.tokens[nk]
-				ntxt := b.token_text(nt)
-				if nt.kind == .comment {
-					nk++
-					continue
-				}
-				if nt.kind == .punct && ntxt == '}' { break }
-				if nt.kind == .punct && ntxt == ',' {
-					if pending != '' { names << pending }
-					pending = ''
-					pending_as = false
-					nk++
-					continue
-				}
-				if nt.kind == .keyword && ntxt == 'as' {
-					pending_as = true
-					nk++
-					continue
-				}
-				if nt.kind == .identifier {
-					if pending_as {
-						pending = ntxt
-						pending_as = false
-					} else if pending == '' {
-						pending = ntxt
-					} else {
-						pending = ntxt
-					}
-					last_line = nt.line
-				}
-				nk++
-			}
-			if pending != '' { names << pending }
+			names, renamed, _ := b.import_names_from(k, b.tokens[k].line)
 			if mod_alias != '' && mod_path != '' {
-				b.facts.imports[mod_alias] = ImportFact{ module_path: mod_path, names: names }
+				b.facts.imports[mod_alias] = ImportFact{
+					module_path: mod_path
+					names:       names
+					renamed:     renamed
+				}
 			}
 			return
 		}
@@ -112,6 +79,88 @@ fn (mut b FactBuilder) handle_import(i int) {
 		mod_alias := if alias != '' { alias } else { parts[parts.len - 1] }
 		b.facts.imports[mod_alias] = ImportFact{ module_path: mod_path }
 	}
+}
+
+// import_names_from parses a targeted-import body `{ name, export as local }`
+// whose `{` is the token at index `start` (on `line`), and returns the bare
+// (local) names, the map of renamed bare name -> module export label, and the
+// index just past the closing `}`. A `B as C` rename yields a bare name `C`
+// (what the source uses) plus `renamed['C'] = 'B'`, so the resolver can type it
+// from the module's exported `B`. V only allows targeted imports to name real
+// exports, so the resolver confirms a bare name against the module's public
+// completions before using it.
+fn (b &FactBuilder) import_names_from(start int, line int) ([]string, map[string]string, int) {
+	mut names := []string{}
+	mut renamed := map[string]string{}
+	mut nk := start + 1
+	mut export := ''
+	mut local := ''
+	mut renamed_item := false
+	mut await_local := false
+	for nk < b.tokens.len && b.tokens[nk].line == line {
+		nt := b.tokens[nk]
+		ntxt := b.token_text(nt)
+		if nt.kind == .comment {
+			nk++
+			continue
+		}
+		if nt.kind == .punct && ntxt == '}' {
+			if export != '' {
+				names << local
+				if renamed_item {
+					renamed[local] = export
+				}
+			}
+			return names, renamed, nk + 1
+		}
+		if nt.kind == .punct && ntxt == ',' {
+			if export != '' {
+				names << local
+				if renamed_item {
+					renamed[local] = export
+				}
+			}
+			export = ''
+			local = ''
+			renamed_item = false
+			await_local = false
+			nk++
+			continue
+		}
+		if nt.kind == .keyword && ntxt == 'as' {
+			renamed_item = true
+			await_local = true
+			nk++
+			continue
+		}
+		if nt.kind == .identifier {
+			if await_local {
+				local = ntxt
+				await_local = false
+			} else if export == '' {
+				export = ntxt
+				local = ntxt
+			} else {
+				// A space-separated next item (no comma, not a rename): a bare
+				// identifier after a completed name starts a new targeted item.
+				names << local
+				if renamed_item {
+					renamed[local] = export
+				}
+				export = ntxt
+				local = ntxt
+				renamed_item = false
+			}
+		}
+		nk++
+	}
+	if export != '' {
+		names << local
+		if renamed_item {
+			renamed[local] = export
+		}
+	}
+	return names, renamed, nk
 }
 
 fn (mut b FactBuilder) on_identifier(i int, tok LexToken, text string) {
@@ -206,55 +255,81 @@ fn (mut b FactBuilder) is_global_name(i int) bool {
 module main
 
 fn (mut b FactBuilder) handle_import_group_identifier(i int, tok LexToken, _text string) {
-	// Inside `import ( ... )` each line is a module path like `os` or `net.http` or `net.http as nh`
-	// We record on the alias token (last ident, or the one after `as`).
-	// Simple heuristic: collect idents/dots on this line into a path, detect optional `as`.
+	// Inside `import ( ... )` each line is a module path like `os` or `net.http`
+	// or `net.http as nh`, optionally with a targeted `{ name }` body. We record
+	// on the alias token (last ident, or the one after `as`). Only the first
+	// identifier token on a group line drives parsing; the rest of the line
+	// (a second `module { name }` on the same line) is consumed by the loop
+	// below so the duplicate handler calls fall through.
 	line := tok.line
-	mut parts := []string{}
-	mut alias := ''
-	mut saw_as := false
-	mut j := i
-	// walk back to start of this line-segment within the group to be safe
-	// easier: just parse forward from i while on same line
-	for j < b.tokens.len {
-		t := b.tokens[j]
-		if t.line != line { break }
-		if t.kind == .comment {
-			j++
-			continue
-		}
-		txt := b.token_text(t)
-		if t.kind == .punct && txt == '.' {
-			j++
-			continue
-		}
-		if t.kind == .keyword && txt == 'as' {
-			saw_as = true
-			j++
-			continue
-		}
-		if t.kind == .identifier {
-			if saw_as {
-				alias = txt
-				saw_as = false
-			} else {
-				parts << txt
-			}
-			j++
-			continue
-		}
-		break
-	}
-	// only record once per line - when this token is the first identifier on the line in group
 	prev := b.prev_non_comment(i) or { LexToken{} }
 	if prev.line == line {
-		// not the first ident on this line; skip
 		return
 	}
-	if parts.len == 0 {
-		return
+	mut j := i
+	for j < b.tokens.len && b.tokens[j].line == line {
+		tt := b.tokens[j]
+		if tt.kind == .comment {
+			j++
+			continue
+		}
+		ttxt := b.token_text(tt)
+		if tt.kind == .keyword && ttxt == 'import' {
+			j++
+			continue
+		}
+		if tt.kind == .punct && (ttxt == '(' || ttxt == ')' || ttxt == ',') {
+			j++
+			continue
+		}
+		// Module path: idents separated by dots, optional `as alias`.
+		mut parts := []string{}
+		mut alias := ''
+		mut saw_as := false
+		for j < b.tokens.len && b.tokens[j].line == line {
+			t := b.tokens[j]
+			if t.kind == .comment {
+				j++
+				continue
+			}
+			txt := b.token_text(t)
+			if t.kind == .punct && txt == '.' {
+				j++
+				continue
+			}
+			if t.kind == .keyword && txt == 'as' {
+				saw_as = true
+				j++
+				continue
+			}
+			if t.kind == .identifier {
+				if saw_as {
+					alias = txt
+					saw_as = false
+				} else {
+					parts << txt
+				}
+				j++
+				continue
+			}
+			break
+		}
+		if parts.len == 0 {
+			break
+		}
+		mod_path := parts.join('.')
+		mod_alias := if alias != '' { alias } else { parts[parts.len - 1] }
+		if j < b.tokens.len && b.tokens[j].line == line
+			&& b.tokens[j].kind == .punct && b.token_text(b.tokens[j]) == '{' {
+			names, renamed, after := b.import_names_from(j, line)
+			b.facts.imports[mod_alias] = ImportFact{
+				module_path: mod_path
+				names:       names
+				renamed:     renamed
+			}
+			j = after
+			continue
+		}
+		b.facts.imports[mod_alias] = ImportFact{ module_path: mod_path }
 	}
-	mod_path := parts.join('.')
-	mod_alias := if alias != '' { alias } else { parts[parts.len - 1] }
-	b.facts.imports[mod_alias] = ImportFact{ module_path: mod_path }
 }
