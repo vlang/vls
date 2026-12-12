@@ -472,16 +472,26 @@ fn build_app_resolve_ctx(mut app App, uri string, import_paths map[string]string
 	}
 	for alias, module_path in iter_paths {
 		dir := app.resolve_indexed_import_module_dir(module_path, work_dir)
+		// This alias's module exports by label, collected so a bare targeted name
+		// is confirmed against a real export (V rejects a targeted import that
+		// names a non-export at compile time) and typed from that export's class.
+		// It is populated in BOTH branches: a subdir module (`a/`) and a
+		// same-directory sibling file declaring `module a` (`imported.v`, no
+		// `a/` dir), so the shared targeted-import registration below runs for
+		// each path.
+		mut export_symbols := map[string]SemSymbol{}
 		if dir == '' {
 			// No module directory. V also accepts an import satisfied by a
 			// same-directory file whose name differs from its module name
 			// (`imported.v` declaring `module a`): there is no `a/` dir so
 			// `resolve_indexed_import_module_dir` resolves to ''. Fall back to
-			// the current document's directory and fold the member facts of the
-			// indexed sibling(s) whose module name matches `module_path`, exactly
-			// as the same-module sibling loop above does. The directory is first
-			// shallow-indexed so a fresh-session unindexed sibling (the owner's
-			// repro) is picked up by the real on-disk path; it is throttled by
+			// the current document's directory and fold the exports AND the
+			// member facts of the indexed sibling(s) whose module name matches
+			// `module_path`, exactly as the subdir path below does, so a targeted
+			// `import a { No, boo }` (qualified `a.boo`, bare `boo`/`No`)
+			// resolves to the real class. The directory is first shallow-indexed
+			// so a fresh-session unindexed sibling (the owner's repro) is picked
+			// up by the real on-disk path; it is throttled by
 			// `index_dir_needs_refresh` and never runs a compiler.
 			mut sibling_uris := app.indexed_uris_in_dir(work_dir)
 			if sibling_uris.len == 0 {
@@ -493,41 +503,46 @@ fn build_app_resolve_ctx(mut app App, uri string, import_paths map[string]string
 				if entry.module_name != module_path {
 					continue
 				}
-				fold_member_facts(mut ctx, &entry)
-			}
-			continue
-		}
-		// Ensure the imported module is shallowly indexed so its
-		// `member_mutability` facts are present even on a fresh session whose
-		// module has not been background-indexed yet. Guard on the in-memory
-		// index so the cache-fast path (already-indexed module) pays nothing:
-		// `ensure_dir_shallow_indexed` is throttled by `index_dir_needs_refresh`
-		// but still lists the dir, which we skip entirely when the module's
-		// dir is already in the index. It never runs a compiler and fingerprints
-		// unchanged files, so a first-request miss stays on the request thread.
-		// The dir scan is computed once and reused, so an already-indexed module
-		// costs exactly one `indexed_uris_in_dir` pass, the same as before.
-		mut dir_uris := app.indexed_uris_in_dir(dir)
-		if dir_uris.len == 0 {
-			app.ensure_dir_shallow_indexed(dir)
-			dir_uris = app.indexed_uris_in_dir(dir)
-		}
-		// This alias's module exports by label, collected so a bare targeted name
-		// is confirmed against a real export (V rejects a targeted import that
-		// names a non-export at compile time) and typed from that export's class.
-		mut export_symbols := map[string]SemSymbol{}
-		for indexed_uri in dir_uris {
-			entry := app.symbol_index[indexed_uri] or { continue }
-			for item in entry.public_module_completions {
-				if item.label != '' {
-					sym := module_completion_symbol(item)
-					ctx.import_symbols['${alias}.${item.label}'] = sym
-					if item.label !in export_symbols {
-						export_symbols[item.label] = sym
+				for item in entry.public_module_completions {
+					if item.label != '' {
+						sym := module_completion_symbol(item)
+						ctx.import_symbols['${alias}.${item.label}'] = sym
+						if item.label !in export_symbols {
+							export_symbols[item.label] = sym
+						}
 					}
 				}
+				fold_member_facts(mut ctx, &entry)
 			}
-			fold_member_facts(mut ctx, &entry)
+		} else {
+			// Ensure the imported module is shallowly indexed so its
+			// `member_mutability` facts are present even on a fresh session whose
+			// module has not been background-indexed yet. Guard on the in-memory
+			// index so the cache-fast path (already-indexed module) pays nothing:
+			// `ensure_dir_shallow_indexed` is throttled by `index_dir_needs_refresh`
+			// but still lists the dir, which we skip entirely when the module's
+			// dir is already in the index. It never runs a compiler and fingerprints
+			// unchanged files, so a first-request miss stays on the request thread.
+			// The dir scan is computed once and reused, so an already-indexed module
+			// costs exactly one `indexed_uris_in_dir` pass, the same as before.
+			mut dir_uris := app.indexed_uris_in_dir(dir)
+			if dir_uris.len == 0 {
+				app.ensure_dir_shallow_indexed(dir)
+				dir_uris = app.indexed_uris_in_dir(dir)
+			}
+			for indexed_uri in dir_uris {
+				entry := app.symbol_index[indexed_uri] or { continue }
+				for item in entry.public_module_completions {
+					if item.label != '' {
+						sym := module_completion_symbol(item)
+						ctx.import_symbols['${alias}.${item.label}'] = sym
+						if item.label !in export_symbols {
+							export_symbols[item.label] = sym
+						}
+					}
+				}
+				fold_member_facts(mut ctx, &entry)
+			}
 		}
 		// Targeted (symbol) import names: register each bare name (keyed WITHOUT
 		// the alias) so a bare use resolves. A rename `B as C` maps the bare

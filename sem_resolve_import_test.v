@@ -1610,3 +1610,104 @@ fn main() {
 	assert bq[0].type_idx == sem_tok_function, 'bare boo ref is a function, got ${bq[0].type_idx}'
 	assert bq[0].type_idx != sem_tok_variable, 'bare boo ref must not be a variable'
 }
+
+// ---------------------------------------------------------------------------
+// Plan 12: same-directory cross-module import export symbols. A `module main`
+// file imports a SAME-DIRECTORY sibling declaring a different module name
+// (`imported.v` declares `module a`, no `a/` subdir). On the buggy branch the
+// `dir == ''` fallback in `build_app_resolve_ctx` never populated
+// `ctx.import_symbols` / `export_symbols`, so an exported `boo` stayed the
+// heuristic `variable`/`type` and a targeted `import a { No, boo }` never
+// promoted it. The fix folds the sibling's exports exactly as a subdir module
+// would; this test locks the resulting classifications.
+// ---------------------------------------------------------------------------
+
+// sem_p12_samedir_imported mirrors the owner's `imported.v`: a same-directory
+// sibling declaring `module a` (no `a/` subdir). It exports a function, two
+// structs and the `No` type the importer targets.
+const sem_p12_samedir_imported = 'module a
+
+struct Inner {
+pub mut:
+	field int
+}
+
+pub struct Struct {
+pub:
+	value int
+}
+
+pub struct No {
+pub:
+	value int
+}
+
+pub fn boo() int {
+	return 1
+}
+'
+
+// sem_p12_samedir_resolve writes `imported.v` (module a) as a SAME-DIRECTORY
+// sibling of `main.v` (module main, no `a/` subdir), indexes the sibling and
+// resolves `main_src` with the app-aware phase-4 resolver, returning the tokens
+// and the temp root for cleanup.
+fn sem_p12_samedir_resolve(main_src string) ([]SemToken, string) {
+	dir := sem_tok_p4_dir_for('p12same')
+	os.mkdir_all(dir) or { panic('mkdir p12same: ${err}') }
+	os.write_file(os.join_path(dir, 'v.mod'), "Module { name: 'semtok_p12_same' }\n") or {
+		panic('write v.mod: ${err}')
+	}
+	os.write_file(os.join_path(dir, 'imported.v'), sem_p12_samedir_imported) or {
+		panic('write imported.v: ${err}')
+	}
+	main_uri := path_to_uri(os.join_path(dir, 'main.v'))
+	mut app := &App{
+		text:       ''
+		open_files: map[string]string{}
+	}
+	app.symbol_index[path_to_uri(os.join_path(dir, 'imported.v'))] = build_index_entry(sem_p12_samedir_imported, app.position_encoding, sem_p12_samedir_imported.hash())
+	s := stage12_for(main_src)
+	return resolve_local(mut app, main_uri, main_src, 'full', &s), dir
+}
+
+// The same-directory sibling (`imported.v` module a, no `a/` subdir) supplies
+// the imported exports, so `boo` reads `sem_tok_function` on the import line,
+// as an uncalled `a.boo` and as a bare `boo`, and `No` stays a `type` as a
+// targeted import and a param type.
+fn test_same_dir_import_exports_resolve() {
+	src := 'module main
+
+import a { No, boo }
+
+fn foo(x No) int {
+	func := a.boo
+	func2 := boo
+	_ = func
+	_ = func2
+	return 1
+}
+'
+	tokens, dir := sem_p12_samedir_resolve(src)
+	defer {
+		os.rmdir_all(dir) or {}
+	}
+	// `boo` on the import line (line 2) is a function.
+	imp := sem_tok_p4_word_at(tokens, src, 2, 'boo')
+	assert imp.len == 1, 'import-line boo token, got ${imp.len}: ${tokens}'
+	assert imp[0].type_idx == sem_tok_function, 'import-line boo is a function, got ${imp[0].type_idx}'
+	// `a.boo` on line 5, uncalled, is a function.
+	aq := sem_tok_p4_word_at(tokens, src, 5, 'boo')
+	assert aq.len == 1, 'one same-dir a.boo ref on line 5, got ${aq.len}'
+	assert aq[0].type_idx == sem_tok_function, 'same-dir a.boo is a function, got ${aq[0].type_idx}'
+	// bare `boo` on line 6, uncalled, is a function.
+	bq := sem_tok_p4_word_at(tokens, src, 6, 'boo')
+	assert bq.len == 1, 'one same-dir bare boo ref on line 6, got ${bq.len}'
+	assert bq[0].type_idx == sem_tok_function, 'same-dir bare boo is a function, got ${bq[0].type_idx}'
+	// `No` on the import line (line 2) and as a param type (line 4) stay a type.
+	no_imp := sem_tok_p4_word_at(tokens, src, 2, 'No')
+	assert no_imp.len == 1, 'import-line No token, got ${no_imp.len}'
+	assert no_imp[0].type_idx == sem_tok_type, 'import-line No is a type, got ${no_imp[0].type_idx}'
+	no_param := sem_tok_p4_word_at(tokens, src, 4, 'No')
+	assert no_param.len == 1, 'param No token, got ${no_param.len}'
+	assert no_param[0].type_idx == sem_tok_type, 'param No stays a type, got ${no_param[0].type_idx}'
+}
