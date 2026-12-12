@@ -1082,3 +1082,66 @@ fn main() {
 	assert nr[0].type_idx == sem_tok_variable, 'non-export targeted name stays a variable'
 	assert nr[0].mod_bits & sem_mod_constant == 0, 'non-export targeted name has no constant modifier'
 }
+
+// ---------------------------------------------------------------------------
+// Plan 8: module-qualified names used WITHOUT a call paren re-confirmed through
+// the app-aware (phase-4) resolver. The classifier now provisionally emits
+// `sem_tok_type` for a no-paren alias-qualified name; phase-4 `resolve_qualified`
+// must still demote an uncalled function to `function` and re-apply the const /
+// global modifiers, so a classify-only improvement never regresses the resolved
+// output. The fixture reuses the indexed `geom` module (make fn, magic const,
+// counter global, Point/Rect structs) from `sem_tok_p4_new`.
+// ---------------------------------------------------------------------------
+
+// sem_tok_p4_uncalled_main names a function, const and global through the `as g`
+// alias WITHOUT calling any of them.
+const sem_tok_p4_uncalled_main = 'module main
+
+import geom as g
+
+fn main() {
+	f := g.make
+	c := g.magic
+	g.counter++
+	_ = f
+	_ = c
+}
+'
+
+fn test_semantic_tokens_p4_uncalled_qualified_names_resolved() {
+	root := sem_tok_p4_dir_for('uncalled')
+	f := sem_tok_p4_new(root)
+	defer {
+		os.rmdir_all(root) or {}
+	}
+	content := sem_tok_p4_uncalled_main
+	tokens := sem_test_p4_app(mut f.app, f.main_uri, content, 'full')
+	mut by_word := map[string][]SemToken{}
+	for t in tokens {
+		w := sem_tok_p4_word(t, content)
+		if w != '' {
+			by_word[w] << t
+		}
+	}
+	// An uncalled module-qualified FUNCTION (`f := g.make`) resolves to a
+	// function, not to the provisional type and never to a field.
+	make_toks := by_word['make']
+	assert make_toks.len >= 1, 'uncalled g.make token present, got ${make_toks.len}'
+	assert make_toks[0].type_idx == sem_tok_function, 'uncalled g.make is a function, got ${make_toks[0].type_idx}'
+	assert make_toks[0].type_idx != sem_tok_field, 'uncalled g.make must not be a field'
+	// An uncalled module-qualified CONST (`c := g.magic`) is a variable with the
+	// constant modifier (never a field).
+	magic_toks := by_word['magic']
+	assert magic_toks.len >= 1, 'uncalled g.magic token present, got ${magic_toks.len}'
+	m := magic_toks[0]
+	assert m.mod_bits & sem_mod_constant != 0, 'uncalled g.magic carries constant'
+	assert m.type_idx == sem_tok_variable, 'uncalled g.magic is a variable'
+	assert m.type_idx != sem_tok_field, 'uncalled g.magic must not be a field'
+	// An uncalled module-qualified GLOBAL (`g.counter++`) is a mutable variable.
+	counter_toks := by_word['counter']
+	assert counter_toks.len >= 1, 'uncalled g.counter token present, got ${counter_toks.len}'
+	c := counter_toks[0]
+	assert c.mod_bits & sem_mod_mutable != 0, 'uncalled g.counter is mutable'
+	assert c.type_idx == sem_tok_variable, 'uncalled g.counter is a variable'
+	assert c.type_idx != sem_tok_field, 'uncalled g.counter must not be a field'
+}
