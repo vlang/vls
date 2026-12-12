@@ -347,6 +347,13 @@ mut:
 	// by "Type.name", so a receiver's method call resolves without the index's
 	// disk-walking member lookup.
 	type_methods map[string]bool
+	// targeted_alias maps a renamed targeted-import bare name to the module's
+	// real export name (`Widget as W` -> `W` -> `Widget`). A member access on a
+	// value bound to the alias (`w := W{}` then `w.count`) types the receiver as
+	// the alias `W`, but the member-mutability and method facts are keyed by the
+	// real export `Widget`. resolve_member_app falls back through this map so
+	// the mutable modifier and method calls still resolve for a renamed import.
+	targeted_alias map[string]string
 }
 
 // module_completion_symbol maps an indexed public-completion item's kind to a
@@ -509,6 +516,15 @@ fn build_app_resolve_ctx(mut app App, uri string, import_paths map[string]string
 				}
 				if sym := export_symbols[export] {
 					ctx.import_symbols[name] = sym
+					// A renamed targeted import binds the local bare `name` to
+					// the module's real export `export`. Members of the alias are
+					// keyed by the real export name in the mutability/method
+					// facts, so record the alias -> export projection for
+					// `resolve_member_app` to fall back to when the receiver's
+					// type is the alias and the alias is not a member key.
+					if fact.renamed[name] != '' {
+						ctx.targeted_alias[name] = export
+					}
 				}
 			}
 		}
@@ -603,6 +619,27 @@ fn (mut r SemResolver) resolve_member_app(ctx &AppResolveCtx, owner string, name
 	if ctx.type_methods['${base}.${name}'] {
 		return SemSymbol{
 			class: .method
+		}
+	}
+	// The receiver type can be a renamed targeted-import alias (`Widget as W`),
+	// which is not a member-mutability or method key (a modern value bound to it
+	// types the receiver as `W`, while the facts are keyed by the real `Widget`).
+	// Fall back through the alias -> real-name projection so a field's mutable
+	// modifier and a method call still resolve for the renamed import.
+	if real := ctx.targeted_alias[base] {
+		if real != '' {
+			fkey := '${real}.${name}'
+			if fkey in ctx.member_mutability {
+				return SemSymbol{
+					class:   .field
+					mutable: ctx.member_mutability[fkey]
+				}
+			}
+			if ctx.type_methods['${real}.${name}'] {
+				return SemSymbol{
+					class: .method
+				}
+			}
 		}
 	}
 	return none

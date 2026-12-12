@@ -828,6 +828,8 @@ const sem_targeted_util = 'module util
 pub struct Widget {
 pub:
 	val int
+pub mut:
+	count int
 }
 
 pub fn (w Widget) area() int {
@@ -839,6 +841,10 @@ pub fn greet(name string) string {
 }
 
 pub const MaxItems = 10
+
+__global (
+	pub counters int
+)
 '
 
 // Targeted TYPE: `import util { Widget }` then `w := Widget{}`. The bare `Widget`
@@ -947,6 +953,153 @@ fn main() {
 	w_toks := sem_tok_p4_word_at(tokens, content, 5, 'W')
 	assert w_toks.len == 1, 'W{} use on line 5, got ${w_toks.len}'
 	assert w_toks[0].type_idx == sem_tok_type, 'renamed targeted W use is a type'
+}
+
+// Targeted TYPE with a mut assignment regression: `import util { Widget }` then
+// `w := Widget{count: 1}`, `w.count = 5`. The plain (unrenamed) targeted import
+// must keep carrying `sem_mod_mutable` on the mutable field access it already
+// resolved (Issue 1 sanity that Fix B does not disturb the working plain path).
+fn test_targeted_import_type_mutable_regression() {
+	root := sem_targeted_dir('typemut')
+	mut f := sem_targeted_index(root, {
+		'util': sem_targeted_util
+	}, "Module { name: 'starget_typemut' }\n")
+	defer {
+		os.rmdir_all(root) or {}
+	}
+	content := 'module main
+
+import util { Widget }
+
+fn main() {
+	w := Widget{ count: 1 }
+	w.count = 5
+}
+'
+	tokens := sem_targeted_resolve(mut f, content)
+	lines := content.split_into_lines()
+	// `Widget{}` use on line 5 is a type.
+	wd := sem_tok_p4_word_at(tokens, content, 5, 'Widget')
+	assert wd.len == 1 && wd[0].type_idx == sem_tok_type, 'targeted Widget use is a type'
+	// `count` on the assignment line 6 is a mutable field (plain path kept m4).
+	cnt := sem_tok_p4_word_at(tokens, content, 6, 'count')
+	assert cnt.len == 1, 'count assignment token on line 6, got ${cnt.len}'
+	assert cnt[0].type_idx == sem_tok_field, 'plain targeted count is a field'
+	assert cnt[0].mod_bits & sem_mod_mutable != 0, 'plain targeted mutable count carries sem_mod_mutable'
+}
+
+// Renamed targeted TYPE with a mutable field access: `import util { Widget as W }`,
+// then `w := W{count: 1}`, `w.count = 5`. This is the exact Issue 2 case: `w` is
+// typed `W`, whose member facts live under the real `Widget.count`, so the
+// mutable modifier was dropped. Fix B maps `W` -> `Widget` and restores it.
+fn test_targeted_import_renamed_mutable() {
+	root := sem_targeted_dir('renamedmut')
+	mut f := sem_targeted_index(root, {
+		'util': sem_targeted_util
+	}, "Module { name: 'starget_renamedmut' }\n")
+	defer {
+		os.rmdir_all(root) or {}
+	}
+	content := 'module main
+
+import util { Widget as W }
+
+fn main() {
+	w := W{ count: 1 }
+	w.count = 5
+}
+'
+	tokens := sem_targeted_resolve(mut f, content)
+	lines := content.split_into_lines()
+	// `W{}` use on line 5 is a type.
+	wt := sem_tok_p4_word_at(tokens, content, 5, 'W')
+	assert wt.len == 1 && wt[0].type_idx == sem_tok_type, 'renamed targeted W use is a type'
+	// `count` on the assignment line 6 is a MUTABLE field (Issue 2 regression).
+	cnt := sem_tok_p4_word_at(tokens, content, 6, 'count')
+	assert cnt.len == 1, 'renamed count assignment token on line 6, got ${cnt.len}'
+	assert cnt[0].type_idx == sem_tok_field, 'renamed targeted mutable count is a field'
+	assert cnt[0].mod_bits & sem_mod_mutable != 0, 'renamed targeted mutable count carries sem_mod_mutable'
+}
+
+// Plan 9 broadening: NON-TYPE targeted-import kinds resolve to the right class
+// and modifiers. `import util { greet, MaxItems, counters }` (counters a `pub
+// __global`) must resolve `greet(...)` to a function, the bare `MaxItems` to a
+// constant variable, and the `counters` global to a mutable variable. This
+// proves Fix A's "fall through to provisional heuristic" generalizes past types.
+fn test_targeted_import_nontype_kinds() {
+	root := sem_targeted_dir('nontype')
+	mut f := sem_targeted_index(root, {
+		'util': sem_targeted_util
+	}, "Module { name: 'starget_nontype' }\n")
+	defer {
+		os.rmdir_all(root) or {}
+	}
+	content := 'module main
+
+import util { greet, MaxItems, counters }
+
+fn main() {
+	g := greet("hi")
+	m := MaxItems
+	counters++
+	_ = g
+	_ = m
+}
+'
+	tokens := sem_targeted_resolve(mut f, content)
+	lines := content.split_into_lines()
+	// `greet("hi")` call on line 5 is a function.
+	gr := sem_tok_p4_word_at(tokens, content, 5, 'greet')
+	assert gr.len == 1 && gr[0].type_idx == sem_tok_function, 'targeted greet() is a function, got ${gr[0].type_idx}'
+	// Bare `MaxItems` on line 6 is a constant variable.
+	mi := sem_tok_p4_word_at(tokens, content, 6, 'MaxItems')
+	assert mi.len == 1 && mi[0].type_idx == sem_tok_variable, 'targeted const MaxItems is a variable, got ${mi[0].type_idx}'
+	assert mi[0].mod_bits & sem_mod_constant != 0, 'targeted const MaxItems carries the constant modifier'
+	// `counters` (pub __global) on line 7 is a mutable variable.
+	ct := sem_tok_p4_word_at(tokens, content, 7, 'counters')
+	assert ct.len == 1 && ct[0].type_idx == sem_tok_variable, 'targeted global counters is a variable, got ${ct[0].type_idx}'
+	assert ct[0].mod_bits & sem_mod_mutable != 0, 'targeted global counters carries the mutable modifier'
+}
+
+// Plan 9 broadening, renamed: `import util { greet as say, MaxItems as Mi,
+// counters as Cnt }` — every renamed non-type use resolves to its class with
+// the const/mutable modifiers, never to a spurious `type`. This proves Fix B's
+// alias -> real-name projection and Fix A's provisional kinds generalize to a
+// renamed function / const / global.
+fn test_targeted_import_renamed_nontype_kinds() {
+	root := sem_targeted_dir('renamednontype')
+	mut f := sem_targeted_index(root, {
+		'util': sem_targeted_util
+	}, "Module { name: 'starget_renamednontype' }\n")
+	defer {
+		os.rmdir_all(root) or {}
+	}
+	content := 'module main
+
+import util { greet as say, MaxItems as Mi, counters as Cnt }
+
+fn main() {
+	g := say("hi")
+	m := Mi
+	Cnt++
+	_ = g
+	_ = m
+}
+'
+	tokens := sem_targeted_resolve(mut f, content)
+	lines := content.split_into_lines()
+	// `say("hi")` call on line 5 is a function.
+	sy := sem_tok_p4_word_at(tokens, content, 5, 'say')
+	assert sy.len == 1 && sy[0].type_idx == sem_tok_function, 'renamed targeted say() is a function, got ${sy[0].type_idx}'
+	// Bare `Mi` on line 6 is a constant variable (never a type).
+	mi := sem_tok_p4_word_at(tokens, content, 6, 'Mi')
+	assert mi.len == 1 && mi[0].type_idx == sem_tok_variable, 'renamed targeted const Mi is a variable, got ${mi[0].type_idx}'
+	assert mi[0].mod_bits & sem_mod_constant != 0, 'renamed targeted const Mi carries the constant modifier'
+	assert mi[0].mod_bits & sem_mod_mutable == 0, 'renamed targeted const Mi is not mutable'
+	// `Cnt` (pub __global) on line 7 is a mutable variable.
+	ct := sem_tok_p4_word_at(tokens, content, 7, 'Cnt')
+	assert ct.len == 1 && ct[0].type_idx == sem_tok_variable, 'renamed targeted global Cnt is a variable, got ${ct[0].type_idx}'
+	assert ct[0].mod_bits & sem_mod_mutable != 0, 'renamed targeted global Cnt carries the mutable modifier'
 }
 
 // Group form: two modules each with a targeted import, inline on a single line.

@@ -412,9 +412,21 @@ fn call_paren_follows(line string, word_end int) bool {
 	return i < line.len && line[i] == `(`
 }
 
+// targeted_import_item reports whether `start` (on an import statement) is the
+// name of an imported symbol inside a `{ ... }` targeted-import group, rather
+// than the module alias that precedes the group. A `{` in `line[..start]` means
+// the word is inside the braces, so it is the real imported item (or its
+// rename) and must keep its own class instead of the blanket `namespace` the
+// module alias gets. The module alias appears before the `{`, so its prefix
+// still contains no `{` and stays `namespace`.
+fn targeted_import_item(line string, start int) bool {
+	return line[..start].contains('{')
+}
+
 fn classify_v_identifier_at(line string, start int, end int, word string, import_aliases map[string]bool) int {
 	prefix := line[..start].trim_space()
-	if prefix == 'module' || prefix == 'import' || prefix.starts_with('import ') {
+	if prefix == 'module' || prefix == 'import'
+		|| (prefix.starts_with('import ') && !targeted_import_item(line, start)) {
 		return sem_tok_namespace
 	}
 	if word in import_aliases {
