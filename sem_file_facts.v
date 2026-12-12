@@ -283,10 +283,12 @@ mut:
 	anon_type_decl_brace   int = -1
 	anon_outer_mut_section bool // struct_mut_section saved on entering the anon body
 	// anon_synth is the deterministic, position-derived synthetic type name of
-	// the active anonymous inline struct/union body (`@anon:<line>:<col>`, taken
-	// from the body-opening `struct`/`union` keyword). It gives the nameless
-	// body an identity the facts table and the resolver can hold its members
-	// under, so a member USE like `o.x.a` resolves `a` as a field.
+	// the active anonymous inline struct/union body (`@anon:<module>:<line>:<col>`,
+	// taken from the body-opening `struct`/`union` keyword and qualified by the
+	// owning module so a same-position body in another file does not collide). It
+	// gives the nameless body an identity the facts table and the resolver can
+	// hold its members under, so a member USE like `o.x.a` resolves `a` as a
+	// field — including from another file of the same module.
 	anon_synth           string
 	anon_owner_type_name string        // the enclosing NAMED type (`Outer`)
 	anon_owner_field     string        // the field whose type is this anon body (`x`)

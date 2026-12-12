@@ -20,8 +20,8 @@ const v_builtins = ['copy', 'eprintln', 'eprint', 'error', 'error_with_code', 'e
 // v_builtin_types are the types V builds in: `i128` and `u128` since V's #28877,
 // and no `byte` since #29141.
 const v_builtin_types = ['any', 'array', 'bool', 'byteptr', 'chan', 'char', 'charptr', 'f32', 'f64',
-	'i8', 'i16', 'i32', 'i64', 'i128', 'int', 'uint', 'isize', 'IError', 'map', 'rune', 'string', 'thread',
-	'u8', 'u16', 'u32', 'u64', 'u128', 'usize', 'void', 'voidptr']!
+	'i8', 'i16', 'i32', 'i64', 'i128', 'int', 'uint', 'isize', 'IError', 'map', 'rune', 'string',
+	'thread', 'u8', 'u16', 'u32', 'u64', 'u128', 'usize', 'void', 'voidptr']!
 
 const completion_item_budget = 200
 
@@ -3955,6 +3955,15 @@ fn (mut app App) indexed_struct_field_completions_visited(uri string, content st
 					if detail.label !in seen_items {
 						items << detail
 						seen_items[detail.label] = true
+					}
+					// A field whose declared type is an anonymous inline
+					// struct/union body has no indexed top-level type; attribute
+					// its type to the body's module-qualified synthetic name so a
+					// USE in another file types `owner.field` back to the body.
+					if synth := entry.anon_field_types['${type_name}.${field.name}'] {
+						field_types[detail.label] = synth
+						field_declared_types[detail.label] = synth
+						continue
 					}
 					field_source_type := struct_field_source_type(code_lines[field.range.start.line], field.name)
 					field_type := canonical_field_receiver_type(receiver_type, field_source_type,
