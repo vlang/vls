@@ -541,3 +541,215 @@ fn test_semantic_tokens_import_unindexed_plain_field_no_mutable() {
 	assert t.type_idx == sem_tok_field, 'imported Struct.plain is a property on a fresh index'
 	assert t.mod_bits & sem_mod_mutable == 0, 'plain pub Struct.plain carries no mutable on a fresh index'
 }
+
+// ---------------------------------------------------------------------------
+// Cross-file anonymous inline struct/union member USE resolution (Plan 6).
+// ---------------------------------------------------------------------------
+//
+// The fixtures below resolve a USE like `o.x.a` where the anon body owner
+// (`Outer`) and the USE live in DIFFERENT files of the same module, or in an
+// imported module. Both files are indexed with build_index_entry (the same call
+// the server's indexer makes), so anon members fold into the index under their
+// module-qualified `@anon:<module>:<line>:<col>` name and the resolver answers
+// them cross-file with no IO or compiler.
+
+const sem_xanon_modules_mod_v3 = 'module v3
+
+pub struct GeoBox {
+pub mut:
+	inner struct {
+		q int
+	}
+}
+'
+
+const sem_xanon_dot_com = 'module main
+
+import v3
+
+fn use(g v3.GeoBox) int {
+	return g.inner.q
+}
+'
+
+fn sem_xanon_same_module_owner() string {
+	// A multi-line anonymous body keeps `mut:` on its own line at the anon
+	// body's inner depth, so both the per-file facts builder and the index's
+	// member-mutability scan mark `m` mutable the same way.
+	return 'module main
+
+struct Outer {
+	x struct {
+		a int
+		mut:
+		m int
+	}
+}
+'
+}
+
+fn sem_xanon_same_module_use() string {
+	return 'module main
+
+fn use(o Outer) int {
+	return o.x.a + o.x.m
+}
+'
+}
+
+// sem_xanon_dir_for returns a per-test temp directory for a `module main` /
+// `module v3` project.
+fn sem_xanon_dir_for(label string) string {
+	return os.join_path(os.temp_dir(), 'vls_xanon_${os.getpid()}_${label}')
+}
+
+// sem_xanon_same_module resolves `use_content` (module main) against the indexed
+// sibling `owner_content` (also module main, same directory) and returns the
+// tokens. Both files are written to disk (so the request-path sibling/active
+// scans see them) and pre-indexed into the in-memory index exactly as the server
+// does.
+fn sem_xanon_same_module(owner_content string, use_content string) ([]SemToken, string) {
+	root := sem_xanon_dir_for('same')
+	os.mkdir_all(root) or { panic('mkdir: ${err}') }
+	os.write_file(os.join_path(root, 'owner.v'), owner_content) or { panic('write owner.v: ${err}') }
+	use_uri := path_to_uri(os.join_path(root, 'use.v'))
+	os.write_file(os.join_path(root, 'use.v'), use_content) or { panic('write use.v: ${err}') }
+	mut app := &App{}
+	app.symbol_index[path_to_uri(os.join_path(root, 'owner.v'))] = build_index_entry(owner_content,
+		app.position_encoding, owner_content.hash())
+	s := stage12_for(use_content)
+	return resolve_local(mut app, use_uri, use_content, 'full', &s), root
+}
+
+// A USE of an anon body's member in a SAME-MODULE sibling file resolves: `o.x.a`
+// is `field` and `o.x.m` (declared under `mut:`) carries `sem_mod_mutable`, both
+// from the sibling file's indexed anon-body members, not the using file's own
+// facts.
+fn test_cross_file_same_module_anon_member_use_resolves() {
+	owner := sem_xanon_same_module_owner()
+	use := sem_xanon_same_module_use()
+	tokens, root := sem_xanon_same_module(owner, use)
+	defer {
+		os.rmdir_all(root) or {}
+	}
+	lines := use.split_into_lines()
+	// `return o.x.a + o.x.m` is line 3 (0-based).
+	res_line := 3
+	mut a_toks := []SemToken{}
+	mut m_toks := []SemToken{}
+	for t in tokens {
+		if t.line != res_line {
+			continue
+		}
+		w := sem_tok_p4_word(t, use)
+		if w == 'a' {
+			a_toks << t
+		} else if w == 'm' {
+			m_toks << t
+		}
+	}
+	assert lines.len == 5, 'use.v line count, got ${lines.len}'
+	assert a_toks.len == 1, 'one o.x.a use, got ${a_toks.len}: ${tokens}'
+	assert m_toks.len == 1, 'one o.x.m use, got ${m_toks.len}: ${tokens}'
+	assert a_toks[0].type_idx == sem_tok_field, 'o.x.a is field'
+	assert a_toks[0].mod_bits & sem_mod_declaration == 0, 'o.x.a use is not a declaration'
+	assert m_toks[0].type_idx == sem_tok_field, 'o.x.m is field'
+	assert m_toks[0].mod_bits & sem_mod_mutable != 0, 'o.x.m carries sem_mod_mutable'
+	assert m_toks[0].mod_bits & sem_mod_declaration == 0, 'o.x.m use is not a declaration'
+}
+
+// An anonymous UNION body member resolves cross-module (owner in an imported
+// module, USE in the importer): `g.inner.q` is `field` via the qualified
+// `@anon:v3:...` name.
+fn test_cross_file_imported_module_anon_union_use_resolves() {
+	root := sem_xanon_dir_for('imported-union')
+	defer {
+		os.rmdir_all(root) or {}
+	}
+	os.mkdir_all(root) or { panic('mkdir root: ${err}') }
+	os.write_file(os.join_path(root, 'v.mod'), "Module { name: 'semtok_xanon' }\n") or {
+		panic('write v.mod: ${err}')
+	}
+	mod_dir := os.join_path(root, 'v3')
+	os.mkdir_all(mod_dir) or { panic('mkdir v3: ${err}') }
+	mod_uri := path_to_uri(os.join_path(mod_dir, 'v3.v'))
+	os.write_file(os.join_path(mod_dir, 'v3.v'), sem_xanon_modules_mod_v3) or { panic('write v3.v: ${err}') }
+	main_uri := path_to_uri(os.join_path(root, 'main.v'))
+	os.write_file(os.join_path(root, 'main.v'), sem_xanon_dot_com) or { panic('write main.v: ${err}') }
+	mut app := &App{}
+	app.symbol_index[mod_uri] = build_index_entry(sem_xanon_modules_mod_v3, app.position_encoding,
+		sem_xanon_modules_mod_v3.hash())
+	content := sem_xanon_dot_com
+	s := stage12_for(content)
+	tokens := resolve_local(mut app, main_uri, content, 'full', &s)
+	q_line := 5 // `return g.inner.q`
+	mut q_toks := []SemToken{}
+	for t in tokens {
+		if t.line == q_line && sem_tok_p4_word(t, content) == 'q' {
+			q_toks << t
+		}
+	}
+	assert q_toks.len == 1, 'imported anon union q use, got ${q_toks.len}: ${tokens}'
+	assert q_toks[0].type_idx == sem_tok_field, 'imported anon union q is field'
+}
+
+// No-collision regression: two files whose anon body sits at the SAME
+// `<line>:<col>` but in DIFFERENT modules must index under different qualified
+// synthetic names, so a member in one file's body does not satisfy a lookup in
+// the other's. Without the module qualifier both would be `@anon:<line>:<col>`
+// and collide.
+fn test_cross_file_anon_same_position_no_collision() {
+	f_a := 'module alpha
+
+struct Owner { x struct { onlyInAlpha int } }
+'
+	f_b := 'module main
+
+struct Owner { x struct { onlyInMain int } }
+'
+	// Both anon `struct` keywords sit on line 1 at the SAME byte column
+	// (`x struct {`), yet the two files disambiguate by module.
+	mut app_a := &App{}
+	entry_a := build_index_entry(f_a, app_a.position_encoding, f_a.hash())
+	mut app_b := &App{}
+	entry_b := build_index_entry(f_b, app_b.position_encoding, f_b.hash())
+	mut alpha_key := ''
+	for k, _ in entry_a.member_mutability {
+		if k.contains('onlyInAlpha') {
+			alpha_key = k
+		}
+	}
+	mut main_key := ''
+	for k, _ in entry_b.member_mutability {
+		if k.contains('onlyInMain') {
+			main_key = k
+		}
+	}
+	assert alpha_key.starts_with('@anon:alpha:'), 'alpha key is module-qualified: ${alpha_key}'
+	assert main_key.starts_with('@anon:main:'), 'main key is module-qualified: ${main_key}'
+	assert alpha_key != main_key, 'same-position anon bodies collide: ${alpha_key} == ${main_key}'
+	// The two bodies really are at the same line:col; only the module differs.
+	assert alpha_key.all_after('@anon:') != main_key.all_after('@anon:')
+	// The base (dropping `.field`) has no `.`: it survives member_receiver_base.
+	assert !alpha_key.all_before_last('.').contains('.'), 'qualified base carries no dot'
+}
+
+// NegAssertion lock-in: the module-qualified synthetic name still contains the
+// `@anon` marker, so the existing client-visible leak guard (no token text
+// contains `@anon`) keeps holding for a cross-file same-module resolve.
+fn test_cross_file_anon_blocked_from_tokens() {
+	owner := sem_xanon_same_module_owner()
+	use := sem_xanon_same_module_use()
+	tokens, root := sem_xanon_same_module(owner, use)
+	defer {
+		os.rmdir_all(root) or {}
+	}
+	for t in tokens {
+		lines := use.split_into_lines()
+		if t.line < 0 || t.line >= lines.len {
+			continue
+		}
+		word := lines[t.line][t.start..t.start + t.length]
+		assert !word.contains('@anon'), 'synthetic name leaked to a client-visible token: "${word}"'
+	}
+}

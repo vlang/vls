@@ -29,10 +29,18 @@ struct IndexEntry {
 	has_conditional_public_completions bool
 	conditional_lines                  []CompileTimeCondition // declarations guarded by $if/$else or @[if]
 	// member_mutability records which struct fields are declared under a `mut:`
-	// / `pub mut:` section, keyed by "Type.field". It is in-memory only (never
-	// serialized) and lets the semantics resolver apply the mutable modifier to
-	// a field access without re-scanning the declaring source on each request.
+	// / `pub mut:` section, keyed by "Type.field". It also includes the fields of
+	// anonymous inline struct/union bodies under their module-qualified synthetic
+	// type ("@anon:<module>:<line>:<col>.field"), so a cross-file USE resolves an
+	// anon body's members through the same index. It is in-memory only (never
+	// serialized) and lets the semantics resolver apply the mutable modifier to a
+	// field access without re-scanning the declaring source on each request.
 	member_mutability map[string]bool
+	// anon_field_types maps "Owner.field" -> the module-qualified synthetic type
+	// of an anonymous inline `struct { ... }`/`union { ... }` body, so a USE in
+	// another file can type `owner.field` back to the body and resolve its
+	// members cross-file. In-memory only (never serialized).
+	anon_field_types map[string]string
 }
 
 fn (entry IndexEntry) condition_at(line int) CompileTimeCondition {
@@ -68,6 +76,16 @@ fn build_index_entry(content string, enc PositionEncoding, fingerprint int) Inde
 			}
 		}
 	}
+	mut member_mutability := build_member_mutability(lines, doc_syms)
+	// Anonymous inline struct/union body members are not top-level struct
+	// fields, so the doc-symbol scan above misses them. Fold the facts-derived
+	// anon view (qualified synthetic names + their mut status) into the same
+	// map, so a cross-file USE of an anon member resolves exactly like a named
+	// struct field's.
+	anon := anon_index_extract(content, lines)
+	for k, v in anon.member_mut {
+		member_mutability[k] = v
+	}
 	return IndexEntry{
 		fingerprint:                        fingerprint
 		module_name:                        indexed_module_name(content)
@@ -78,7 +96,8 @@ fn build_index_entry(content string, enc PositionEncoding, fingerprint int) Inde
 		has_conditional_module_completions: module_completion_index.has_conditional
 		has_conditional_public_completions: public_module_completion_index.has_conditional
 		conditional_lines:                  conditional_lines
-		member_mutability:                  build_member_mutability(lines, doc_syms)
+		member_mutability:                  member_mutability
+		anon_field_types:                   anon.field_type
 	}
 }
 
@@ -116,6 +135,52 @@ fn build_member_mutability(lines []string, doc_syms []DocumentSymbol) map[string
 		}
 	}
 	return out
+}
+
+// AnonIndexData carries the cross-file view of anonymous inline struct/union
+// bodies: the mutability of each body's inner members and the mapping from an
+// anon-typed struct field ("Owner.field") to the body's synthetic type name. It
+// is derived from the same facts builder the per-file resolver runs, so the
+// synthetic name, member set and mut status agree exactly with what a same-file
+// USE reads; a USING file therefore resolves those members through the index
+// with the same key. Stored in memory on the IndexEntry, never serialized.
+struct AnonIndexData {
+mut:
+	member_mut map[string]bool   // "<@anon:module:line:col>.<field>" -> mutable
+	field_type map[string]string // "Owner.field" -> "<@anon:module:line:col>"
+}
+
+// anon_index_extract folds the anonymous inline struct/union bodies in `content`
+// into the cross-file index view. It reuses build_file_facts (the same pass the
+// resolver runs for a file's own declarations), so the synthetic name, members
+// and mut status are exactly what a same-file USE would see. It runs at
+// index-build time only, never on the resolve/request path.
+fn anon_index_extract(content string, lines []string) AnonIndexData {
+	mut data := AnonIndexData{
+		member_mut: map[string]bool{}
+		field_type: map[string]string{}
+	}
+	lexed, _ := lex_v_source(content)
+	facts := build_file_facts(lines, lexed)
+	for ty in facts.types {
+		if !ty.name.starts_with('@anon:') {
+			continue
+		}
+		for m in ty.members {
+			data.member_mut['${ty.name}.${m.name}'] = m.mutable
+		}
+	}
+	for ty in facts.types {
+		if ty.name.starts_with('@anon:') {
+			continue
+		}
+		for mb in ty.members {
+			if mb.typ.starts_with('@anon:') {
+				data.field_type['${ty.name}.${mb.name}'] = mb.typ
+			}
+		}
+	}
+	return data
 }
 
 // A file without a module declaration belongs to main.
