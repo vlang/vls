@@ -85,9 +85,18 @@ mut:
 }
 
 struct ImportFact {
+	// module_path is the imported module's full path (e.g. `net.http`).
 	module_path string
 mut:
+	// names are the bare (local) names a targeted import pulls in, e.g.
+	// `import a { Widget as W }` yields `['W']`. A non-targeted import has an
+	// empty list.
 	names []string
+	// renamed maps a targeted bare name (the local `C` of `B as C`) to the
+	// module's exported label `B`, so the resolver types the bare name from the
+	// real export even though the source name differs. Empty when nothing is
+	// renamed.
+	renamed map[string]string
 }
 
 struct FileFacts {

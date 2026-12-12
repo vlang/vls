@@ -753,3 +753,332 @@ fn test_cross_file_anon_blocked_from_tokens() {
 		assert !word.contains('@anon'), 'synthetic name leaked to a client-visible token: "${word}"'
 	}
 }
+
+// ---------------------------------------------------------------------------
+// Targeted (symbol) imports — a bare name pulled in by `import util { Widget }`
+// must resolve to its real class (type / function / constant) instead of
+// staying the provisional heuristic kind or demoting to a variable. An `as`
+// rename (`import util { Widget as W }`) types the bare `W` from the module's
+// exported `Widget`; the group form flows through the same path. File-local
+// symbols shadow same-named imports (V's rule). No IO or compiler runs on the
+// resolve path; the imported module is indexed in-memory exactly as the server
+// does.
+// ---------------------------------------------------------------------------
+
+// sem_targeted_dir returns a per-test temp dir for a targeted-import fixture.
+fn sem_targeted_dir(label string) string {
+	return os.join_path(os.temp_dir(), 'vls_target_${os.getpid()}_${label}')
+}
+
+// sem_targeted_index writes each `module_name -> source` under `root/<name>/`
+// and indexes it, returning the fixture with `main_uri` set to `root/main.v`.
+// The importer `main.v` need not be written to disk: the resolve path reads the
+// facts/index, and the imported modules' directories are all that
+// `build_app_resolve_ctx` walks.
+fn sem_targeted_index(root string, modules map[string]string, vmod string) SemTokP4Fixture {
+	mut f := SemTokP4Fixture{
+		app:  &App{
+			text:       ''
+			open_files: map[string]string{}
+		}
+		root: root
+	}
+	os.mkdir_all(root) or { panic('mkdir root: ${err}') }
+	os.write_file(os.join_path(root, 'v.mod'), vmod) or { panic('write v.mod: ${err}') }
+	for module_name, src in modules {
+		mod_dir := os.join_path(root, module_name)
+		os.mkdir_all(mod_dir) or { panic('mkdir ${module_name}: ${err}') }
+		os.write_file(os.join_path(mod_dir, module_name + '.v'), src) or {
+			panic('write ${module_name}.v: ${err}')
+		}
+		f.app.symbol_index[path_to_uri(os.join_path(mod_dir, module_name + '.v'))] = build_index_entry(src,
+			f.app.position_encoding, src.hash())
+	}
+	f.main_uri = path_to_uri(os.join_path(root, 'main.v'))
+	return f
+}
+
+// sem_targeted_resolve resolves `main_src` (module main) through the app-aware
+// resolve_local against the fixture's indexed modules.
+fn sem_targeted_resolve(mut f SemTokP4Fixture, main_src string) []SemToken {
+	s := stage12_for(main_src)
+	return resolve_local(mut f.app, f.main_uri, main_src, 'full', &s)
+}
+
+// sem_tok_p4_word_at returns every `name` token on `line` in `tokens`.
+fn sem_tok_p4_word_at(tokens []SemToken, content string, line int, name string) []SemToken {
+	lines := content.split_into_lines()
+	mut out := []SemToken{}
+	for t in tokens {
+		if t.line != line {
+			continue
+		}
+		if t.start < 0 || t.start + t.length > lines[t.line].len {
+			continue
+		}
+		if lines[t.line][t.start..t.start + t.length] == name {
+			out << t
+		}
+	}
+	return out
+}
+
+const sem_targeted_util = 'module util
+
+pub struct Widget {
+pub:
+	val int
+}
+
+pub fn (w Widget) area() int {
+	return w.val
+}
+
+pub fn greet(name string) string {
+	return name
+}
+
+pub const MaxItems = 10
+'
+
+// Targeted TYPE: `import util { Widget }` then `w := Widget{}`. The bare `Widget`
+// must stay a `type` (never demoted to `variable`), and `w` is a `variable`.
+fn test_targeted_import_type() {
+	root := sem_targeted_dir('type')
+	mut f := sem_targeted_index(root, {
+		'util': sem_targeted_util
+	}, "Module { name: 'starget_type' }\n")
+	defer {
+		os.rmdir_all(root) or {}
+	}
+	content := 'module main
+
+import util { Widget }
+
+fn main() {
+	w := Widget{}
+	_ = w
+}
+'
+	tokens := sem_targeted_resolve(mut f, content)
+	lines := content.split_into_lines()
+	// `Widget{}` use on line 5.
+	wd := sem_tok_p4_word_at(tokens, content, 5, 'Widget')
+	assert wd.len == 1, 'Widget{} use on line 5, got ${wd.len}'
+	assert wd[0].type_idx == sem_tok_type, 'targeted Widget use is a type'
+	// The `w` on line 6 (the bare use) is a variable.
+	w_use := sem_tok_p4_word_at(tokens, content, 6, 'w')
+	assert w_use.len == 1 && w_use[0].type_idx == sem_tok_variable, 'w use is a variable'
+}
+
+// Targeted FUNCTION: `import util { greet }`; the bare `greet()` call resolves to
+// `sem_tok_function`.
+fn test_targeted_import_function() {
+	root := sem_targeted_dir('fn')
+	mut f := sem_targeted_index(root, {
+		'util': sem_targeted_util
+	}, "Module { name: 'starget_fn' }\n")
+	defer {
+		os.rmdir_all(root) or {}
+	}
+	content := 'module main
+
+import util { greet }
+
+fn main() {
+	s := greet("hi")
+	_ = s
+}
+'
+	tokens := sem_targeted_resolve(mut f, content)
+	lines := content.split_into_lines()
+	gt := sem_tok_p4_word_at(tokens, content, 5, 'greet')
+	assert gt.len == 1, 'greet() use on line 5, got ${gt.len}'
+	assert gt[0].type_idx == sem_tok_function, 'targeted greet() is a function'
+}
+
+// Targeted CONST: `import util { MaxItems }`; a bare `MaxItems` use is a variable
+// carrying the constant modifier, not the provisional uppercase `type`.
+fn test_targeted_import_const() {
+	root := sem_targeted_dir('const')
+	mut f := sem_targeted_index(root, {
+		'util': sem_targeted_util
+	}, "Module { name: 'starget_const' }\n")
+	defer {
+		os.rmdir_all(root) or {}
+	}
+	content := 'module main
+
+import util { MaxItems }
+
+fn main() {
+	x := MaxItems
+	_ = x
+}
+'
+	tokens := sem_targeted_resolve(mut f, content)
+	lines := content.split_into_lines()
+	mi := sem_tok_p4_word_at(tokens, content, 5, 'MaxItems')
+	assert mi.len == 1, 'MaxItems use on line 5, got ${mi.len}'
+	assert mi[0].type_idx == sem_tok_variable, 'targeted const MaxItems is a variable'
+	assert mi[0].mod_bits & sem_mod_constant != 0, 'targeted const MaxItems carries the constant modifier'
+}
+
+// Renamed targeted: `import util { Widget as W }`; the bare `W` use types from
+// the module's exported `Widget`.
+fn test_targeted_import_renamed() {
+	root := sem_targeted_dir('renamed')
+	mut f := sem_targeted_index(root, {
+		'util': sem_targeted_util
+	}, "Module { name: 'starget_renamed' }\n")
+	defer {
+		os.rmdir_all(root) or {}
+	}
+	content := 'module main
+
+import util { Widget as W }
+
+fn main() {
+	_ = W{}
+}
+'
+	tokens := sem_targeted_resolve(mut f, content)
+	lines := content.split_into_lines()
+	w_toks := sem_tok_p4_word_at(tokens, content, 5, 'W')
+	assert w_toks.len == 1, 'W{} use on line 5, got ${w_toks.len}'
+	assert w_toks[0].type_idx == sem_tok_type, 'renamed targeted W use is a type'
+}
+
+// Group form: two modules each with a targeted import, inline on a single line.
+// Both bare names resolve to `function`.
+fn test_targeted_import_group_inline() {
+	alpha := 'module alpha
+
+pub fn join_path(a string, b string) string {
+	return a + b
+}
+'
+	beta := 'module beta
+
+pub fn sin(x f64) f64 {
+	return x
+}
+'
+	root := sem_targeted_dir('group')
+	mut f := sem_targeted_index(root, {
+		'alpha': alpha
+		'beta':  beta
+	}, "Module { name: 'starget_group' }\n")
+	defer {
+		os.rmdir_all(root) or {}
+	}
+	content := 'module main
+
+import ( alpha { join_path } beta { sin } )
+
+fn main() {
+	j := join_path("a", "b")
+	s := sin(1.0)
+	_ = j
+	_ = s
+}
+'
+	tokens := sem_targeted_resolve(mut f, content)
+	lines := content.split_into_lines()
+	jp := sem_tok_p4_word_at(tokens, content, 5, 'join_path')
+	assert jp.len == 1, 'group target join_path use, got ${jp.len}'
+	assert jp[0].type_idx == sem_tok_function, 'group targeted join_path is a function'
+	sn := sem_tok_p4_word_at(tokens, content, 6, 'sin')
+	assert sn.len == 1, 'group target sin use, got ${sn.len}'
+	assert sn[0].type_idx == sem_tok_function, 'group targeted sin is a function'
+}
+
+// Local shadowing: a file-local `fn Widget()` shadows an imported `Widget`.
+// The local `Widget()` call must stay `function` (the module table wins over the
+// imported bare name).
+fn test_targeted_import_does_not_shadow_local() {
+	root := sem_targeted_dir('shadow')
+	mut f := sem_targeted_index(root, {
+		'util': sem_targeted_util
+	}, "Module { name: 'starget_shadow' }\n")
+	defer {
+		os.rmdir_all(root) or {}
+	}
+	content := 'module main
+
+import util { Widget }
+
+fn Widget() {}
+
+fn main() {
+	Widget()
+}
+'
+	tokens := sem_targeted_resolve(mut f, content)
+	lines := content.split_into_lines()
+	// The `Widget()` call on line 7 is the file-local function.
+	wd := sem_tok_p4_word_at(tokens, content, 7, 'Widget')
+	assert wd.len == 1, 'local Widget() call on line 7, got ${wd.len}'
+	assert wd[0].type_idx == sem_tok_function, 'file-local Widget shadows the imported Widget (stays function)'
+}
+
+// Regression: a full-module import used qualified still resolves via
+// `alias.name` (the qualified path is untouched by targeted imports).
+fn test_targeted_regression_qualified_reference() {
+	root := sem_targeted_dir('qualified')
+	mut f := sem_targeted_index(root, {
+		'util': sem_targeted_util
+	}, "Module { name: 'starget_qualified' }\n")
+	defer {
+		os.rmdir_all(root) or {}
+	}
+	content := 'module main
+
+import util
+
+fn main() {
+	_ = util.Widget{}
+	_ = util.greet
+	_ = util.MaxItems
+}
+'
+	tokens := sem_targeted_resolve(mut f, content)
+	lines := content.split_into_lines()
+	wd := sem_tok_p4_word_at(tokens, content, 5, 'Widget')
+	assert wd.len == 1 && wd[0].type_idx == sem_tok_type, 'qualified util.Widget is a type'
+	gr := sem_tok_p4_word_at(tokens, content, 6, 'greet')
+	assert gr.len == 1 && gr[0].type_idx == sem_tok_function, 'qualified util.greet is a function'
+	mi := sem_tok_p4_word_at(tokens, content, 7, 'MaxItems')
+	assert mi.len == 1 && mi[0].type_idx == sem_tok_variable && mi[0].mod_bits & sem_mod_constant != 0, 'qualified util.MaxItems is a constant variable'
+}
+
+// NegAssertion: a targeted name that is NOT an export of the imported module
+// gets no bogus promotion. `import util { notreal }` (where `util` exports no
+// `notreal`) must leave the bare `notreal` a `variable`, not turn it into a
+// function or type.
+fn test_targeted_import_non_export_not_promoted() {
+	root := sem_targeted_dir('negexport')
+	mut f := sem_targeted_index(root, {
+		'util': sem_targeted_util
+	}, "Module { name: 'starget_neg' }\n")
+	defer {
+		os.rmdir_all(root) or {}
+	}
+	content := 'module main
+
+import util { notreal }
+
+fn main() {
+	n := notreal
+	_ = n
+}
+'
+	tokens := sem_targeted_resolve(mut f, content)
+	lines := content.split_into_lines()
+	nr := sem_tok_p4_word_at(tokens, content, 5, 'notreal')
+	assert nr.len == 1, 'notreal use on line 5, got ${nr.len}'
+	// It is not an export, so no class is known: it keeps the heuristic
+	// `variable` kind and carries no spurious modifier.
+	assert nr[0].type_idx == sem_tok_variable, 'non-export targeted name stays a variable'
+	assert nr[0].mod_bits & sem_mod_constant == 0, 'non-export targeted name has no constant modifier'
+}
