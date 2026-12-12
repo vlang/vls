@@ -1298,3 +1298,161 @@ fn test_semantic_tokens_p4_uncalled_qualified_names_resolved() {
 	assert c.type_idx == sem_tok_variable, 'uncalled g.counter is a variable'
 	assert c.type_idx != sem_tok_field, 'uncalled g.counter must not be a field'
 }
+
+// ---------------------------------------------------------------------------
+// Plan 10: an imported method referenced WITHOUT a call (`f := w.area`) must
+// resolve to `sem_tok_method`, not fall back to the heuristic `field`. The fix
+// is the keying of `type_methods` in `fold_member_facts`: the method branch
+// previously keyed by the whole receiver declaration `w Widget` (via
+// `member_receiver_base(name[1..close])`), so `resolve_member_app`'s
+// `type_methods['Widget.area']` lookup missed and the working field->method
+// demotion was starved. Using `method_receiver_type` keys the fact by the bare
+// receiver type `Widget`.
+// ---------------------------------------------------------------------------
+
+// The exact failing case: a targeted-import method bound to a name without a
+// call. `w : Widget` (a file-local value of the imported type) and `w.area` in
+// value position must be a `method`, not a `field`.
+fn test_targeted_import_method_without_call() {
+	root := sem_targeted_dir('method_uncalled')
+	mut f := sem_targeted_index(root, {
+		'util': sem_targeted_util
+	}, "Module { name: 'starget_meth_uncalled' }\n")
+	defer {
+		os.rmdir_all(root) or {}
+	}
+	content := 'module main
+
+import util { Widget }
+
+fn main() {
+	w := Widget{count: 1}
+	f := w.area
+	_ = f
+}
+'
+	tokens := sem_targeted_resolve(mut f, content)
+	lines := content.split_into_lines()
+	// `area` on line 6 (`f := w.area`) is the uncalled method reference.
+	ar := sem_tok_p4_word_at(tokens, content, 6, 'area')
+	assert ar.len == 1, 'one w.area reference on line 6, got ${ar.len}'
+	assert ar[0].type_idx == sem_tok_method, 'imported method w.area (no call) is a method, got ${ar[0].type_idx}'
+	assert ar[0].type_idx != sem_tok_field, 'imported method w.area (no call) must not be a field'
+}
+
+// Renamed targeted import: `Widget as W` types the receiver `W`, which is not a
+// member-mutability or method key. The alias fallback in `resolve_member_app`
+// projects `W` -> `Widget` so the now-correctly-keyed fact is found.
+fn test_targeted_import_renamed_method_without_call() {
+	root := sem_targeted_dir('renamed_method_uncalled')
+	mut f := sem_targeted_index(root, {
+		'util': sem_targeted_util
+	}, "Module { name: 'starget_renamed_meth' }\n")
+	defer {
+		os.rmdir_all(root) or {}
+	}
+	content := 'module main
+
+import util { Widget as W }
+
+fn main() {
+	w := W{count: 1}
+	f := w.area
+	_ = f
+}
+'
+	tokens := sem_targeted_resolve(mut f, content)
+	lines := content.split_into_lines()
+	ar := sem_tok_p4_word_at(tokens, content, 6, 'area')
+	assert ar.len == 1, 'one renamed w.area reference on line 6, got ${ar.len}'
+	assert ar[0].type_idx == sem_tok_method, 'renamed-import method w.area (no call) is a method, got ${ar[0].type_idx}'
+	assert ar[0].type_idx != sem_tok_field, 'renamed-import method w.area (no call) must not be a field'
+}
+
+// Regression: a called method `w.area()` stays a method (the call-paren
+// heuristic already emits `method` and the resolver must not demote it).
+fn test_targeted_import_method_called_still_method() {
+	root := sem_targeted_dir('method_called')
+	mut f := sem_targeted_index(root, {
+		'util': sem_targeted_util
+	}, "Module { name: 'starget_meth_called' }\n")
+	defer {
+		os.rmdir_all(root) or {}
+	}
+	content := 'module main
+
+import util { Widget }
+
+fn main() {
+	w := Widget{count: 1}
+	a := w.area()
+	_ = a
+}
+'
+	tokens := sem_targeted_resolve(mut f, content)
+	lines := content.split_into_lines()
+	ar := sem_tok_p4_word_at(tokens, content, 6, 'area')
+	assert ar.len == 1, 'one w.area() call on line 6, got ${ar.len}'
+	assert ar[0].type_idx == sem_tok_method, 'called imported method w.area() is a method, got ${ar[0].type_idx}'
+}
+
+// A targeted imported FUNCTION with and without a call both read `sem_tok_function`
+// (guards the already-correct bare function-without-call path).
+fn test_targeted_import_function_without_call() {
+	root := sem_targeted_dir('fn_uncalled')
+	mut f := sem_targeted_index(root, {
+		'util': sem_targeted_util
+	}, "Module { name: 'starget_fn_uncalled' }\n")
+	defer {
+		os.rmdir_all(root) or {}
+	}
+	content := 'module main
+
+import util { greet }
+
+fn main() {
+	f := greet
+	g := greet()
+	_ = f
+	_ = g
+}
+'
+	tokens := sem_targeted_resolve(mut f, content)
+	lines := content.split_into_lines()
+	// `greet` on line 5 is the uncalled value; on line 6 it carries the call.
+	fn_un := sem_tok_p4_word_at(tokens, content, 5, 'greet')
+	assert fn_un.len == 1, 'one uncalled greet on line 5, got ${fn_un.len}'
+	assert fn_un[0].type_idx == sem_tok_function, 'imported greet (no call) is a function, got ${fn_un[0].type_idx}'
+	fn_ca := sem_tok_p4_word_at(tokens, content, 6, 'greet')
+	assert fn_ca.len == 1, 'one called greet on line 6, got ${fn_ca.len}'
+	assert fn_ca[0].type_idx == sem_tok_function, 'imported greet() is a function, got ${fn_ca[0].type_idx}'
+}
+
+// Qualified (non-targeted) imported method without a call: `w : util.Widget` and
+// `w.area` in value position must be a `method`. The receiver resolves to the
+// qualified path and the corrected key makes the lookup hit.
+fn test_qualified_import_method_without_call() {
+	root := sem_targeted_dir('qualified_method_uncalled')
+	mut f := sem_targeted_index(root, {
+		'util': sem_targeted_util
+	}, "Module { name: 'starget_qual_meth' }\n")
+	defer {
+		os.rmdir_all(root) or {}
+	}
+	content := 'module main
+
+import util
+
+fn main() {
+	w := util.Widget{count: 1}
+	f := w.area
+	_ = f
+}
+'
+	tokens := sem_targeted_resolve(mut f, content)
+	lines := content.split_into_lines()
+	ar := sem_tok_p4_word_at(tokens, content, 6, 'area')
+	assert ar.len == 1, 'one qualified w.area reference on line 6, got ${ar.len}'
+	assert ar[0].type_idx == sem_tok_method, 'qualified imported method w.area (no call) is a method, got ${ar[0].type_idx}'
+	assert ar[0].type_idx != sem_tok_field, 'qualified imported method w.area (no call) must not be a field'
+}

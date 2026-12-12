@@ -557,7 +557,7 @@ fn fold_member_facts(mut ctx AppResolveCtx, entry &IndexEntry) {
 			if name.starts_with('(') {
 				if close := name.index(')') {
 					if space := name.index_after(' ', close + 1) {
-						base := member_receiver_base(name[1..close])
+						base := method_receiver_type(name)
 						method_name := name[space + 1..].trim_space()
 						if base != '' && method_name != '' {
 							ctx.type_methods['${base}.${method_name}'] = true
