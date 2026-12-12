@@ -905,3 +905,81 @@ fn test_anon_synthetic_name_never_leaks_to_tokens() {
 		assert !w.contains('@anon'), 'synthetic name leaked to client-visible token: "${w}"'
 	}
 }
+
+// A targeted-import item on the IMPORT LINE itself is the imported symbol (a
+// type here), not the module qualifier: `import util { Widget, Gadget }` must
+// classify `Widget`/`Gadget` as `type`, with only the module alias `util` (and
+// the `import` keyword) staying namespace/keyword. This is classify-only (no
+// resolver), so an uppercase item's provisional `type` must bypass the `import `
+// namespace blanket that previously forced every token after `import ` to
+// `namespace`.
+fn test_classify_targeted_import_items_are_type() {
+	content := 'import util { Widget, Gadget }\n' +
+		'import other { Widget as W }\n' +
+		'import plain\n'
+	lines := content.split_into_lines()
+	tokens := tokenize_v_source(content)
+	// `Widget` and `Gadget` in the `{ ... }` group on line 0 are types.
+	for name in ['Widget', 'Gadget'] {
+		toks := sem_em_find(tokens, lines, 0, name)
+		assert toks.len == 1, 'line 0 ${name} token, got ${toks.len}: ${tokens}'
+		assert toks[0].type_idx == sem_tok_type, 'targeted import item ${name} is a type, got ${toks[0].type_idx}'
+	}
+	// `Widget` (target) and `W` (alias) in the renamed group on line 1 are types.
+	for name in ['Widget', 'W'] {
+		toks := sem_em_find(tokens, lines, 1, name)
+		assert toks.len == 1, 'line 1 ${name} token, got ${toks.len}: ${tokens}'
+		assert toks[0].type_idx == sem_tok_type, 'renamed targeted ${name} is a type, got ${toks[0].type_idx}'
+	}
+	// The module alias `util` (line 0) and `plain` (line 2) stay namespace; the
+	// `import` keyword is a keyword. Only `util` and `plain` here are module
+	// aliases on their line.
+	mod := sem_em_find(tokens, lines, 0, 'util')
+	assert mod.len == 1 && mod[0].type_idx == sem_tok_namespace, 'module alias util stays namespace, got ${mod[0].type_idx}'
+	plain := sem_em_find(tokens, lines, 2, 'plain')
+	assert plain.len == 1 && plain[0].type_idx == sem_tok_namespace, 'plain import module alias stays namespace'
+}
+
+// Plan 9 broadening: a targeted-import line carrying EVERY symbol kind
+// (`import util { Widget, greet, MaxItems, counters }`, where `counters` is a
+// `pub __global`) classifies none of the imported symbols as `namespace` — they
+// are the imported symbols, not a module qualifier. `Widget` reads as its
+// provisional `type`; the lowercase `greet`, the const `MaxItems` and the
+// global `counters` fall through to the normal provisional heuristic (function/
+// variable) and must NOT read as the module. The module alias `util` (before the
+// `{`) stays `namespace`, and a plain `import plain` alias stays `namespace`.
+fn test_classify_targeted_import_items_all_kinds_not_namespace() {
+	content := 'import util { Widget, greet, MaxItems, counters }\n' +
+		'import other { greet as say }\n' +
+		'import plain\n'
+	lines := content.split_into_lines()
+	tokens := tokenize_v_source(content)
+	// On line 0 none of the imported symbols may read as a module namespace.
+	for name in ['Widget', 'greet', 'MaxItems', 'counters'] {
+		toks := sem_em_find(tokens, lines, 0, name)
+		assert toks.len == 1, 'line 0 ${name} token, got ${toks.len}: ${tokens}'
+		assert toks[0].type_idx != sem_tok_namespace, 'imported symbol ${name} must not read as namespace, got ${toks[0].type_idx}'
+	}
+	// `Widget` keeps its provisional type; the others fall through (none a type
+	// by heuristic — Widget is the capital item on the group line).
+	wd := sem_em_find(tokens, lines, 0, 'Widget')
+	assert wd.len == 1 && wd[0].type_idx == sem_tok_type, 'targeted Widget is a provisional type, got ${wd[0].type_idx}'
+	// The lowercase function `greet` on line 0 falls through past the namespace
+	// blanket (it is inside the braces) to the normal classifier, so it is NOT
+	// namespace. (It answers `variable` at classify-only without a call paren.)
+	gr := sem_em_find(tokens, lines, 0, 'greet')
+	assert gr.len == 1 && gr[0].type_idx != sem_tok_namespace, 'targeted greet is not namespace on the import line'
+	// The renamed function `greet` (target) and `say` (alias) on line 1 are both
+	// inside the braces and neither reads as namespace.
+	for name in ['greet', 'say'] {
+		toks := sem_em_find(tokens, lines, 1, name)
+		assert toks.len == 1, 'line 1 ${name} token, got ${toks.len}: ${tokens}'
+		assert toks[0].type_idx != sem_tok_namespace, 'renamed targeted ${name} must not read as namespace, got ${toks[0].type_idx}'
+	}
+	// The module alias `util` (line 0, before the `{`) and the plain `import
+	// plain` alias (line 2) stay namespace.
+	mod := sem_em_find(tokens, lines, 0, 'util')
+	assert mod.len == 1 && mod[0].type_idx == sem_tok_namespace, 'module alias util stays namespace, got ${mod[0].type_idx}'
+	plain := sem_em_find(tokens, lines, 2, 'plain')
+	assert plain.len == 1 && plain[0].type_idx == sem_tok_namespace, 'plain import module alias stays namespace'
+}
