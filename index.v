@@ -293,22 +293,14 @@ struct OccEntry {
 	occ         map[string][]TokenOccurrence
 }
 
-struct OccurrenceInterpolationState {
-	quote u8
-mut:
-	brace_depth int
-}
-
-struct OccurrenceScanState {
-mut:
-	block_comment_depth int
-	quote               u8
-	raw_string          bool
-	interpolations      []OccurrenceInterpolationState
-	prev_trailer        int
-}
-
+// add_identifier_occurrence records one identifier occurrence spanned by the
+// byte range [start, end) on `line_text`, positioned in `enc` units. Number-
+// leading spans are ignored, mirroring the scanner this lexer token filter
+// replaces.
 fn add_identifier_occurrence(line_text string, line_idx int, start int, end int, enc PositionEncoding, mut occ map[string][]TokenOccurrence) {
+	if start >= end {
+		return
+	}
 	if line_text[start] >= `0` && line_text[start] <= `9` {
 		return
 	}
@@ -320,154 +312,59 @@ fn add_identifier_occurrence(line_text string, line_idx int, start int, end int,
 	}
 }
 
-// scan_literal_identifier_occurrences skips string and rune literal text while
-// indexing V string interpolation expressions. It preserves an unterminated
-// quote across source lines and returns the byte after the closing quote or the
-// end of the line.
-fn scan_literal_identifier_occurrences(line_text string, line_idx int, start int, enc PositionEncoding, mut state OccurrenceScanState, mut occ map[string][]TokenOccurrence) int {
-	mut col := start
-	if state.quote == 0 {
-		state.quote = line_text[start]
-		col++
+// add_attribute_occurrences indexes the identifier-like runs within one
+// `LexKind.attribute` token. The lexer folds a qualified attribute name
+// (`@[module.attr]`) into a single token, whereas the scanner it replaces
+// recorded each part (`module`, `attr`) as its own occurrence; the run-walk
+// also skips the `@[`/`]` delimiters, which carry no identifier.
+fn add_attribute_occurrences(line_text string, line_idx int, start int, end int, enc PositionEncoding, mut occ map[string][]TokenOccurrence) {
+	mut i := start
+	for i < end {
+		if is_ident_char(line_text[i]) {
+			run_start := i
+			for i < end && is_ident_char(line_text[i]) {
+				i++
+			}
+			add_identifier_occurrence(line_text, line_idx, run_start, i, enc, mut occ)
+		} else {
+			i++
+		}
 	}
-	quote := state.quote
-	for col < line_text.len {
-		if line_text[col] == `\\` && !state.raw_string {
-			col += 2
-			continue
-		}
-		if line_text[col] == quote {
-			state.quote = 0
-			state.raw_string = false
-			return col + 1
-		}
-		if !state.raw_string && line_text[col] == `$` && col + 1 < line_text.len
-			&& line_text[col + 1] == `{` {
-			state.quote = 0
-			state.interpolations << OccurrenceInterpolationState{
-				quote: quote
-			}
-			return scan_code_identifier_occurrences(line_text, line_idx, col + 2, enc, mut state, mut occ)
-		}
-		col++
-	}
-	return col
-}
-
-// scan_code_identifier_occurrences indexes code between `start` and the end of
-// the line. Braced interpolation state is retained across lines, including its
-// nested brace depth, and the suspended literal resumes after the matching `}`.
-fn scan_code_identifier_occurrences(line_text string, line_idx int, start int, enc PositionEncoding, mut state OccurrenceScanState, mut occ map[string][]TokenOccurrence) int {
-	mut col := start
-	for col < line_text.len {
-		if state.quote != 0 {
-			col = scan_literal_identifier_occurrences(line_text, line_idx, col, enc, mut state, mut occ)
-			continue
-		}
-		c := line_text[col]
-		if state.block_comment_depth > 0 {
-			if col + 1 < line_text.len && c == `/` && line_text[col + 1] == `*` {
-				state.block_comment_depth++
-				col += 2
-				continue
-			}
-			if col + 1 < line_text.len && c == `*` && line_text[col + 1] == `/` {
-				state.block_comment_depth--
-				col += 2
-				continue
-			}
-			col++
-			continue
-		}
-		if col + 1 < line_text.len && c == `/` && line_text[col + 1] == `/` {
-			return line_text.len
-		}
-		if col + 1 < line_text.len && c == `/` && line_text[col + 1] == `*` {
-			state.block_comment_depth = 1
-			col += 2
-			continue
-		}
-		if c in [`r`, `c`] && col + 1 < line_text.len
-			&& (line_text[col + 1] == `"` || line_text[col + 1] == `'`) {
-			state.raw_string = c == `r`
-			col = scan_literal_identifier_occurrences(line_text, line_idx, col + 1, enc, mut state, mut occ)
-			continue
-		}
-		// A lifetime name is an identifier occurrence: rename and references
-		// must see it, while the marker itself is not a string quote. Only the
-		// current line is scanned, so a `'` opening a continuation line falls
-		// back to the previous line's trailing delimiter (`[` or `,` of a
-		// multiline generic list) instead of looking like a string opener.
-		if c == `'` {
-			mut prev_nonspace := previous_nonspace_byte(line_text, col)
-			if prev_nonspace == 0 {
-				prev_nonspace = state.prev_trailer
-			}
-			_, life_end := lifetime_at(line_text, col, prev_nonspace)
-			if life_end > col {
-				add_identifier_occurrence(line_text, line_idx, col + 1, life_end, enc, mut occ)
-				col = life_end
-				continue
-			}
-		}
-		if c == `"` || c == `'` || c == 96 {
-			col =
-				scan_literal_identifier_occurrences(line_text, line_idx, col, enc, mut state, mut occ)
-			continue
-		}
-		if c == `{` {
-			if state.interpolations.len > 0 {
-				last := state.interpolations.len - 1
-				state.interpolations[last].brace_depth++
-			}
-			col++
-			continue
-		}
-		if c == `}` && state.interpolations.len > 0 {
-			last := state.interpolations.len - 1
-			if state.interpolations[last].brace_depth == 0 {
-				interpolation := state.interpolations.pop()
-				state.quote = interpolation.quote
-			} else {
-				state.interpolations[last].brace_depth--
-			}
-			col++
-			continue
-		}
-		if is_ident_char(c) {
-			ident_start := col
-			col++
-			for col < line_text.len && is_ident_char(line_text[col]) {
-				col++
-			}
-			add_identifier_occurrence(line_text, line_idx, ident_start, col, enc, mut occ)
-			continue
-		}
-		col++
-	}
-	return col
 }
 
 // extract_identifier_occurrences returns every identifier occurrence in `content`
-// grouped by name, positioned in `enc` units. Comments and string literal text
-// are skipped across source lines, interpolation expressions are scanned, and
-// number literals are ignored. This is the reference-index tokenizer:
-// references/rename read candidates from here instead of re-walking and
-// re-tokenizing files per request (P1-05).
+// grouped by name, positioned in `enc` units, derived from `lex_v_source`'s
+// token stream instead of a hand-rolled scanner. Identifiers and keywords keep
+// their full span; lifetime and macro tokens drop their `'`/`$`/`@` sigil;
+// attribute names are indexed per identifier-like part. Comment and string
+// literal text (including runes) and number literals produce no occurrences.
+// This is the reference-index tokenizer: references/rename read candidates from
+// here instead of re-walking and re-tokenizing files per request (P1-05).
 fn extract_identifier_occurrences(content string, enc PositionEncoding) map[string][]TokenOccurrence {
+	lines := content.split_into_lines()
 	mut occ := map[string][]TokenOccurrence{}
-	mut state := OccurrenceScanState{}
-	for line_idx, line_text in content.split_into_lines() {
-		scan_code_identifier_occurrences(line_text, line_idx, 0, enc, mut state, mut occ)
-		trailer := line_trailer_byte(line_text)
-		if trailer >= 0 {
-			state.prev_trailer = trailer
+	tokens, _ := lex_v_source(content)
+	for t in tokens {
+		line_text := lines[t.line]
+		tstart := t.start
+		tend := t.start + t.len
+		match t.kind {
+			.identifier, .keyword {
+				add_identifier_occurrence(line_text, t.line, tstart, tend, enc, mut occ)
+			}
+			.lifetime, .macro {
+				// Drop the `'` (lifetime) or `$`/`@` (macro) sigil.
+				add_identifier_occurrence(line_text, t.line, tstart + 1, tend, enc, mut occ)
+			}
+			.attribute {
+				add_attribute_occurrences(line_text, t.line, tstart, tend, enc, mut occ)
+			}
+			else {}
 		}
 	}
 	return occ
 }
 
-// occurrences_for returns the identifier occurrences of `uri`, building and
 // index_max_occ_entries caps the per-URI occurrence caches. Files nobody has
 // open are evicted past the cap and rebuilt on demand, so a references sweep
 // over a large workspace cannot pin its token maps in RAM for the session.

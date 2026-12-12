@@ -40,9 +40,15 @@ struct LexToken {
 // byte. Semantic facts (bindings, scopes, aliases) never live here.
 struct LexState {
 mut:
+	// in_block_comment mirrors block_comment_depth > 0 so callers that only
+	// need a "currently inside a /* */ comment" answer keep working.
 	in_block_comment bool
-	prev_trailer     int // last code byte of the previous line, for a lifetime opening a continuation line
-	attribute_depth  int // >0 while inside an `@[...]` attribute; carried across lines
+	// block_comment_depth is the nesting depth of /* */ block comments, carried
+	// across lines (V allows nested block comments). A `/*` raises it and a
+	// `*/` lowers it; text is comment text only while it is positive.
+	block_comment_depth int
+	prev_trailer        int // last code byte of the previous line, for a lifetime opening a continuation line
+	attribute_depth     int // >0 while inside an `@[...]` attribute; carried across lines
 	// attribute_parens is >0 while the current attribute scan is inside the
 	// `(...)` argument list of a function-call-style attribute (`@[attr(...)]`);
 	// carried across lines for multi-line call-style attributes.
@@ -140,17 +146,28 @@ fn lex_v_line(line string, line_idx int, mut state LexState, mut tokens []LexTok
 	}
 
 	// If we enter this line already inside a /* … */ block comment, advance until
-	// the */ closing marker or end-of-line.
+	// the matching */ closing marker or end-of-line. V allows nested block
+	// comments, so a `/*` encountered here raises the depth and only a `*/`
+	// that brings it back to zero exits the comment.
 	if state.in_block_comment {
 		start := 0
 		for col < n {
-			if col + 1 < n && line[col] == `*` && line[col + 1] == `/` {
+			if col + 1 < n && line[col] == `/` && line[col + 1] == `*` {
+				state.block_comment_depth++
 				col += 2
-				state.in_block_comment = false
-				break
+				continue
+			}
+			if col + 1 < n && line[col] == `*` && line[col + 1] == `/` {
+				state.block_comment_depth--
+				col += 2
+				if state.block_comment_depth == 0 {
+					break
+				}
+				continue
 			}
 			col++
 		}
+		state.in_block_comment = state.block_comment_depth > 0
 		if col > start {
 			tokens << LexToken{
 				line:  line_idx
@@ -396,6 +413,7 @@ fn interp_brace_end(line string, start int, to int, mut state LexState) int {
 				// Unterminated on this line: carry the open string to the next.
 				state.string_quote = quote
 				state.raw_string = false
+				state.interpolations[state.interpolations.len - 1].brace_depth = cur
 				return to + 1
 			}
 			col++
@@ -414,6 +432,7 @@ fn interp_brace_end(line string, start int, to int, mut state LexState) int {
 			if col >= to {
 				state.string_quote = quote
 				state.raw_string = c == `r`
+				state.interpolations[state.interpolations.len - 1].brace_depth = cur
 				return to + 1
 			}
 			col++
@@ -434,10 +453,12 @@ fn interp_brace_end(line string, start int, to int, mut state LexState) int {
 		}
 		if col + 1 < to && c == `/` && line[col + 1] == `/` {
 			// Line comment runs to end of line.
+			state.interpolations[state.interpolations.len - 1].brace_depth = cur
 			return to + 1
 		}
 		col++
 	}
+	state.interpolations[state.interpolations.len - 1].brace_depth = cur
 	return to + 1
 }
 
@@ -455,22 +476,30 @@ fn lex_v_code(line string, from int, to int, line_idx int, mut state LexState, m
 			continue
 		}
 
-		// Block comment: /* … */
+		// Block comment: /* … */ — V allows nesting, so count `/*` and `*/`
+		// and only treat the region as closed when the depth returns to zero,
+		// carrying any still-open depth across lines.
 		if col + 1 < n && c == `/` && line[col + 1] == `*` {
 			start := col
+			state.block_comment_depth = 1
 			col += 2
-			mut closed := false
 			for col < n {
-				if col + 1 < n && line[col] == `*` && line[col + 1] == `/` {
+				if col + 1 < n && line[col] == `/` && line[col + 1] == `*` {
+					state.block_comment_depth++
 					col += 2
-					closed = true
-					break
+					continue
+				}
+				if col + 1 < n && line[col] == `*` && line[col + 1] == `/` {
+					state.block_comment_depth--
+					col += 2
+					if state.block_comment_depth == 0 {
+						break
+					}
+					continue
 				}
 				col++
 			}
-			if !closed {
-				state.in_block_comment = true
-			}
+			state.in_block_comment = state.block_comment_depth > 0
 			tokens << LexToken{
 				line:  line_idx
 				start: start
