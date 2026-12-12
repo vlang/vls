@@ -443,6 +443,10 @@ fn classify_v_identifier_at(line string, start int, end int, word string, import
 			}
 			return sem_tok_method
 		}
+		receiver := identifier_before_dot(line, prev)
+		if receiver in import_aliases {
+			return sem_tok_type
+		}
 		return sem_tok_field
 	}
 	base_type := classify_v_identifier(word)

@@ -795,6 +795,102 @@ fn test_anon_inner_member_not_promoted_to_outer() {
 	assert 'a' !in outer_names, 'anon member a must not be promoted onto Outer: ${outer_names}'
 }
 
+// A module-qualified name in a TYPE position is a type, not a field, even at
+// the classify-only stage. The classifier previously returned `sem_tok_field`
+// for EVERY dotted name without a call paren, so `g.Point{}`, a field
+// declaration type `g.Point`, a return type `g.Rect` and a cast `g.Point(p)` all
+// read as a (wrong) `field`. The receiver is an import alias (`import geom as
+// g`), which can only qualify exported types/functions/consts/globals, so a
+// no-paren alias-qualified name is a provisional `type`. This is a classify-only
+// test: it uses `tokenize_v_source` and never runs a resolver.
+fn test_classify_module_qualified_type_reference_is_type() {
+	content := 'import geom as g\n\nstruct S {\n\ta g.Point\n}\n\n' +
+		'fn f(s S) g.Rect {\n\treturn r := g.Rect{width: 1}\n}\n'
+	lines := content.split_into_lines()
+	tokens := tokenize_v_source(content)
+	// `Point` in the field-declaration type `a g.Point` (line 3) is a type.
+	field_decl := sem_em_find(tokens, lines, 3, 'Point')
+	assert field_decl.len == 1, 'qualified field-decl type token, got ${field_decl.len}: ${tokens}'
+	assert field_decl[0].type_idx == sem_tok_type, 'g.Point field-decl type is type, got ${field_decl[0].type_idx}'
+	// `Rect` in the return type `g.Rect` (line 6) is a type.
+	ret := sem_em_find(tokens, lines, 6, 'Rect')
+	assert ret.len == 1, 'qualified return-type token, got ${ret.len}: ${tokens}'
+	assert ret[0].type_idx == sem_tok_type, 'g.Rect return type is type, got ${ret[0].type_idx}'
+	// `Rect` in the struct literal `g.Rect{width: 1}` (line 7) is a type.
+	lit := sem_em_find(tokens, lines, 7, 'Rect')
+	assert lit.len == 1, 'qualified struct-literal type token, got ${lit.len}: ${tokens}'
+	assert lit[0].type_idx == sem_tok_type, 'g.Rect{} literal type is type, got ${lit[0].type_idx}'
+}
+
+// A module-qualified FUNCTION CALL (`g.make(1, 2)`) stays `sem_tok_function` at
+// classify-only, exactly as before the change. The call paren keeps the function
+// branch; only the no-paren alias-qualified case moved to `type`.
+fn test_classify_module_qualified_function_call_is_function() {
+	content := 'import geom as g\n\nfn main() {\n\tp := g.make(1, 2)\n\t_ = p\n}\n'
+	lines := content.split_into_lines()
+	tokens := tokenize_v_source(content)
+	// `p := g.make(1, 2)` is line 3.
+	make := sem_em_find(tokens, lines, 3, 'make')
+	assert make.len == 1, 'g.make() call token, got ${make.len}: ${tokens}'
+	assert make[0].type_idx == sem_tok_function, 'g.make() is a function, got ${make[0].type_idx}'
+}
+
+// A module-qualified FUNCTION assigned to a variable WITHOUT calling it
+// (`f := g.make`) is a no-paren alias-qualified name, so classify-only emits the
+// provisional `type`; phase-4 `resolve_qualified` later re-demotes it to the
+// function via the indexed module. At classify stage the assertion is simply that
+// it is a type (never a field). The resolved kind is covered by the phase-4
+// fixture in sem_resolve_import_test.v.
+fn test_classify_module_qualified_function_value_is_provisional_type() {
+	content := 'import geom as g\n\nfn main() {\n\tf := g.make\n\t_ = f\n}\n'
+	lines := content.split_into_lines()
+	tokens := tokenize_v_source(content)
+	// `g.make` (no paren) on line 3 is a provisional type at classify stage.
+	make := sem_em_find(tokens, lines, 3, 'make')
+	assert make.len == 1, 'g.make value token, got ${make.len}: ${tokens}'
+	assert make[0].type_idx == sem_tok_type, 'uncalled g.make is provisional type, got ${make[0].type_idx}'
+	assert make[0].type_idx != sem_tok_field, 'uncalled g.make must not be a field'
+}
+
+// A module-qualified CONST or GLOBAL used without a call paren is also a
+// provisional `type` at classify-only (never `field`). The resolver's
+// `resolve_qualified` maps a `.constant` to `variable`+`sem_mod_constant` and a
+// `.global` to `variable`+`sem_mod_mutable`, exactly as it does for the
+// `g.magic`/`g.counter` convention; those resolved modifiers are asserted in the
+// phase-4 fixture in sem_resolve_import_test.v.
+fn test_classify_module_qualified_const_global_is_not_field() {
+	content := 'import geom as g\n\nfn main() {\n\t_ = g.magic\n\t_ = g.counter\n}\n'
+	lines := content.split_into_lines()
+	tokens := tokenize_v_source(content)
+	// `g.magic` (line 3) and `g.counter` (line 4) are provisional types, never
+	// fields, at classify stage.
+	for value, line in {
+		'magic':   3
+		'counter': 4
+	} {
+		toks := sem_em_find(tokens, lines, line, value)
+		assert toks.len == 1, 'g.${value} token, got ${toks.len}: ${tokens}'
+		assert toks[0].type_idx == sem_tok_type, 'g.${value} is provisional type, got ${toks[0].type_idx}'
+		assert toks[0].type_idx != sem_tok_field, 'g.${value} must not be a field'
+	}
+}
+
+// Regression: a genuine value member access without a call paren keeps its
+// `field` kind. `x.field` (on a value `x`) and a bare dotted `p.x` have a
+// non-alias receiver, so the change must not demote them to `type`.
+fn test_classify_value_member_access_stays_field() {
+	content := 'struct S { field int }\n\nfn f(x S) int {\n\tp := x\n\treturn p.field\n}\n'
+	lines := content.split_into_lines()
+	tokens := tokenize_v_source(content)
+	// `p.field` on line 4 is a value member access, still a field.
+	field := sem_em_find(tokens, lines, 4, 'field')
+	assert field.len == 1, 'value member access token, got ${field.len}: ${tokens}'
+	assert field[0].type_idx == sem_tok_field, 'p.field is field, got ${field[0].type_idx}'
+	// `x.field`-style non-alias dotted name stays a field too (line 2 params).
+	assert !tokens.any(it.type_idx == sem_tok_type
+		&& lines[it.line][it.start..it.start + it.length] == 'field'), tokens.str()
+}
+
 // The synthetic `@anon:<line>:<col>` names used to index anon bodies are purely
 // internal to the resolver; no token ever carries them. Token output only emits
 // type_idx and mod_bits (no surface) and the module table is per-file, so the
