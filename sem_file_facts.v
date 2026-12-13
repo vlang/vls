@@ -27,6 +27,13 @@ struct Binding {
 	// local classifier's `type` answer (see classify_v_identifier_at), so the fix
 	// never re-labels the return types of a real function as parameters.
 	anon bool
+	// synthetic marks a binding that FactBuilder synthesized (an implicit `it`,
+	// `a`/`b` for a higher-order method call, or an `err` in an `or`/guard `else`)
+	// rather than one written in the source's declaration. Synthetic bindings are
+	// scope/classification-model entries only: they never surface in identifier
+	// occurrence or index content. The semantic-token layer distinguishes them
+	// with a dedicated modifier.
+	synthetic bool
 }
 
 struct Scope {
@@ -332,6 +339,14 @@ mut:
 	global_block_paren_depth int
 	in_import_group          bool
 	import_group_paren_depth int
+	// block-scope synthesis state. `prev_scope_was_guard` is set when a guard
+	// block (`if x := ... {`) closes, so a following `else {` binds an implicit
+	// `err` (mirroring the handler's closed_guard_block). `or {` blocks bind `err`
+	// unconditionally via add_implicit_closure_bindings.
+	prev_scope_was_guard bool
+	// guard_scopes records, per block scope index, whether it opened as a guard
+	// (`if x := ... {`), read when the scope closes to seed prev_scope_was_guard.
+	guard_scopes map[int]bool
 	// anon inline struct/union as a field type: `x struct { a int }`. Its body
 	// members are scanned like a transient (nameless) type-decl whose fields
 	// still highlight as `field`, without being attributed to the enclosing
@@ -383,6 +398,13 @@ fn (mut b FactBuilder) pop_scope(end_line int, end_col int) {
 	if idx >= 0 && idx < b.facts.scopes.len {
 		b.facts.scopes[idx].end_line = end_line
 		b.facts.scopes[idx].end_col = end_col
+	}
+	// A guard block (`if x := ... {`) that just closed makes a following `else {`
+	// bind an implicit `err` (see add_implicit_closure_bindings).
+	if b.guard_scopes[idx] {
+		b.prev_scope_was_guard = true
+	} else {
+		b.prev_scope_was_guard = false
 	}
 }
 

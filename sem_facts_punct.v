@@ -113,15 +113,22 @@ fn (mut b FactBuilder) on_punct(i int, tok LexToken, text string) {
 					// For a control block the scope starts at the header keyword
 					// (not the `{`), so header-declared `for x in` / `if x :=`
 					// names resolve at their declaration column. A bare block
-					// (no header keyword) starts at the `{` as before.
+					// (no header keyword, or an `or`/`else`/method trailing
+					// closure) starts at the `{` as before. The bare-block branch
+					// also synthesizes the block's implicit names (`err` for
+					// `or { }`/guard `else { }`, `it`/`a`/`b` for a chain-method
+					// trailing closure).
 					header_idx := b.control_header_index(i)
 					if header_idx >= 0 && header_idx < b.tokens.len {
 						h := b.tokens[header_idx]
 						scope_idx := b.push_scope(h.line, h.start, b.brace_depth)
-						b.add_control_flow_bindings(i, scope_idx, header_idx)
+						if b.add_control_flow_bindings(i, scope_idx, header_idx) {
+							b.guard_scopes[scope_idx] = true
+						}
 					} else {
 						scope_idx := b.push_scope(tok.line, tok.start, b.brace_depth)
 						b.add_control_flow_bindings(i, scope_idx, -1)
+						b.add_implicit_closure_bindings(i, scope_idx)
 					}
 				}
 			}
@@ -330,21 +337,179 @@ fn (b &FactBuilder) control_header_index(i int) int {
 	return -1
 }
 
-fn (mut b FactBuilder) add_control_flow_bindings(i int, scope_idx int, header_idx int) {
+fn (mut b FactBuilder) add_control_flow_bindings(i int, scope_idx int, header_idx int) bool {
 	// header_idx is the controlling `for`/`if` keyword index (from
-	// control_header_index); parse the header's mut bindings into the block scope.
+	// control_header_index); parse the header's mut bindings into the block scope
+	// and report whether the block was an `if x := ...` guard.
 	if header_idx < 0 {
-		return
+		return false
 	}
 	t := b.tokens[header_idx]
 	txt := b.token_text(t)
 	if txt == 'for' {
 		b.add_for_bindings(header_idx, i, scope_idx)
-		return
+		return false
 	}
 	if txt == 'if' {
-		b.add_if_guard_bindings(header_idx, i, scope_idx)
+		return b.add_if_guard_bindings(header_idx, i, scope_idx)
+	}
+	return false
+}
+
+// anonymous body of a higher-order method call, kept in sync with the document
+// heuristic `implicit_method_bindings` (handlers.v) that drives completion and
+// definition for the same calls. `.sort`/`.sorted` get `a`/`b`; the iteration
+// methods get `it`.
+const implied_method_bindings = {
+	'all':    ['it']
+	'any':    ['it']
+	'count':  ['it']
+	'filter': ['it']
+	'map':    ['it']
+	'sort':   ['a', 'b']
+	'sorted': ['a', 'b']
+}
+
+// find_trailing_closure_method scans back from a block-open brace at token
+// `brace_idx` to find the `.method(...) ` that a trailing closure body belongs
+// to (`x.sort(a, b) { ... }`). It returns the method name and its token index,
+// or (-1, '') when the `{` is not a trailing closure (no matching `)`/`(` call
+// directly before it, or the callee is not a known higher-order method).
+fn (b &FactBuilder) find_trailing_closure_method(brace_idx int) (int, string) {
+	prev := b.prev_non_comment(brace_idx) or { return -1, '' }
+	if prev.kind != .punct || b.token_text(prev) != ')' {
+		return -1, ''
+	}
+	// match the `)` to its opening `(`.
+	mut paren := 0
+	mut open := -1
+	for j := brace_idx - 1; j >= 0; j-- {
+		t := b.tokens[j]
+		if t.kind != .punct {
+			continue
+		}
+		txt := b.token_text(t)
+		if txt == ')' {
+			paren++
+		} else if txt == '(' {
+			if paren == 0 {
+				// a standalone '(' before any closing paren: not a trailing
+				// closure (e.g. `fn (a, b) {`-style), so stop.
+				return -1, ''
+			}
+			paren--
+			if paren == 0 {
+				open = j
+				break
+			}
+		} else if txt == ',' || txt == ';' || txt == '=' {
+			// a statement boundary before the call opens: the `{` is a control
+			// block or struct literal, not a method trailing closure.
+			if paren == 0 {
+				return -1, ''
+			}
+		}
+	}
+	if open < 0 {
+		return -1, ''
+	}
+	// The callee is the single identifier immediately before the `(`, and must
+	// be a method: a `.` precedes it (`arr.sort(...)`). Reading only that one
+	// identifier (not walking further back) keeps `arr.sort` from being seen as
+	// one name whose head is `arr`.
+	mut method_idx := open - 1
+	for method_idx >= 0 && b.tokens[method_idx].kind == .comment {
+		method_idx--
+	}
+	if method_idx < 0 || b.tokens[method_idx].kind != .identifier {
+		return -1, ''
+	}
+	method := b.token_text(b.tokens[method_idx])
+	if method !in implied_method_bindings {
+		return -1, ''
+	}
+	mut dot_idx := method_idx - 1
+	for dot_idx >= 0 && b.tokens[dot_idx].kind == .comment {
+		dot_idx--
+	}
+	if dot_idx < 0 || b.tokens[dot_idx].kind != .punct || b.token_text(b.tokens[dot_idx]) != '.' {
+		return -1, ''
+	}
+	return method_idx, method
+}
+
+// header_is_or reports whether the control header ending at the block-open brace
+// `brace_idx` is a bare `or` (`... or { }`), for which `err` is implicit.
+fn (b &FactBuilder) header_is_or(brace_idx int) bool {
+	prev := b.prev_non_comment(brace_idx) or { return false }
+	return prev.kind == .keyword && b.token_text(prev) == 'or'
+}
+
+// header_is_else reports whether the block-open brace `brace_idx` opens a bare
+// `else {` (not `else if ...` or `else <expr> {`).
+fn (b &FactBuilder) header_is_else(brace_idx int) bool {
+	prev := b.prev_non_comment(brace_idx) or { return false }
+	if prev.kind != .keyword || b.token_text(prev) != 'else' {
+		return false
+	}
+	// A bare `else {` follows a statement that already closed (`}` or `;`). Use
+	// the same control-header walk as add_control_flow_bindings to confirm.
+	return b.control_header_index(brace_idx) == -1
+}
+
+// add_implicit_closure_bindings synthesizes bindings into the block scope opened
+// at `brace_idx` that the source never declares but which the language makes
+// available inside that block, mirroring the document heuristics
+// (`implicit_call_bindings` / closed_guard_block in handlers.v):
+//   - `it` for a `.map/.filter/.all/.any/.count` trailing closure,
+//   - `a`/`b` for a `.sort/.sorted` trailing closure,
+//   - `err` for `or { ... }` and for `else { ... }` that follows a closed guard.
+// The names are marked synthetic so the semantic-token layer can use a dedicated
+// modifier and so identifiers that really redeclare them win.
+fn (mut b FactBuilder) add_implicit_closure_bindings(brace_idx int, scope_idx int) {
+	// higher-order method call: bind the closure's implicit name(s).
+	method_idx, method := b.find_trailing_closure_method(brace_idx)
+	if method_idx >= 0 && method != '' {
+		names := implied_method_bindings[method]
+		if names.len > 0 {
+			mt := b.tokens[method_idx]
+			for name in names {
+				b.add_binding(scope_idx, Binding{
+					name:      name
+					kind:      .local
+					mutable:   false
+					decl_line: mt.line
+					decl_col:  mt.start
+					synthetic: true
+				})
+			}
+		}
+	}
+	// `or { ... }`: the error result is bound as `err`.
+	if b.header_is_or(brace_idx) {
+		b.add_binding(scope_idx, Binding{
+			name:      'err'
+			kind:      .local
+			mutable:   false
+			decl_line: b.tokens[b.prev_non_comment_idx(brace_idx)].line
+			decl_col:  b.tokens[b.prev_non_comment_idx(brace_idx)].start
+			synthetic: true
+		})
 		return
+	}
+	// `else { ... }` directly after a closed `if x := ...` guard: `err` holds the
+	// failed result. Only the immediate else consumes it.
+	if b.header_is_else(brace_idx) && b.prev_scope_was_guard {
+		prev := b.prev_non_comment(brace_idx) or { return }
+		b.add_binding(scope_idx, Binding{
+			name:      'err'
+			kind:      .local
+			mutable:   false
+			decl_line: prev.line
+			decl_col:  prev.start
+			synthetic: true
+		})
+		b.prev_scope_was_guard = false
 	}
 }
 
@@ -540,8 +705,10 @@ fn (b &FactBuilder) for_header_contains_in(from_idx int, brace_idx int) bool {
 	return false
 }
 
-fn (mut b FactBuilder) add_if_guard_bindings(if_idx int, brace_idx int, scope_idx int) {
-	// Pattern: if mut name := expr {  / if name := expr {
+fn (mut b FactBuilder) add_if_guard_bindings(if_idx int, brace_idx int, scope_idx int) bool {
+	// Pattern: if mut name := expr {  / if name := expr {. Returns whether a
+	// `err`. The guard name itself is synthesized into the block scope.
+	mut guard := false
 	mut j := if_idx + 1
 	for j < brace_idx && j < b.tokens.len {
 		t := b.tokens[j]
@@ -550,36 +717,60 @@ fn (mut b FactBuilder) add_if_guard_bindings(if_idx int, brace_idx int, scope_id
 			nj := b.next_non_comment_idx(j)
 			if nj >= 0 && nj < brace_idx {
 				nt := b.tokens[nj]
-				if nt.kind == .identifier {
-					n2 := b.next_non_comment(nj) or { break }
-					if n2.kind == .punct && b.token_text(n2) == ':=' {
-						b.add_binding(scope_idx, Binding{
-							name:      b.token_text(nt)
-							kind:      .local
-							mutable:   true
-							decl_line: nt.line
-							decl_col:  nt.start
-						})
-					}
-				}
-			}
-		}
-		if t.kind == .identifier {
-			n := b.next_non_comment(j) or { break }
-			if n.kind == .punct && b.token_text(n) == ':=' {
-				prev := b.prev_non_comment(j) or { t }
-				pptxt := b.token_text(prev)
-				if (prev.kind == .keyword && pptxt == 'if') || (prev.line != t.line) {
+				if nt.kind == .identifier && b.next_is_assign(nj) {
+					guard = true
 					b.add_binding(scope_idx, Binding{
-						name:      txt
+						name:      b.token_text(nt)
 						kind:      .local
-						mutable:   false
-						decl_line: t.line
-						decl_col:  t.start
+						mutable:   true
+						decl_line: nt.line
+						decl_col:  nt.start
+						synthetic: true
 					})
 				}
+			}
+		} else if t.kind == .identifier && b.next_is_assign(j) {
+			prev := b.prev_non_comment(j) or { t }
+			pptxt := b.token_text(prev)
+			if (prev.kind == .keyword && pptxt == 'if') || (prev.line != t.line) {
+				guard = true
+				b.add_binding(scope_idx, Binding{
+					name:      txt
+					kind:      .local
+					mutable:   false
+					decl_line: t.line
+					decl_col:  t.start
+					synthetic: true
+				})
 			}
 		}
 		j++
 	}
+	return guard
+}
+
+// next_is_assign reports whether the token after `idx` (skipping comments) is a
+// declaration assignment `:=`. The lexer emits `:` and `=` as two separate
+// single-byte punctuation tokens, so a single-token `':='` comparison never
+// matches; this helper recognizes both that form and the real `:`-then-`=`
+// sequence that the current scanner actually produces.
+fn (b &FactBuilder) next_is_assign(idx int) bool {
+	n := b.next_non_comment_idx(idx)
+	if n < 0 || n >= b.tokens.len {
+		return false
+	}
+	if b.tokens[n].kind != .punct {
+		return false
+	}
+	if b.token_text(b.tokens[n]) == ':=' {
+		return true
+	}
+	if b.token_text(b.tokens[n]) != ':' {
+		return false
+	}
+	n2 := b.next_non_comment_idx(n)
+	if n2 < 0 || n2 >= b.tokens.len {
+		return false
+	}
+	return b.tokens[n2].kind == .punct && b.token_text(b.tokens[n2]) == '='
 }
