@@ -129,6 +129,36 @@ fn test_enum_member_declaration_is_enum_member() {
 	assert meth.len == 1 && meth[0].type_idx == sem_tok_method, 'method decl is method: ${meth}'
 }
 
+// A method whose name collides with a V builtin function (e.g. `free`, `copy`,
+// `error`) must still be a `method`, not the bare `function` kind the builtin
+// heuristic would claim. Classification decides this from the declaration
+// position itself (`fn (receiver Type) name(`), so it holds in classify-only
+// and after resolution; a genuine bare use of the builtin stays a function.
+fn test_method_named_after_builtin_is_method() {
+	content := 'import os\nstruct Foo {}\nfn (f Foo) free() {}\nfn (f Foo) error() {}\n' +
+		'fn main() { _ := os.read_file(\'x\').len }\n'
+	lines := content.split_into_lines()
+	// Classify-only run: the method declaration names are methods.
+	plain := tokenize_v_source(content)
+	// `free` is on line 2, `error` on line 3 (both methods on `Foo`).
+	mut decl := sem_em_find(plain, lines, 2, 'free')
+	assert decl.len == 1, 'free decl token, got ${decl.len}: ${plain}'
+	assert decl[0].type_idx == sem_tok_method, 'free decl is method, got ${decl[0].type_idx}'
+	assert decl[0].mod_bits & sem_mod_declaration != 0, 'free carries <declaration>'
+	decl = sem_em_find(plain, lines, 3, 'error')
+	assert decl.len == 1, 'error decl token, got ${decl.len}: ${plain}'
+	assert decl[0].type_idx == sem_tok_method, 'error decl is method, got ${decl[0].type_idx}'
+	assert decl[0].mod_bits & sem_mod_declaration != 0, 'error carries <declaration>'
+	// After resolution the method declarations stay methods.
+	resolved := sem_em_resolve(content)
+	decl = sem_em_find(resolved, lines, 2, 'free')
+	assert decl.len == 1, 'free resolved token, got ${decl.len}: ${resolved}'
+	assert decl[0].type_idx == sem_tok_method, 'free resolved stays method, got ${decl[0].type_idx}'
+	decl = sem_em_find(resolved, lines, 3, 'error')
+	assert decl.len == 1, 'error resolved token, got ${decl.len}: ${resolved}'
+	assert decl[0].type_idx == sem_tok_method, 'error resolved stays method, got ${decl[0].type_idx}'
+}
+
 // Dotted enum value uses resolve to enumMember from the file's own enum under
 // the resolver, while a genuine struct field stays a field, a method call
 // stays a method, and a builtin `.len` stays a field.
