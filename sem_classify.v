@@ -161,6 +161,16 @@ fn classify_v_tokens(lines []string, lexed []LexToken, mut state ClassifyState) 
 					}
 				} else if bound_ok {
 					bind := bound or { Binding{} }
+					// A name that is also an import alias / module read as `namespace`
+					// in classify_v_identifier_at, because `import a { ... }` registers
+					// `a` as a bare verbatim module name. A binding in scope (a
+					// trailing-closure param `a`/`b`/`it`, a guard `v`, or any shadowing
+					// local or parameter) out-scopes the file-level alias, so such a use
+					// is a variable, not a namespace. Dropping it back to `variable`
+					// re-enters the receiver/parameter/synthetic/mutable handling below.
+					if tok_type == sem_tok_namespace {
+						tok_type = sem_tok_variable
+					}
 					// A receiver/parameter binding identifies the token as that
 					// kind wherever it appears in its scope. The local heuristic
 					// answers `variable` (usual) or `type`. `variable` is upgraded

@@ -1022,3 +1022,51 @@ fn test_synthetic_bindings_carry_synthetic_modifier() {
 		}
 	}
 }
+
+// REPRO-A: an import alias whose name collides with a trailing-closure param.
+// The import-alias/module name `a` must not shadow a trailing-closure or bare
+// higher-order call parameter named `a`/`b`/`it`: inside those calls the name is
+// a synthetic variable, while the import declaration itself stays a namespace.
+fn test_repro_alias_shadowing() {
+	content := 'import a { No, boo }\n\nfn main() {\n\tarr := [3, 1, 2]\n\tarr.sort(a, b) { return a > b }\n\tarr.filter(it.str() == "x")\n}\n'
+	lines := content.split_into_lines()
+	tokens := tokenize_v_source(content)
+	// The `import a` declaration name is a module namespace.
+	for t in tokens {
+		if t.line == 0 && lines[0][t.start..t.start + t.length] == 'a' {
+			assert t.type_idx == sem_tok_namespace, 'import alias declaration, got type ${t.type_idx}'
+		}
+	}
+	// Every `a`/`b`/`it` use inside the sort/filter calls is variable + synthetic.
+	use_lines := [4, 4, 4, 4, 5]
+	use_words := ['a', 'b', 'a', 'b', 'it']
+	for i, l in use_lines {
+		for t in tokens {
+			if t.line == l && lines[l][t.start..t.start + t.length] == use_words[i]
+				&& t.type_idx != sem_tok_namespace {
+				assert t.type_idx == sem_tok_variable, '${use_words[i]} use at L${l} got type ${t.type_idx}, want variable: ${tokens}'
+				assert t.mod_bits & sem_mod_synthetic != 0, '${use_words[i]} use at L${l} missing synthetic, mods=${t.mod_bits}'
+			}
+		}
+	}
+}
+
+// Bare `.sorted`/`.filter` calls without a trailing block still bind `a`/`b`/`it`
+// as synthetic (the user's reported playground form), even when `a` shadows an
+// import alias.
+fn test_repro_bare_call_forms() {
+	content := 'import a { No, boo }\n\nfn main() {\n\tmut arr := [10]\n\tarr.sorted(a > b)\n\tarr.filter(it.str() == "go")\n}\n'
+	lines := content.split_into_lines()
+	tokens := tokenize_v_source(content)
+	for name in ['a', 'b', 'it'] {
+		mut found := false
+		for t in tokens {
+			if lines[t.line][t.start..t.start + t.length] == name && t.line >= 3 {
+				found = true
+				assert t.type_idx == sem_tok_variable, '${name} (line ${t.line}) got type ${t.type_idx}, want variable: ${tokens}'
+				assert t.mod_bits & sem_mod_synthetic != 0, '${name} (line ${t.line}) missing synthetic, mods=${t.mod_bits}'
+			}
+		}
+		assert found, 'expected a synthetic use of ${name} in the bare higher-order calls'
+	}
+}
