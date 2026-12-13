@@ -983,3 +983,42 @@ fn test_classify_targeted_import_items_all_kinds_not_namespace() {
 	plain := sem_em_find(tokens, lines, 2, 'plain')
 	assert plain.len == 1 && plain[0].type_idx == sem_tok_namespace, 'plain import module alias stays namespace'
 }
+
+// The synthetic bindings FactBuilder generates (Part 3) — `it`/`a`/`b` for a
+// chain-method trailing closure, the `x` of an `if x := ...` guard, and `err`
+// in an `or`/guard `else` — are read-only source-never-declared variables. The
+// classifier marks them with a new `readonly` modifier (bit 4), wired into the
+// legend so the wire shape grows by exactly one entry at the documented
+// 4-modifier baseline.
+fn test_synthetic_bindings_carry_readonly_modifier() {
+	assert semantic_token_modifiers() == ['declaration', 'constant', 'mutable', 'defaultLibrary',
+		'readonly']
+	assert sem_mod_readonly == 1 << 4
+	content := 'fn main() {\n\tnums := [3, 1, 2]\n\tnums.sort(a, b) { return a < b }\n\tread := os.read_file("f") or { eprintln(err) }\n\tif v := check() { println(v) }\n}\n'
+	lines := content.split_into_lines()
+	tokens := tokenize_v_source(content)
+	// `a`/`b` of the sort closure body are synthetic read-only locals. Their uses
+	// inside the block (`return a < b`, columns >= the block `{`) carry `readonly`;
+	// the `(a, b)` parameter names before the `{` are outside the block scope.
+	for t in tokens {
+		if t.line == 2 && t.start >= 17 && (lines[2][t.start..t.start + t.length] == 'a'
+			|| lines[2][t.start..t.start + t.length] == 'b') {
+			assert t.type_idx == sem_tok_variable, 'a/b are variables, got ${t.type_idx}'
+			assert t.mod_bits & sem_mod_readonly != 0 && t.mod_bits & sem_mod_mutable == 0, 'a/b carry readonly (not mutable), got ${t.mod_bits}'
+		}
+	}
+	// `err` inside the `or { }` block is synthetic and read-only.
+	for t in tokens {
+		if t.line == 3 && lines[3][t.start..t.start + t.length] == 'err' {
+			assert t.type_idx == sem_tok_variable, 'err is a variable, got ${t.type_idx}'
+			assert t.mod_bits & sem_mod_readonly != 0, 'err carries readonly, got ${t.mod_bits}'
+		}
+	}
+	// The `v` of the `if v := ... { }` guard is synthetic and read-only; its uses
+	// inside the block inherit the binding, so every `v` token carries it.
+	for t in tokens {
+		if t.line == 4 && lines[4][t.start..t.start + t.length] == 'v' {
+			assert t.mod_bits & sem_mod_readonly != 0, 'guard v carries readonly, got ${t.mod_bits}'
+		}
+	}
+}

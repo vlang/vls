@@ -146,7 +146,8 @@ fn sem_token_stream_invariant(content string, tokens []SemToken) string {
 	// Hoisted out of the token loop: allocating the legend per token would cost
 	// more than the tokenization itself on a large corpus.
 	type_count := semantic_token_types().len
-	allowed_mods := sem_mod_constant | sem_mod_mutable | sem_mod_default_library | sem_mod_declaration
+	allowed_mods := sem_mod_constant | sem_mod_mutable | sem_mod_default_library | sem_mod_declaration |
+		sem_mod_readonly
 	mut prev_line := -1
 	mut prev_end := -1
 	for tok in tokens {
