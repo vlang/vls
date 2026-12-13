@@ -206,7 +206,7 @@ fn (mut b FactBuilder) on_identifier(i int, tok LexToken, text string) {
 	}
 
 	// 4) type body members (struct fields / enum members)
-	if (b.in_type_decl && b.brace_depth == b.type_decl_brace + 1)
+	if (b.in_type_decl && b.type_kind != .alias_ && b.brace_depth == b.type_decl_brace + 1)
 		|| (b.in_anon_type && b.brace_depth == b.anon_type_decl_brace + 1) {
 		b.handle_type_member(i, tok, text)
 		return

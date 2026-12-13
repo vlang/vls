@@ -80,6 +80,92 @@ fn (mut app App) semantic_tokens_for(uri string, content string, mode string) []
 	return resolved
 }
 
+// facts_for_open returns the FileFacts for the open buffer `content` of `uri`,
+// reusing the local (stage 1-2) output of the semantic-token cache entry when the
+// text fingerprint matches. When the text changed it builds stage12_for fresh and
+// caches it (updating the entry's local facts and fingerprint), sharing the
+// cache the semantic-token pipeline owns. The returned facts are read-only and
+// shared with the resolve pass, so callers must not mutate them. This is the
+// single seam the hover/document-highlight/rename features use to read local
+// bindings from FileFacts instead of the text heuristics.
+fn (mut app App) facts_for_open(uri string, content string) &FileFacts {
+	fingerprint := content.hash()
+	app.sem_cache_request_seq++
+	if cached := app.sem_doc_cache[uri] {
+		if cached.fingerprint == fingerprint {
+			mut entry := cached
+			entry.last_request = app.sem_cache_request_seq
+			app.sem_doc_cache[uri] = entry
+			return &entry.local.facts
+		}
+	}
+	if uri !in app.sem_doc_cache && app.sem_doc_cache.len >= sem_cache_max_entries {
+		app.evict_sem_cache()
+	}
+	// Reuse the existing entry when present so any already-resolved tokens and the
+	// resolved generation are kept (a later resolve pass decides whether they are
+	// still valid by the index generation); otherwise add a fresh one.
+	if existing := app.sem_doc_cache[uri] {
+		mut entry := existing
+		entry.fingerprint = fingerprint
+		entry.local = stage12_for(content)
+		entry.last_request = app.sem_cache_request_seq
+		app.sem_doc_cache[uri] = entry
+		return &entry.local.facts
+	}
+	mut entry := SemDocCache{
+		fingerprint:         fingerprint
+		local:               stage12_for(content)
+		resolved_generation: app.index_generation
+		last_request:        app.sem_cache_request_seq
+	}
+	app.sem_doc_cache[uri] = entry
+	return &entry.local.facts
+}
+
+// visible_facts_bindings returns, for the open buffer `content` of `uri`, every
+// local binding FileFacts makes visible at byte column `byte_col` of `line`, as
+// a LocalBinding. Like the text heuristic it returns, it mirrors the scope
+// resolution that the resolver's binding_at uses: a scope walk from the
+// innermost covering scope up to the file scope, deduped by name with the
+// innermost scope winning. Param/receiver and synthetic bindings carry their
+// FileFacts decl column, so callers get a uniform (name, decl_line, decl_col)
+// identity (item 26 normalization).
+fn (mut app App) visible_facts_bindings(uri string, content string, line int, byte_col int) []LocalBinding {
+	facts := app.facts_for_open(uri, content)
+	return file_facts_visible_bindings(facts, line, byte_col)
+}
+
+// file_facts_visible_bindings converts the FileFacts scope walk at a byte
+// position into LocalBindings, innermost-scope-wins, deduped by name. It is the
+// shared implementation both hover and document-highlight use.
+fn file_facts_visible_bindings(facts &FileFacts, line int, byte_col int) []LocalBinding {
+	mut result := []LocalBinding{}
+	if facts.scopes.len == 0 {
+		return result
+	}
+	mut cur := facts.scope_at(line, byte_col)
+	mut seen := map[string]bool{}
+	for cur >= 0 && cur < facts.scopes.len {
+		scope := facts.scopes[cur]
+		for name, b in scope.bindings {
+			if b.decl_line < line || (b.decl_line == line && b.decl_col <= byte_col) {
+				if name !in seen {
+					seen[name] = true
+					result << LocalBinding{
+						name:   name
+						line:   b.decl_line
+						column: b.decl_col
+						typ:    b.typ
+					}
+				}
+			}
+		}
+		cur = facts.scopes[cur].parent
+	}
+	return result
+}
+
 // evict_sem_cache drops the least-recently-used half of the semantic-token cache,
 // keeping it bounded (section 8.2).
 fn (mut app App) evict_sem_cache() {

@@ -824,6 +824,43 @@ fn (mut app App) written_binding_type(uri string, content string, lines []string
 	return app.written_declaration_type(uri, content, rhs, position)
 }
 
+// anon_param_written_type returns the type written right after an anonymous
+// function literal's parameter `name` in its own signature (`fn (ptr &Point)`),
+// preserving sigils such as `&`, `?` and `!` that the bare FileFacts Binding.typ
+// drops (`&Point` reduces to `Point` in the model). The signature may span lines:
+// the continuation is joined until the parameter paren group or a `,`/`{` closes,
+// then the first full type after the name is read. '' when the type cannot be
+// told, so the caller falls back to the FileFacts bare type.
+fn anon_param_written_type(lines []string, decl_line int, decl_col int, name string) string {
+	if decl_line < 0 || decl_line >= lines.len {
+		return ''
+	}
+	after := decl_col + name.len
+	text := if after <= lines[decl_line].len {
+		lines[decl_line][after..].trim_space()
+	} else {
+		''
+	}
+	if text == '' {
+		return ''
+	}
+	mut cut := text.len
+	mut depth := 0
+	for i in 0 .. text.len {
+		c := text[i]
+		if c == `(` {
+			depth++
+		} else if c == `)` && depth > 0 {
+			depth--
+		} else if (c == `)` || c == `,` || c == `{`) && depth == 0 {
+			cut = i
+			break
+		}
+	}
+	typ, _ := type_at(text[..cut], 0)
+	return typ
+}
+
 // written_declaration_type returns the type that the right-hand side of a
 // declaration names in the source (`&Point{}` gives `&Point`, `[3]int{}`,
 // `map[string]int{}`, `i64(5)`, and `5` gives `int`), or '' when naming it would
@@ -3336,19 +3373,38 @@ fn (mut app App) infer_binding_type_at_position(uri string, content string, rece
 	if use_line < 0 || use_line >= lines.len || use_position.char < 0 {
 		return ''
 	}
+	// Read the innermost visible binding of `receiver` from FileFacts (column-aware
+	// scope resolution) instead of the text heuristics. facts_byte_col is the byte
+	// column the FileFacts decl columns are expressed in.
 	mut has_active_binding := false
 	mut active_binding := LocalBinding{}
 	mut active_declaration_columns := map[int][]int{}
-	bindings := app.local_scope_bindings(content, use_position)
-	for i := bindings.len - 1; i >= 0; i-- {
-		binding := bindings[i]
-		if binding.name == receiver {
-			has_active_binding = true
-			active_binding = binding
-			if binding.column >= 0 {
-				active_declaration_columns[binding.line] << binding.column
+	facts_byte_col := encoded_col_to_byte(lines[use_line], use_position.char, app.position_encoding)
+	active_facts := app.facts_for_open(uri, content)
+	if b := active_facts.binding_at(receiver, use_line, facts_byte_col) {
+		has_active_binding = true
+		active_binding = LocalBinding{
+			name:   b.name
+			line:   b.decl_line
+			column: b.decl_col
+			// Only the anonymous parameters of a function literal (a closure's own
+			// `(x Listener)` signature) carry a type the textual written_binding_type
+			// could not read: it only scans a real function's header. Everything else
+			// (a real parameter, a receiver, a `:=` local) keeps the textual inference,
+			// so an inferred local like `value := missing_function(1)` never wins a
+			// wrong constructor type from the model. The closure's own written type
+			// keeps its sigils (`&`, `?`, `!`), which the bare FileFacts Binding.typ
+			// drops (`&Point` reduces to `Point`), so a `ptr &Point` hover stays
+			// `ptr &Point`; the bare type is only the fallback when none is written.
+			typ:    if b.anon {
+				a := anon_param_written_type(lines, b.decl_line, b.decl_col, b.name)
+				if a != '' { a } else { b.typ }
+			} else {
+				''
 			}
-			break
+		}
+		if b.decl_col >= 0 {
+			active_declaration_columns[b.decl_line] << b.decl_col
 		}
 	}
 	if !has_active_binding {

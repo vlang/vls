@@ -427,6 +427,20 @@ fn (b &FactBuilder) comma_list_ends_with_decl_assign(i int) bool {
 		if t.kind == .punct && txt == ':=' {
 			return true
 		}
+		// The lexer splits `:=` into a `:` and a following `=` (see handle_local
+		// assignment), so a multi-target declaration `a, b := ...` reaches this
+		// scan as `:` then `=` rather than one `:=` token. Recognize the split form
+		// so the first (`left`) and every middle name of `left, right := ...`
+		// bind. The closing `)` of the first function-typed argument must not be
+		// confused with the assignment: only a `:` directly before `=` counts.
+		if t.kind == .punct && txt == ':' {
+			j++
+			limit++
+			if j < b.tokens.len && b.tokens[j].kind == .punct && b.token_text(b.tokens[j]) == '=' {
+				return true
+			}
+			return false
+		}
 		if t.kind == .punct && txt == ',' {
 			j++
 			limit++
