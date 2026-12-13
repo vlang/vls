@@ -3,14 +3,14 @@ module main
 import os
 import time
 
-// Phase 5: the per-document semantic-token cache (section 8.2/8.3). These tests
-// prove invalidation correctness — the same text and index generation reuse the
-// cached result, an edit or index change recomputes the affected stage, didClose
-// drops the entry, and the map stays LRU-bounded — plus an A/B p50/p95 latency
-// comparison against the uncached pipeline on the same source.
+// Tests for the per-document semantic-token cache. They prove invalidation
+// correctness — the same text and index generation reuse the cached result, an
+// edit or index change recomputes only the affected step, didClose drops the
+// entry, and the map stays LRU-bounded — plus an A/B p50/p95 latency comparison
+// against the uncached pipeline on the same source.
 
-// sem_test_cache_app_resolve is the uncached phase 4 path used as the A/B
-// baseline: resolve_local over a fresh stage-1/2 pass. Test-only, so the
+// sem_test_cache_app_resolve is the uncached path used as the A/B baseline:
+// resolve_local over a fresh lex/facts/classify pass. Test-only, so the
 // production build never compiles it and emits no "unused function" notice.
 fn sem_test_cache_app_resolve(mut app App, uri string, content string, mode string) []SemToken {
 	s := build_stage_local(content)
@@ -53,7 +53,7 @@ fn test_sem_cache_same_version_reuses() {
 	a := app.semantic_tokens_for(uri, content, 'full')
 	entry0 := app.sem_doc_cache[uri]
 	assert entry0.fingerprint == content.hash()
-	assert entry0.local.local.len > 0, 'cache holds stage 1-2 local tokens'
+	assert entry0.local.local.len > 0, 'cache holds the parsed local tokens'
 	// A second identical request must be served from cache: result equal, entry
 	// not replaced (generation unchanged).
 	b := app.semantic_tokens_for(uri, content, 'full')
@@ -85,9 +85,9 @@ fn test_sem_cache_edit_invalidates() {
 }
 
 // test_sem_cache_generation_moves_reuses_text verifies an index-generation change
-// with unchanged text re-resolves without re-lexing: the stage 1-2 output kept in
-// the cache is still the original text's, and the resolved tokens reflect the new
-// generation, while the fingerprint (text identity) stays the same.
+// with unchanged text re-resolves without re-lexing: the parsed text output kept
+// in the cache is still the original text's, and the resolved tokens reflect the
+// new generation, while the fingerprint (text identity) stays the same.
 fn test_sem_cache_generation_moves_reuses_text() {
 	mut app := sem_cache_app()
 	uri := sem_cache_uri('genmove')
@@ -100,7 +100,7 @@ fn test_sem_cache_generation_moves_reuses_text() {
 	entry := app.sem_doc_cache[uri]
 	assert entry.fingerprint == content.hash(), 'text identity unchanged across a generation move'
 	assert entry.resolved_generation == app.index_generation
-	assert entry.local.local.len > 0, 'stage 1-2 output reused, not rebuilt'
+	assert entry.local.local.len > 0, 'parsed text output reused, not rebuilt'
 }
 
 // test_sem_cache_didclose_drops verifies didClose (drop_sem_cache) removes the
@@ -135,9 +135,9 @@ fn test_sem_cache_bound_holds() {
 }
 
 // test_sem_cache_ab_latency measures the A/B gap: the uncached pipeline
-// (`resolve_local` over build_stage_local, the phase 4 path) versus the post-change
-// cached path (semantic_tokens_for on a warm cache), reporting p50/p95 for both
-// on a representative multi-function source. The gate reports these numbers and
+// (`resolve_local` over build_stage_local) versus the cached path
+// (semantic_tokens_for on a warm cache), reporting p50/p95 for both on a
+// representative multi-function source. The gate reports these numbers and
 // asserts the warm cached p50 stays well within budget.
 fn test_sem_cache_ab_latency() {
 	mut app := sem_cache_app()
@@ -177,7 +177,7 @@ fn test_sem_cache_ab_latency() {
 	p95_base := f64(baseline_sorted[(baseline_sorted.len * 95) / 100]) / 1000.0
 	p50_cached := f64(cached_sorted[cached_sorted.len / 2]) / 1000.0
 	p95_cached := f64(cached_sorted[(cached_sorted.len * 95) / 100]) / 1000.0
-	println('semantic-tokens phase 5 A/B latency: uncached p50=${p50_base:.3} ms/' +
+	println('semantic-token cache A/B latency: uncached p50=${p50_base:.3} ms/' +
 		'p95=${p95_base:.3} ms, warm-cache p50=${p50_cached:.3} ms/p95=${p95_cached:.3} ms')
 	// The warm cached path must beat the uncached baseline and stay within budget.
 	assert p50_cached < p50_base, 'warm cache p50 = ${p50_cached:.2} ms must beat the uncached baseline'

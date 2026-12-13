@@ -4,17 +4,16 @@ import json2
 import os
 import time
 
-// Phase 3 resolver fixture tests (semantic-tokens architecture sections 6-9).
-// Each fixture is a single-file module: the resolver operates only on a file's
-// own declarations, so a fixture is self-contained and needs no compiler. The
-// assertions read type_idx/mod_bits exactly as the encoder would; spans are
-// covered separately.
+// Resolver fixture tests. Each fixture is a single-file module: the resolver
+// operates only on a file's own declarations, so a fixture is self-contained and
+// needs no compiler. The assertions read type_idx/mod_bits exactly as the
+// encoder would; spans are covered separately.
 
-// sem_test_resolve is the pure stage 3 pipeline used by the fixtures: lex, build
-// facts, classify, then correct provisional tokens from the file's own module
-// table. It lives in _test scope (the caller-visible `resolve_file_tokens`
-// wrapper was removed from production), so the production build never compiles
-// it and no "unused function" notice is emitted.
+// sem_test_resolve is the file-only resolution pipeline used by the fixtures:
+// lex, build facts, classify, then correct provisional tokens from the file's
+// own module table. It lives in _test scope (the caller-visible
+// `resolve_file_tokens` wrapper was removed from production), so the production
+// build never compiles it and no "unused function" notice is emitted.
 fn sem_test_resolve(content string) []SemToken {
 	s := build_stage_local(content)
 	mut r := new_resolver(build_module_table(&s.facts), s.lines)
@@ -56,7 +55,7 @@ fn test_resolver_bare_function_reference() {
 }
 
 // resolve_bare treats a file const as a constant and a file global as a global,
-// from the file's own module table alone (section 6.1).
+// from the file's own module table alone.
 fn test_resolver_bare_const_and_global() {
 	content := 'const MaxValue = 10\n' +
 		'__global counter int\n' +
@@ -120,7 +119,7 @@ fn test_resolver_unresolved_call_keeps_function_but_type_demotes() {
 }
 
 // A reference to a file const keeps its `variable` kind and gains the constant
-// modifier through the classifier's bound path (already phase 2 final).
+// modifier through the classifier's bound path.
 fn test_resolver_const_reference_stable() {
 	content := 'const MaxValue = 10\n' +
 		'fn main() { n := MaxValue }\n'
@@ -196,7 +195,7 @@ fn test_resolver_method_reference_is_method() {
 // A field access on a receiver typed as a file struct is a `property`. The
 // classifier already gives `.x` (no call parens) a `property`, so the resolver
 // keeps it stable. (The analogous callable-field and method-reference swaps are
-// covered above; `mut:` field mutability is a phase 4 concern.)
+// covered above; `mut:` field mutability is an app-aware concern.)
 fn test_resolver_field_access_is_property() {
 	content := 'struct Vec2 { mut:\n\tx int\n}\n' +
 		'fn (v Vec2) set() { v.x = 1 }\n'
@@ -227,7 +226,7 @@ fn test_resolver_preserves_spans() {
 // ============================================================================
 // Merged from sem_resolve_arg_mut_test.v
 // ============================================================================
-// Bug 2 (follow-up on feat/sem-tok item 12): a `mut:` field accessed on an
+// Bug 2 (follow-up fix): a `mut:` field accessed on an
 // IMMUTABLE `:=` local becomes a function-call ARGUMENT (`f := new_fixture()`
 // then `uses(mut f.app, f.main_uri)`). The bare receiver's binding type is
 // mis-derived by the facts builder as the constructor *function name*
@@ -592,28 +591,29 @@ fn test_sem_tok_cross_file_enum_value_classification() {
 // ============================================================================
 // Merged from sem_resolve_import_test.v
 // ============================================================================
-// Phase 4 three-file fixture: an imported module spread across three source
-// files (two in the imported module plus the importer), proving that the
-// app-aware resolver resolves a type, function, const, `pub __global` and a
-// `pub mut:` field across module boundaries without ever running a compiler.
+// Three-file fixture: an imported module spread across three source files (two
+// in the imported module plus the importer), proving that the app-aware resolver
+// resolves a type, function, const, `pub __global` and a `pub mut:` field across
+// module boundaries without ever running a compiler.
 //
 // The resolver reads only the in-memory index, so the fixture indexes the two
 // module files with build_index_entry (the same call the server's indexer
 // makes) and resolves the importer's tokens against them.
 
-// sem_test_p4_baseline is the pure stage 3 pipeline (lex, facts, classify,
-// module-table correct) used as the latency baseline for the phase 4 budget. It
-// is test-only, so the production build never compiles it and emits no
-// "unused function" notice.
+// sem_test_p4_baseline is the file-only pipeline (lex, facts, classify,
+// module-table correct) used as the latency baseline against the app-aware
+// resolver. It is test-only, so the production build never compiles it and emits
+// no "unused function" notice.
 fn sem_test_p4_baseline(content string) []SemToken {
 	s := build_stage_local(content)
 	mut r := new_resolver(build_module_table(&s.facts), s.lines)
 	return r.correct(&s.facts, s.local, s.lines)
 }
 
-// sem_test_p4_app is the app-aware phase 4 resolver used by the latency gate:
-// resolve_local over a fresh stage-1/2 pass. Test-only, mirroring the former
-// resolve_tokens_app wrapper without placing request-path code in production.
+// sem_test_p4_app is the app-aware resolver used by the latency gate:
+// resolve_local over a fresh lex/facts/classify pass. Test-only, mirroring the
+// former resolve_tokens_app wrapper without placing request-path code in
+// production.
 fn sem_test_p4_app(mut app App, uri string, content string, mode string) []SemToken {
 	s := build_stage_local(content)
 	return resolve_local(mut app, uri, content, mode, &s)
@@ -839,10 +839,9 @@ fn sem_tok_p4_median_ms(elapsed []i64) f64 {
 
 // test_semantic_tokens_p4_latency_budget measures warm per-request time for the
 // pure baseline (`sem_test_p4_baseline`) and the app-aware resolver
-// (`sem_test_p4_app`) over the same importer source, and asserts
-// the resolver keeps the Phase 4 p50 within budget. It prints the figures so
-// the gate's "latency measured + reported" requirement is met from a committed
-// test.
+// (`sem_test_p4_app`) over the same importer source, and asserts the app-aware
+// p50 stays within budget. It prints the figures so the "latency measured +
+// reported" requirement is met from a committed test.
 fn test_semantic_tokens_p4_latency_budget() {
 	root := sem_tok_p4_dir_for('latency')
 	f := sem_tok_p4_new(root)
@@ -867,7 +866,7 @@ fn test_semantic_tokens_p4_latency_budget() {
 	}
 	p50_base := sem_tok_p4_median_ms(baseline_us)
 	p50_app := sem_tok_p4_median_ms(app_us)
-	println('semantic-tokens phase 4 latency: pure p50=${p50_base:.2} ms, ' +
+	println('semantic-token resolve latency: file-only p50=${p50_base:.2} ms, ' +
 		'app-aware p50=${p50_app:.2} ms (budget ≤ 2 ms)')
 	assert p50_app <= 2.0, 'resolve app p50 ${p50_app:.2} ms exceeds the 2 ms budget'
 }
@@ -969,7 +968,7 @@ fn test_semantic_tokens_import_chain_nested_mut_field() {
 
 // --- Unindexed imported module (first-request) mutability ------------------
 //
-// The Phase 4 resolver reads imported-module member facts from the in-memory
+// The app-aware resolver reads imported-module member facts from the in-memory
 // index via `build_app_resolve_ctx`. On a real server the imported module may
 // not have been background-indexed by the time the semantic-tokens request
 // arrives, so the resolver must shallow-index the imported module's directory
@@ -1020,7 +1019,7 @@ fn main() {
 }
 '
 
-// sem_unindexed_import_app resolves the importer through the app-aware phase 4
+// sem_unindexed_import_app resolves the importer through the app-aware
 // resolver exactly as `sem_chain_import_app` does, so the primary fix's
 // `ensure_dir_shallow_indexed` runs inside `build_app_resolve_ctx`.
 fn sem_unindexed_import_app(mut app App, uri string, content string) []SemToken {
@@ -1826,13 +1825,13 @@ fn main() {
 }
 
 // ---------------------------------------------------------------------------
-// Plan 8: module-qualified names used WITHOUT a call paren re-confirmed through
-// the app-aware (phase-4) resolver. The classifier now provisionally emits
-// `sem_tok_type` for a no-paren alias-qualified name; phase-4 `resolve_qualified`
-// must still demote an uncalled function to `function` and re-apply the const /
-// global modifiers, so a classify-only improvement never regresses the resolved
-// output. The fixture reuses the indexed `geom` module (make fn, magic const,
-// counter global, Point/Rect structs) from `sem_tok_p4_new`.
+// Module-qualified names used WITHOUT a call paren re-confirmed through
+// the app-aware resolver. The classifier now provisionally emits
+// `sem_tok_type` for a no-paren alias-qualified name; the resolver's
+// `resolve_qualified` must still demote an uncalled function to `function` and
+// re-apply the const / global modifiers, so a classify-only improvement never
+// regresses the resolved output. The fixture reuses the indexed `geom` module
+// (make fn, magic const,
 // ---------------------------------------------------------------------------
 
 // sem_tok_p4_uncalled_main names a function, const and global through the `as g`
@@ -2238,7 +2237,7 @@ pub fn boo() int {
 
 // sem_p12_samedir_resolve writes `imported.v` (module a) as a SAME-DIRECTORY
 // sibling of `main.v` (module main, no `a/` subdir), indexes the sibling and
-// resolves `main_src` with the app-aware phase-4 resolver, returning the tokens
+// resolves `main_src` with the app-aware resolver, returning the tokens
 // and the temp root for cleanup.
 fn sem_p12_samedir_resolve(main_src string) ([]SemToken, string) {
 	dir := sem_tok_p4_dir_for('p12same')
@@ -2304,7 +2303,7 @@ fn foo(x No) int {
 // ============================================================================
 // Merged from sem_resolve_loop_mut_test.v
 // ============================================================================
-// Bug 1 (follow-up on feat/sem-tok item 11): a `mut:` field accessed on an
+// Bug 1 (follow-up fix): a `mut:` field accessed on an
 // IMMUTABLE for-loop variable drops its `mutable` modifier while `:=` locals,
 // `mut` locals and function params keep it. This is a same-file local
 // struct-field access (no import / cross-module involvement).
@@ -2531,7 +2530,7 @@ fn test_semantic_tokens_loop_mut_field_real_handler() {
 // ============================================================================
 // Merged from sem_resolve_param_interface_test.v
 // ============================================================================
-// Phase 4 fixtures for the two follow-up mutability losses:
+// App-aware fixtures for the two follow-up mutability losses:
 //
 //  1. A `pub mut:` struct field read through a MODULE-QUALIFIED parameter loses
 //     `mutable` (the param binding stored only the qualifier, `geom`, rather
@@ -2595,7 +2594,7 @@ fn keep(k geom.Keep) string {
 '
 
 // sem_param_local is the same-file interface case: the interface and its use
-// share one document, so `build_member_mutability` indexes it and the phase 3
+// share one document, so `build_member_mutability` indexes it and the file-local
 // table resolves the field.
 const sem_param_local = 'module main
 
@@ -2615,7 +2614,7 @@ fn other() int {
 }
 '
 
-// sem_param_app is the app-aware phase 4 resolver over a fresh stage-1/2 pass,
+// sem_param_app is the app-aware resolver over a fresh lex/facts/classify pass,
 // self-contained so this test file compiles and runs as its own binary.
 fn sem_param_app(mut app App, uri string, content string) []SemToken {
 	s := build_stage_local(content)
@@ -3178,7 +3177,7 @@ fn main() {
 // Two-file SAME-module fixture: one file declares a `pub mut:` struct and a
 // plain struct (plus a method), the sibling file accesses both through
 // constructor-init locals. Because V never imports its own module, this is the
-// cross-file case the phase-4 corpus missed: field mutability, plain fields and
+// cross-file case the app-aware path covers: field mutability, plain fields and
 // methods declared in a sibling file must still resolve, from the in-memory
 // index alone, without an `import` or a compiler.
 //
@@ -3212,7 +3211,7 @@ fn f() int {
 }
 '
 
-// sem_same_app is the app-aware phase 4 resolver over a fresh stage-1/2 pass,
+// sem_same_app is the app-aware resolver over a fresh lex/facts/classify pass,
 // mirroring sem_test_p4_app but self-contained so this test file, which V test
 // compiles as its own binary, can run alone.
 fn sem_same_app(mut app App, uri string, content string) []SemToken {
