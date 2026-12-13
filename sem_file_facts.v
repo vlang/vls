@@ -545,6 +545,22 @@ fn (mut b FactBuilder) on_keyword(i int, tok LexToken, text string) {
 		b.handle_type_member(i, tok, text)
 		return
 	}
+	// A struct/union/interface field whose name is a V keyword (`struct S { type int }`,
+	// `union U { match int }`) lexes as a keyword, so it never reaches
+	// `on_identifier`'s field-member path. Route such a keyword at a field-name
+	// position into the same member handling so the facts record it as a field,
+	// exactly like the enum-value branch above. Section labels (`mut`/`pub`) and
+	// an anonymous inline struct/union field TYPE are kept out so they keep their
+	// own meaning (see the match below); every other keyword at a field-name
+	// position is a genuinely keyword-named field.
+	if b.in_type_decl
+		&& b.type_kind in [.struct_, .interface_]
+		&& b.brace_depth == b.type_decl_brace + 1
+		&& text !in ['mut', 'pub', 'struct', 'union']
+		&& b.is_struct_field_name(i) {
+		b.handle_type_member(i, tok, text)
+		return
+	}
 	match text {
 		'module' {
 			if b.is_top_level() {

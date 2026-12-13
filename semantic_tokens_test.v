@@ -136,7 +136,7 @@ fn test_enum_member_declaration_is_enum_member() {
 // and after resolution; a genuine bare use of the builtin stays a function.
 fn test_method_named_after_builtin_is_method() {
 	content := 'import os\nstruct Foo {}\nfn (f Foo) free() {}\nfn (f Foo) error() {}\n' +
-		'fn main() { _ := os.read_file(\'x\').len }\n'
+		"fn main() { _ := os.read_file('x').len }\n"
 	lines := content.split_into_lines()
 	// Classify-only run: the method declaration names are methods.
 	plain := tokenize_v_source(content)
@@ -157,6 +157,55 @@ fn test_method_named_after_builtin_is_method() {
 	decl = sem_em_find(resolved, lines, 3, 'error')
 	assert decl.len == 1, 'error resolved token, got ${decl.len}: ${resolved}'
 	assert decl[0].type_idx == sem_tok_method, 'error resolved stays method, got ${decl[0].type_idx}'
+}
+
+// A struct/union/interface field whose name shadows a V keyword or builtin is
+// still a `field`, both at its declaration and when accessed through a dot. A
+// keyword-named field (`struct S { type int }`) lexes as a keyword, so it must
+// be routed into field-member handling in the facts builder; a builtin-named
+// field (`free`, `string`) lexes as an identifier, so its declaration already
+// records the member. At a dotted USE the member path decides by the receiver's
+// members, so both stay `field` (never `keyword`/`type`/`function`).
+fn test_keyword_and_builtin_shadowing_fields() {
+	// Declaration positions: keyword- and builtin-named fields across struct,
+	// union and interface are fields with the <declaration> modifier.
+	content := 'struct S {\n\ttype int\n\tfor Foo\n\tfree Foo\n}\nunion U {\n\tmatch Foo\n\tstring int\n}\n' +
+		'interface I {\n\tin Foo\n\tprint Foo\n}\nstruct Foo {}\n'
+	lines := content.split_into_lines()
+	plain := tokenize_v_source(content)
+	// struct: line1=`type int`, line2=`for Foo`, line3=`free Foo`
+	assert sem_em_find(plain, lines, 1, 'type')[0].type_idx == sem_tok_field, 'struct keyword field `type` is a field, got ${sem_em_find(plain, lines, 1, 'type')[0].type_idx}'
+	assert sem_em_find(plain, lines, 2, 'for')[0].type_idx == sem_tok_field, 'struct keyword field `for` is a field, got ${sem_em_find(plain, lines, 2, 'for')[0].type_idx}'
+	assert sem_em_find(plain, lines, 3, 'free')[0].type_idx == sem_tok_field, 'struct builtin field `free` is a field, got ${sem_em_find(plain, lines, 3, 'free')[0].type_idx}'
+	// union: line6=`match Foo`, line7=`string int`
+	assert sem_em_find(plain, lines, 6, 'match')[0].type_idx == sem_tok_field, 'union keyword field `match` is a field, got ${sem_em_find(plain, lines, 6, 'match')[0].type_idx}'
+	assert sem_em_find(plain, lines, 7, 'string')[0].type_idx == sem_tok_field, 'union builtin-type field `string` is a field, got ${sem_em_find(plain, lines, 7, 'string')[0].type_idx}'
+	// interface: line10=`in Foo`, line11=`print Foo`
+	assert sem_em_find(plain, lines, 10, 'in')[0].type_idx == sem_tok_field, 'interface keyword field `in` is a field, got ${sem_em_find(plain, lines, 10, 'in')[0].type_idx}'
+	assert sem_em_find(plain, lines, 11, 'print')[0].type_idx == sem_tok_field, 'interface builtin field `print` is a field, got ${sem_em_find(plain, lines, 11, 'print')[0].type_idx}'
+	// Every declaration carries the <declaration> modifier.
+	mut names := ['type', 'for', 'free', 'match', 'string', 'in', 'print']
+	mut decl_lines := [1, 2, 3, 6, 7, 10, 11]
+	for i in 0 .. names.len {
+		tok := sem_em_find(plain, lines, decl_lines[i], names[i])
+		assert tok.len == 1, '${names[i]}@l${decl_lines[i]} decl present, got ${tok.len}'
+		assert tok[0].mod_bits & sem_mod_declaration != 0, '${names[i]}@l${decl_lines[i]} has <declaration>, got ${tok[0].mod_bits}'
+	}
+	// Dotted USES of keyword- and builtin-named fields stay `field` after resolve.
+	use_content := 'struct S {\n\ttype Foo\n\tfor Foo\n\tfree Foo\n}\nstruct Foo {}\nfn main() {\n\t' +
+		's := S{}\n\t_ = s.type\n\t_ = s.for\n\t_ = s.free\n}\n'
+	use_lines := use_content.split_into_lines()
+	resolved := sem_em_resolve(use_content)
+	// `s.type`/`s.for`/`s.free` are on lines 8, 9, 10.
+	mut use := sem_em_find(resolved, use_lines, 8, 'type')
+	assert use.len == 1, 'dotted use type@l8 present, got ${use.len}: ${resolved}'
+	assert use[0].type_idx == sem_tok_field, 'dotted use type is field, got ${use[0].type_idx}'
+	use = sem_em_find(resolved, use_lines, 9, 'for')
+	assert use.len == 1, 'dotted use for@l9 present, got ${use.len}: ${resolved}'
+	assert use[0].type_idx == sem_tok_field, 'dotted use for is field, got ${use[0].type_idx}'
+	use = sem_em_find(resolved, use_lines, 10, 'free')
+	assert use.len == 1, 'dotted use free@l10 present, got ${use.len}: ${resolved}'
+	assert use[0].type_idx == sem_tok_field, 'dotted use free is field, got ${use[0].type_idx}'
 }
 
 // Dotted enum value uses resolve to enumMember from the file's own enum under
