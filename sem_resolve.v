@@ -4,13 +4,13 @@ module main
 
 import os
 
-// Stage 3 of the semantic-token pipeline: the resolver (semantic-tokens
-// architecture section 6). It upgrades only the provisional tokens the stage 2
-// classifier marked, using this file's own module table built from FileFacts.
-// No compiler and no index are consulted: a symbol a sibling or imported file
-// defines is out of scope until phase 4, and an answer the resolver does not
-// have leaves the heuristic kind in place. Spans are never changed — resolution
-// corrects only type_idx/mod_bits.
+// The resolver: the step that turns the classifier's guesses into definite
+// answers. It upgrades only the tokens the classifier marked provisional, using
+// a module table built from this file's own parse facts. It never consults the
+// compiler or the index: a symbol a sibling or imported file defines is out of
+// scope here, and an answer the resolver cannot give leaves the heuristic kind
+// in place. Spans are never changed — resolution corrects only type_idx/
+// mod_bits.
 
 enum SymbolClass {
 	typ
@@ -45,9 +45,10 @@ mut:
 }
 
 // SemResolver holds the file's module table plus the token context resolution
-// needs. In phase 3 it never touches the index, so no IO or compiler runs on
-// the request path. It deliberately does not own a FileFacts reference: facts
-// are short-lived, so the caller passes them into the correction pass.
+// needs. When resolving a file on its own it never touches the index, so no IO
+// or compiler runs on the request path. It deliberately does not own a
+// FileFacts reference: facts are short-lived, so the caller passes them into
+// the correction pass.
 struct SemResolver {
 	table ModuleTable
 	lines []string
@@ -58,7 +59,7 @@ mut:
 	// alias) for this file, built in resolve_local from the app resolve context.
 	// It lets a bare symbol pulled in by `import a { X }` resolve to its real
 	// class. File-local symbols always win (checked first in resolve_bare). The
-	// pure phase-3 path never populates it, so it stays empty there.
+	// file-only path never populates it, so it stays empty there.
 	imported_bare map[string]SemSymbol
 }
 
@@ -312,14 +313,14 @@ fn (mut r SemResolver) correct(facts &FileFacts, tokens []SemToken, lines []stri
 			mut owner := receiver_type_of(facts, receiver, tok.line, tok.start)
 			// An enum value receiver is often the bare type name (`Color.red`,
 			// `State.for`), which is not a binding with a `typ`. Fall back to the
-			// file's own known types so stage 3 resolves a directly-named enum
-			// receiver without the index.
+			// file's own known types so a directly-named enum receiver resolves
+			// without the index.
 			if owner == '' && receiver in r.table.types {
 				owner = receiver
 			}
 			// A bare shorthand `.red` has no receiver. The file-local table alone
 			// infers its owner when exactly one file enum declares the member;
-			// the app-based (index/match) union lives in the phase-4 path.
+			// the app-aware (index/match) union uses the wider module set.
 			if owner == '' && receiver == '' {
 				owner = r.file_local_enum_owner(word)
 			}
@@ -346,13 +347,12 @@ fn (mut r SemResolver) correct(facts &FileFacts, tokens []SemToken, lines []stri
 }
 
 // ---------------------------------------------------------------------------
-// Phase 4: app-aware resolution. The sections below extend the phase 3 resolver
-// with answers that live outside the file's own module table: imported module
-// symbols (`alias.name`) and receiver types the index can type (via
+// App-aware resolution. This extends the file-local resolver with answers that
+// live outside the file's own module table: imported module symbols
+// (`alias.name`) and receiver types the in-memory index can type (via
 // `expression_type`), including field mutability. It never forces a compiler:
 // an answer the index does not hold (use_compiler) is left to the heuristic.
-// The pure phase 3 pipeline is unchanged, so the corpus baseline and the no-IO
-// resolve path still hold.
+// The file-local pipeline is unchanged, so the no-IO resolve path still holds.
 
 // AppResolveCtx is the server-state a resolution pass may read. It is built
 // from the in-memory index and already-open files only, so building it does not
@@ -382,7 +382,7 @@ mut:
 	// `.success`) whose enum lives in another file resolves through it, exactly
 	// as FileFacts-local enums do through the module table. A member name that
 	// several folded enums declare is ambiguous and records no owner. The
-	// current file's own enums are never recorded here; the phase-3 module
+	// current file's own enums are never recorded here; the file-local module
 	// table answers them and remains the single same-file source.
 	enum_owner map[string]string
 	// enum_members records each enum-member of a cross-file (sibling-module or
@@ -451,7 +451,7 @@ fn build_app_resolve_ctx(mut app App, uri string, import_paths map[string]string
 	// the existing, cached active-source set the request path already uses
 	// elsewhere, so no new disk walk or compile happens here. Folding the current
 	// document's own file is harmless: its members are already answered by the
-	// phase 3 module table.
+	// file-local module table.
 	if module_name != '' {
 		sibling_uris := app.indexed_uris_in_dir(work_dir)
 		if sibling_uris.len > 0 {
@@ -502,13 +502,12 @@ fn build_app_resolve_ctx(mut app App, uri string, import_paths map[string]string
 			// same-directory file whose name differs from its module name
 			// (`imported.v` declaring `module a`): there is no `a/` dir so
 			// `resolve_indexed_import_module_dir` resolves to ''. Fall back to
-			// the current document's directory and fold the exports AND the
-			// member facts of the indexed sibling(s) whose module name matches
-			// `module_path`, exactly as the subdir path below does, so a targeted
-			// `import a { No, boo }` (qualified `a.boo`, bare `boo`/`No`)
-			// resolves to the real class. The directory is first shallow-indexed
-			// so a fresh-session unindexed sibling (the owner's repro) is picked
-			// up by the real on-disk path; it is throttled by
+			// the current document's directory and fold the indexed sibling(s)
+			// whose module name matches `module_path`, exactly as the subdir path
+			// below does, so a targeted `import a { No, boo }` (qualified `a.boo`,
+			// bare `boo`/`No`) resolves to the real class. The directory is
+			// shallow-indexed first so a sibling not yet indexed in this session
+			// is picked up by its real on-disk path; the scan is throttled by
 			// `index_dir_needs_refresh` and never runs a compiler.
 			mut sibling_uris := app.indexed_uris_in_dir(work_dir)
 			if sibling_uris.len == 0 {
@@ -744,9 +743,9 @@ fn (mut r SemResolver) resolve_member_app(ctx &AppResolveCtx, owner string, name
 
 // file_local_enum_owner returns the owning enum type name of a shorthand enum
 // value use (`word` is `.red`'s member text) when exactly one file-local enum
-// declares `word` as an enum_value. It needs no app or index, so the pure
-// phase-3 path can use it. Returns '' when none or more than one file-local
-// enum declares the member (ambiguous).
+// declares `word` as an enum_value. It needs no app or index, so the file-only
+// path can use it. Returns '' when none or more than one file-local enum
+// declares the member (ambiguous).
 fn (r &SemResolver) file_local_enum_owner(word string) string {
 	mut owner := ''
 	mut count := 0
@@ -772,8 +771,8 @@ fn (r &SemResolver) file_local_enum_owner(word string) string {
 // enums. It never runs IO or a compiler: all helpers read the in-memory index
 // and the file's own facts. Returns '' when the owner cannot be inferred.
 fn (mut r SemResolver) shorthand_enum_owner(ctx &AppResolveCtx, mut app App, uri string, content string, lines []string, word string, tok SemToken) string {
-	// File-local table first: cheap, correct for a same-file enum, and used by
-	// the phase-3 `correct` path already.
+	// File-local table first: cheap, correct for a same-file enum, and already
+	// used by the local `correct` path.
 	if r.file_local_enum_owner(word) != '' {
 		return r.file_local_enum_owner(word)
 	}
@@ -830,24 +829,24 @@ fn (mut r SemResolver) shorthand_enum_owner(ctx &AppResolveCtx, mut app App, uri
 	return ''
 }
 
-// StageLocal is the stage 1–2 output a document cache can reuse: lex, the file
-// facts it built, and the local (unresolved) token stream. It depends only on
-// the text, so a resolution-only invalidations (an index change) re-runs stage 3
-// without re-lexing (section 8.3).
+// StageLocal is the text-derived output a document cache can reuse: the split
+// lines, the FileFacts built from them, and the local (unresolved) token
+// stream. It depends only on the text, so when the index moves (a sibling-file
+// edit) resolution can re-run without re-lexing.
 struct StageLocal {
 mut:
 	lines []string
 	facts FileFacts
 	// import_aliases is the alias -> module path map for `content`, parsed once
-	// in build_stage_local and reused by resolution so the expensive line scanner
-	// is not run twice for the same document. It is carried by the sem-tok cache
-	// (SemDocCache keys StageLocal by the content fingerprint), so no global
-	// state is involved.
+	// in build_stage_local and reused by resolution so the expensive line
+	// scanner is not run twice for the same document. It is carried by the
+	// sem-tok cache (SemDocCache keys StageLocal by the content fingerprint),
+	// so no global state is involved.
 	import_aliases map[string]string
 	local          []SemToken
 }
 
-// build_stage_local runs stages 1–2 (lex, facts, classify) over `content` and
+// build_stage_local runs lex, facts-build and classify over `content` and
 // returns the StageLocal the resolver and the document cache reuse. It is the
 // text-only part of the resolver; correctness depends on nothing the index
 // knows, so the cache can hold it across index-generation changes.
@@ -869,9 +868,9 @@ fn build_stage_local(content string) StageLocal {
 	}
 }
 
-// resolve_local runs stage 3–4 over stage 1–2 output: correct provisional tokens
-// from the file's own module table plus imported-module and index answers. Mode
-// 'none' yields nothing.
+// resolve_local runs the full correction pass over a document's StageLocal:
+// correct provisional tokens from the file's own module table plus
+// imported-module and index answers. Mode 'none' yields nothing.
 fn resolve_local(mut app App, uri string, content string, mode string, s &StageLocal) []SemToken {
 	if mode == 'none' {
 		return []SemToken{}
@@ -880,7 +879,7 @@ fn resolve_local(mut app App, uri string, content string, mode string, s &StageL
 		indexed_module_name(content))
 	mut r := new_resolver(build_module_table(&s.facts), s.lines)
 	// Fold the bare targeted-import names from the resolve context into the
-	// resolver so both the phase-3 `correct_bare` and the phase-4 `correct_app`
+	// resolver so both the local `correct_bare` and the app-aware `correct_app`
 	// bare paths type them. Bare keys never contain a dot; qualified `alias.`
 	// keys always do, so a no-dot key is unambiguously a bare targeted name.
 	for key, sym in ctx.import_symbols {
@@ -977,7 +976,7 @@ fn (mut r SemResolver) correct_app(mut app App, uri string, content string, ctx 
 			}
 			// A bare shorthand `.red` has no receiver word. Its owner is inferred
 			// from context: the enclosing match-subject type, or a file-local enum
-			// that declares the member. This is the phase-4 analogue of
+			// that declares the member. This is the app-aware analogue of
 			// `expected_enum_type` / `indexed_enum_members` but from the file's own
 			// module table plus the in-memory index only — no IO or compiler.
 			if owner == '' && receiver == '' {
@@ -1013,10 +1012,11 @@ fn (mut r SemResolver) correct_app(mut app App, uri string, content string, ctx 
 				receiver_expr := member_expression_at_cursor(line_txt, tok.start,
 					app.position_encoding)
 				// Fast path: a simple receiver that is a file-local binding is
-				// typed from the already-parsed `facts` (stage 1) instead of
+				// typed from the already-parsed `facts` (the parse step) instead of
 				// re-scanning the source. `expression_type` -> `operand_type` ->
 				// `local_scope_bindings_in_lines` re-splits and re-scans the whole
-				// file for every provisional member token (the p4 hot cost). We
+				// file for every provisional member token, a significant cost on
+				// the resolve path. We
 				// commit to the facts answer only when its binding `typ` resolves
 				// a real member; a binding whose `typ` is mis-derived (a `:=`
 				// local initialized by a function call carries the function name,
@@ -1098,7 +1098,7 @@ fn (r &SemResolver) correct_bare(mut t SemToken, word string) {
 		t.type_idx = sem_tok_function
 	} else if info.class == .constant {
 		// A const the uppercase heuristic called a `type` demotes to a
-		// variable that carries the constant modifier (section 7).
+		// variable that carries the constant modifier.
 		t.type_idx = sem_tok_variable
 		t.mod_bits |= sem_mod_constant
 	} else if info.class == .global {

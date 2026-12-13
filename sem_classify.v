@@ -2,10 +2,10 @@
 // Use of this source code is governed by a GPL license that can be found in the LICENSE file.
 module main
 
-// Stage 2 of the semantic-token pipeline: the local classifier.
-// `classify_v_tokens` turns the lexer's token stream into semantic tokens,
-// and the helpers below turn one span into a token type and modifier bits
-// from this file alone, with no index and no resolution.
+// The local classifier: the second step of semantic tokenization. It turns the
+// lexer's token stream into semantic tokens using only this file's facts, with
+// no index and no cross-file resolution. The helpers below turn one span into a
+// token type and modifier bits.
 
 // Semantic token type indices — must match the order returned by semantic_token_types().
 const sem_tok_keyword = 0
@@ -29,13 +29,13 @@ const sem_mod_mutable = 1 << 2
 const sem_mod_default_library = 1 << 3
 const sem_mod_synthetic = 1 << 4
 
-// ClassifyState carries the file facts stage 2 classifies with: the FileFacts
-// scope tree replaces the line-based collectors the old interleaved lexer used.
-// Binding lookups walk the scope chain via `facts.binding_at`, so shadowing,
-// block scope and `mut:` scoping come from the model rather than name-keyed
-// maps. `member_at` indexes struct/enum member declaration positions so a field
-// or enum value declaration is classified correctly and a `mut:` field carries
-// the mutable modifier at its declaration site.
+// ClassifyState carries what the classifier needs while it works: the file's
+// parse facts, plus two still-text-only maps. Binding lookups walk the scope
+// chain via `facts.binding_at`, so shadowing, block scope and `mut:` scoping
+// come from the parsed model rather than name-keyed maps. `member_at` indexes
+// struct/enum member declaration positions so a field or enum value declaration
+// is classified correctly and a `mut:` field carries the mutable modifier at its
+// declaration site.
 struct ClassifyState {
 	import_aliases map[string]bool
 	// goto_label_names holds every identifier that a `goto <name>` in the file
@@ -69,10 +69,9 @@ fn build_classify_state(facts FileFacts, import_aliases map[string]bool, goto_la
 	}
 }
 
-// classify_v_tokens is stage 2 of the semantic-token pipeline: it turns the
-// lexical token stream into semantic tokens using only this file's facts. It
-// never re-lexes text — spans come from the LexTokens — and never asks the
-// compiler or the index anything.
+// classify_v_tokens turns the lexical token stream into semantic tokens using
+// only this file's facts. It never re-lexes text — spans come from the LexTokens
+// — and never asks the compiler or the index anything.
 fn classify_v_tokens(lines []string, lexed []LexToken, mut state ClassifyState) []SemToken {
 	mut tokens := []SemToken{}
 	// Attribute bookkeeping re-derived from the stream: `@[`/`[`/`]` delimiters
@@ -126,7 +125,7 @@ fn classify_v_tokens(lines []string, lexed []LexToken, mut state ClassifyState) 
 				is_member_decl := member.name != ''
 				// A token is provisional when the classifier answered it by heuristic
 				// rather than by a binding, member declaration or field/goto label. Only
-				// such tokens are offered to the resolver (section 5.2 step 4).
+				// such tokens are offered to the resolver, which may correct them.
 				provisional := !is_field_label && !is_goto_label && !bound_ok && !is_member_decl
 					&& tok_type in [sem_tok_type, sem_tok_function, sem_tok_method, sem_tok_field,
 						sem_tok_variable]
@@ -231,13 +230,10 @@ fn classify_v_tokens(lines []string, lexed []LexToken, mut state ClassifyState) 
 					// A binding FactBuilder synthesized — an implicit `it`/`a`/`b`
 					// for a higher-order method trailing closure, the `x` of an
 					// `if x := ...` guard, or `err` in an `or`/guard `else` — is a
-					// read-only, source-never-declared variable. Mark it with the
-					// `synthetic` modifier so clients can tell synthetic bindings
-					// from source-written variables; the LSP meaning — the value is
-					// read, never assigned — is accurate. A `mut` guard
-					// (`if mut n := ...`) is deliberately excepted: its `n` is
-					// reassigned, so it carries `mutable`, never `synthetic` (both
-					// would contradict the LSP semantics of the two modifiers).
+					// read-only, source-never-declared variable. Mark it `synthetic`
+					// so clients can tell it from a source-written variable. A `mut`
+					// guard (`if mut n := ...`) is excepted: its `n` is reassigned,
+					// so it carries `mutable`, never `synthetic`.
 					if bound_ok && (tok_type == sem_tok_variable || tok_type == sem_tok_parameter
 						|| tok_type == sem_tok_receiver_parameter)
 						&& mod_bits & sem_mod_mutable == 0 {
@@ -471,10 +467,8 @@ fn classify_v_identifier_at(line string, start int, end int, word string, import
 	// word that follows a real member-access dot into the resolver's member
 	// path (field/method) before consulting `classify_v_identifier`. This lets
 	// a struct/interface field named after a builtin type or function
-	// (`x.int`, `e.bool`, `f.print`) be the field it is, and leaves `.int` to
-	// mean "the field, and only the field" (never the type `int`). A
-	// range-operator dot is not a member access, so a range bound is never
-	// routed here.
+	// (`x.int`, `e.bool`, `f.print`) be the field it is. A range-operator dot
+	// is not a member access, so a range bound is never routed here.
 	member_dot := prev >= 0 && line[prev] == `.` && !is_range_operator_dot(line, prev)
 	if member_dot {
 		if call_paren_follows(line, end) {

@@ -281,11 +281,10 @@ fn (mut b FactBuilder) collect_goto_labels() {
 	}
 }
 
-// The FactBuilder (built by build_file_facts)
-// consumes the stage-1 lexical token stream and produces FileFacts: a scope
-// tree of bindings, struct/enum members, function signatures and imports used
-// by the stage-2 classifier and the resolver. The methods below are grouped by
-// concern but all mutate the single FactBuilder:
+// The FactBuilder (built by build_file_facts) consumes the lexical token
+// stream and produces FileFacts: a scope tree of bindings, struct/enum members,
+// function signatures and imports, used by the classifier and the resolver. The
+// methods below are grouped by concern but all mutate the single FactBuilder:
 //   - scan:  the token-loop driver (run / on_keyword dispatcher / finalize)
 //   - ident: identifiers (imports, for-loop bindings, function names)
 //   - members: struct/enum/union type members and mut section handling
@@ -675,18 +674,11 @@ fn (mut b FactBuilder) start_anon_type(i int) {
 	// Synthetic identity for the nameless body, derived from the body-opening
 	// `struct`/`union` keyword position. Deterministic (re-derivable on any
 	// re-lex), collision-free (V type names cannot begin with `@`), and carries
-	// no `.`, so it survives `member_receiver_base`'s `all_after('.')` intact.
-	// The owning file's MODULE name qualifies it so an anonymous body at the same
-	// `<line>:<col>` in a different file (`@anon` is position-only otherwise) gets
-	// a distinct identity, letting a USE in another file of the same module (or an
-	// imported module) resolve to THIS body, not a same-position body elsewhere.
-	// `:` (not `.`) and the module name (not the file URI) are deliberate: `:` is
-	// invisible to `member_receiver_base`'s `all_after('.')`, while a URI would
-	// introduce `/`/`\` and leak machine paths; module name + positions uniquely
-	// identifies a body within a compiled module and is stable across edits that
-	// keep the anon keyword on the same line. Every file in the module derives the
-	// same `<module>` from the same-body owner, so the declaring file's facts and
-	// every using file's index agree.
+	// no `.`. The owning file's module qualifies it, so a body at the same
+	// `<line>:<col>` in a different file gets a distinct identity and a USE in
+	// another file resolves to THIS body. The module name + position is stable
+	// across edits that keep the anon keyword on the same line, and is shared
+	// by the declaring file's facts and every using file's index.
 	mod := if b.facts.module_name == '' { 'main' } else { b.facts.module_name }
 	tok := b.tokens[i]
 	b.anon_synth = '@anon:${mod}:${tok.line}:${tok.start}'
@@ -833,12 +825,10 @@ fn (b &FactBuilder) should_start_fn_sig(i int) bool {
 	// `,`, `(`, `[` or `.`, e.g. `x := fn () int {...}`, `arr.map(fn (v int) int
 	// {...})` or `name: fn () int {...}`. A real declaration never does.
 	//
-	// Only these statement/argument-openers are rejected. Arithmetic, bitwise and
-	// comparison operators (`+ - * / % > < & | ^ ! ~`) are deliberately NOT in
-	// the list: they legitimately precede real `fn` declarations mid-file, e.g.
-	// the `]!` of a `const ... = [...]!` or the `>` of a C interop
-	// `#include <....h>` before the next function, and rejecting them would
-	// wrongly refuse a real signature (bug-1-5 regression, again).
+	// Arithmetic and comparison operators are deliberately absent: they can
+	// legitimately precede a real `fn` mid-file (e.g. the `]!` of a
+	// `const ... = [...]!` or the `>` of a `#include <....h>`), so rejecting
+	// them would wrongly refuse a real signature.
 	if prev.kind == .punct && ptxt in [':', '=', ',', '(', '[', '.'] {
 		return false
 	}
