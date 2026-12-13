@@ -147,7 +147,7 @@ fn sem_token_stream_invariant(content string, tokens []SemToken) string {
 	// more than the tokenization itself on a large corpus.
 	type_count := semantic_token_types().len
 	allowed_mods := sem_mod_constant | sem_mod_mutable | sem_mod_default_library | sem_mod_declaration |
-		sem_mod_readonly
+		sem_mod_synthetic
 	mut prev_line := -1
 	mut prev_end := -1
 	for tok in tokens {
