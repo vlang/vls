@@ -363,6 +363,15 @@ fn (b &FactBuilder) should_start_fn_sig(i int) bool {
 		return false
 	}
 
+	// A fn-typed parameter's own return type (`build fn (n int) fn () ?string`)
+	// follows `)` on the same line. That `fn` is a type, not a declaration: it
+	// must not start (and reset) a real signature, or the enclosing function's
+	// name and params are lost and its FunctionFacts never emit. A real
+	// declaration never sits directly after `)` on its own line.
+	if prev.kind == .punct && ptxt == ')' && prev.line == b.tokens[i].line {
+		return false
+	}
+
 	// Remaining predecessors (`}`, `;`, `pub`, `]` of an attribute/generic
 	// closer, a number/identifier on an earlier line, or the start of the file)
 	// are real-declaration boundaries.

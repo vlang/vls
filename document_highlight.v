@@ -232,7 +232,8 @@ fn (mut app App) handle_document_highlight(request Request) Response {
 	cursor_start_byte := encoded_col_to_byte(line_text, start, app.position_encoding)
 	cursor_end_byte := encoded_col_to_byte(line_text, end, app.position_encoding)
 	_, cursor_has_member, _ := member_qualifier_at_cursor(line_text, end, app.position_encoding)
-	cursor_keys := app.visible_binding_keys(lines, cursor_pos, symbol)
+	cursor_keys := app.facts_binding_keys_for(uri, content, params.position.line, cursor_start_byte,
+		symbol)
 	cursor_is_decl := source_occurrence_precedes_local_declaration(lines, params.position.line, cursor_end_byte)
 		|| is_fn_parameter_highlight(line_text, cursor_start_byte, cursor_end_byte)
 	cursor_scope_unknown := is_loop_binding_occurrence(lines, params.position.line,
@@ -271,7 +272,7 @@ fn (mut app App) handle_document_highlight(request Request) Response {
 			}
 			continue
 		}
-		if accept := app.highlight_candidate_fast(lines, symbol, params.position.line, cursor_start_byte, cursor_keys, cursor_has_member, cursor_is_decl, had_index_anchor, candidate.line_idx, start_char, end_char, line, candidate.start_byte, candidate.end_byte, cursor_scope_unknown, if_occurrences) {
+		if accept := app.highlight_candidate_fast(uri, content, lines, symbol, params.position.line, cursor_start_byte, cursor_keys, cursor_has_member, cursor_is_decl, had_index_anchor, candidate.line_idx, end_char, line, candidate.start_byte, candidate.end_byte, cursor_scope_unknown, if_occurrences) {
 			fast_decisions[anchor_cache_key(uri, candidate.line_idx, start_char)] = accept
 		} else {
 			ambiguous << Location{
@@ -357,6 +358,24 @@ fn highlight_binding_key(name string, line int, column int) string {
 	return '${name}:${line}:${column}'
 }
 
+// facts_binding_keys_for returns the set of same-named local bindings FileFacts
+// makes visible at byte column `byte_col` of `line` in the open buffer `content`
+// of `uri`, keyed by declaration identity `name:decl_line:decl_col`. It is the
+// FileFacts replacement for the text-heuristic binding-set source: both the
+// cursor's visible set and each candidate's set are read from the same column-
+// aware FileFacts scopes, so synthetic it/a/b/guard/err bindings and parameters
+// resolve to the same declarations and two occurrences reference the same local
+// exactly when these sets single out the same declaration.
+fn (mut app App) facts_binding_keys_for(uri string, content string, line int, byte_col int, symbol string) map[string]int {
+	mut keys := map[string]int{}
+	for b in app.visible_facts_bindings(uri, content, line, byte_col) {
+		if b.name == symbol {
+			keys[highlight_binding_key(b.name, b.line, b.column)] = b.line
+		}
+	}
+	return keys
+}
+
 // binding_key_line_col splits a highlight_binding_key back into the
 // declaration line and column it identifies. Parameter bindings record an
 // unknown column (-1); visible_binding_matches treats that as a wildcard.
@@ -435,7 +454,7 @@ fn highlight_candidate_is_top_level(lines []string, line_text string, line_idx i
 // identity instead: a line alone cannot tell same-line shadowing declarations
 // apart. Bare top-level uses additionally require an index anchor and a
 // top-level-safe position.
-fn (app &App) highlight_candidate_fast(lines []string, symbol string, cursor_line int, cursor_start_byte int, cursor_keys map[string]int, cursor_member bool, cursor_is_decl bool, index_anchor bool, cand_line int, start_char int, end_char int, line_text string, start_byte int, end_byte int, cursor_scope_unknown bool, if_occurrences []TokenOccurrence) ?bool {
+fn (app &App) highlight_candidate_fast(uri string, content string, lines []string, symbol string, cursor_line int, cursor_start_byte int, cursor_keys map[string]int, cursor_member bool, cursor_is_decl bool, index_anchor bool, cand_line int, end_char int, line_text string, start_byte int, end_byte int, cursor_scope_unknown bool, if_occurrences []TokenOccurrence) ?bool {
 	if symbol == 'it' || symbol == 'err' || cursor_scope_unknown
 		|| is_loop_binding_occurrence(lines, cand_line, start_byte, end_byte) {
 		return none
@@ -461,12 +480,8 @@ fn (app &App) highlight_candidate_fast(lines []string, symbol string, cursor_lin
 			if_occurrences, app.position_encoding) {
 		return none
 	}
-	cand_pos := Position{
-		line: cand_line
-		char: start_char
-	}
 	mut cand_keys := map[string]int{}
-	for b in app.local_scope_bindings_in_lines(lines, cand_pos) {
+	for b in app.visible_facts_bindings(uri, content, cand_line, start_byte) {
 		if b.name == symbol {
 			cand_keys[highlight_binding_key(b.name, b.line, b.column)] = b.line
 		}
