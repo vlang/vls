@@ -376,6 +376,21 @@ mut:
 	// by "Type.name", so a receiver's method call resolves without the index's
 	// disk-walking member lookup.
 	type_methods map[string]bool
+	// enum_owner maps an enum member name to its owning enum type name for
+	// enums declared OUTSIDE the current document (a sibling file of the same
+	// module, or an imported module). A bare shorthand enum use (`.playback`,
+	// `.success`) whose enum lives in another file resolves through it, exactly
+	// as FileFacts-local enums do through the module table. A member name that
+	// several folded enums declare is ambiguous and records no owner. The
+	// current file's own enums are never recorded here; the phase-3 module
+	// table answers them and remains the single same-file source.
+	enum_owner map[string]string
+	// enum_members records each enum-member of a cross-file (sibling-module or
+	// imported) enum, keyed by "Type.member". It lets a receiver whose type is
+	// such an enum resolve `owner.name` to the enumMember class even though the
+	// owner is not in the current document's module table. Presence means `name`
+	// is a real enum member of `Type` (the index records every member).
+	enum_members map[string]bool
 	// targeted_alias maps a renamed targeted-import bare name to the module's
 	// real export name (`Widget as W` -> `W` -> `Widget`). A member access on a
 	// value bound to the alias (`w := W{}` then `w.count`) types the receiver as
@@ -593,6 +608,30 @@ fn fold_member_facts(mut ctx AppResolveCtx, entry &IndexEntry) {
 	for k, v in entry.anon_field_types {
 		ctx.anon_field_types[k] = v
 	}
+	// Fold enum members declared in this entry into the cross-file enum-owner
+	// and enum-members maps. The current document's file is never folded here
+	// (build_app_resolve_ctx only folds siblings and imported modules), so the
+	// same-file module table stays the sole owner for the current document's own
+	// enums; the keys are only for members a sibling's (or imported module's)
+	// `sym_kind_enum` declares.
+	for sym in entry.doc_symbols {
+		if sym.kind != sym_kind_enum {
+			continue
+		}
+		for child in sym.children {
+			if child.kind != sym_kind_enum_member {
+				continue
+			}
+			ctx.enum_members['${sym.name}.${child.name}'] = true
+			if child.name in ctx.enum_owner && ctx.enum_owner[child.name] != sym.name {
+				// The member name is ambiguous across two or more folded enums;
+				// a bare shorthand use cannot be resolved to one owner.
+				ctx.enum_owner.delete(child.name)
+			} else {
+				ctx.enum_owner[child.name] = sym.name
+			}
+		}
+	}
 	// Method symbols are named `(recv &Type) name`; recover the receiver's bare
 	// type and the method name, and record it as a known method on that type.
 	for sym in entry.doc_symbols {
@@ -661,6 +700,14 @@ fn (mut r SemResolver) resolve_member_app(ctx &AppResolveCtx, owner string, name
 			mutable: ctx.member_mutability[key]
 		}
 	}
+	// An enum member of a cross-file enum (sibling or imported module): the
+	// owner is not in the current document's module table, but the folded
+	// enum-members map records every member under "Type.member".
+	if key in ctx.enum_members {
+		return SemSymbol{
+			class: .enum_member
+		}
+	}
 	if ctx.type_methods['${base}.${name}'] {
 		return SemSymbol{
 			class: .method
@@ -678,6 +725,11 @@ fn (mut r SemResolver) resolve_member_app(ctx &AppResolveCtx, owner string, name
 				return SemSymbol{
 					class:   .field
 					mutable: ctx.member_mutability[fkey]
+				}
+			}
+			if fkey in ctx.enum_members {
+				return SemSymbol{
+					class: .enum_member
 				}
 			}
 			if ctx.type_methods['${real}.${name}'] {
@@ -716,9 +768,10 @@ fn (r &SemResolver) file_local_enum_owner(word string) string {
 // value use (`match c { .red {} }`) where the receiver word is empty. It prefers
 // the file-local module table (exactly one file enum declares the member), then
 // the enclosing match subject's type, then the index-aware expected-type
-// context. It never runs IO or a compiler: all helpers read the in-memory index
+// context, then the cross-file enum-owner map folded from sibling and imported
+// enums. It never runs IO or a compiler: all helpers read the in-memory index
 // and the file's own facts. Returns '' when the owner cannot be inferred.
-fn (mut r SemResolver) shorthand_enum_owner(mut app App, uri string, content string, lines []string, word string, tok SemToken) string {
+fn (mut r SemResolver) shorthand_enum_owner(ctx &AppResolveCtx, mut app App, uri string, content string, lines []string, word string, tok SemToken) string {
 	// File-local table first: cheap, correct for a same-file enum, and used by
 	// the phase-3 `correct` path already.
 	if r.file_local_enum_owner(word) != '' {
@@ -762,6 +815,16 @@ fn (mut r SemResolver) shorthand_enum_owner(mut app App, uri string, content str
 					return base
 				}
 			}
+		}
+	}
+	// Cross-file fallback: the member's enum is declared in a sibling file of
+	// the same module (or an imported module), so it is neither in the current
+	// file's module table nor reachable through a match/expected context. The
+	// resolve context folds those enums by member name; a unique owner commits,
+	// an ambiguous name (several folded enums declare it) resolves to none.
+	if owner := ctx.enum_owner[word] {
+		if owner != '' {
+			return owner
 		}
 	}
 	return ''
@@ -902,7 +965,7 @@ fn (mut r SemResolver) correct_app(mut app App, uri string, content string, ctx 
 			// `expected_enum_type` / `indexed_enum_members` but from the file's own
 			// module table plus the in-memory index only — no IO or compiler.
 			if owner == '' && receiver == '' {
-				owner = r.shorthand_enum_owner(mut app, uri, content, lines, word, tok)
+				owner = r.shorthand_enum_owner(ctx, mut app, uri, content, lines, word, tok)
 			}
 			// Resolve the member against `owner` when the file-local binding type
 			// names a real member. The binding's `typ` can be mis-derived when a
