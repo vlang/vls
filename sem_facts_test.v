@@ -54,6 +54,36 @@ fn test_build_file_facts_scopes_and_shadowing() {
 	assert after.decl_line == 1
 }
 
+// A block that opens and closes on one line hosts both an outer and an inner
+// binding at different columns on that line. scope_at must pick the scope by
+// column: the `x` used in the `if` condition (before the inner `{`) is the
+// outer one, while the `x` body use (after the inner `{`) is the inner one.
+fn test_build_file_facts_column_aware_same_line_shadowing() {
+	content := 'fn main() {\n\tx := 0; if x > 3 { x := 5 }; use(x)\n}\n'
+	lines, tokens := facts_tokens(content)
+	facts := build_file_facts(lines, tokens)
+	// line 1: "\tx := 0; if x > 3 { x := 5 }; use(x)"
+	// outer `x := 0` at col 1; `if` at col 9; condition `x` at col 12; inner `{`
+	// at col 18; inner `x := 5` at col 20; closing `}` at col 27; `x` in `use(x)`
+	// at col 34.
+	cond := facts.binding_at('x', 1, 12) or {
+		assert false, 'condition x missing'
+		return
+	}
+	assert cond.decl_col == 1, 'condition x is the outer binding'
+	inner := facts.binding_at('x', 1, 20) or {
+		assert false, 'inner block x missing'
+		return
+	}
+	assert inner.decl_col == 20, 'body x is the inner binding'
+	// After the closing `}` (col >= 27) the outer `x` is visible again.
+	after := facts.binding_at('x', 1, 34) or {
+		assert false, 'x after block missing'
+		return
+	}
+	assert after.decl_col == 1, 'x after block reverts to the outer binding'
+}
+
 fn test_build_file_facts_fn_params_and_receiver() {
 	content := 'struct App {\n\tx int\n}\n\nfn (mut app App) run(mut value int, name string) int {\n\treturn value\n}\n'
 	lines, tokens := facts_tokens(content)

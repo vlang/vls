@@ -197,13 +197,15 @@ fn (mut r SemResolver) resolve_member(owner_type string, name string) ?SemSymbol
 }
 
 // receiver_type_of resolves the declared type of an identifier used as a member
-// receiver at `line`, from the file's own bindings (parameters, receivers and
-// constructor-init locals carry a `typ`). Unknown when ''.
-fn receiver_type_of(facts &FileFacts, receiver string, line int) string {
+// receiver at byte column `col` on `line`, from the file's own bindings
+// (parameters, receivers and constructor-init locals carry a `typ`). The column
+// makes the lookup scope-aware, so a same-line inner binding corrects a
+// receiver where an outer one would not. Unknown when ''.
+fn receiver_type_of(facts &FileFacts, receiver string, line int, col int) string {
 	if receiver == '' {
 		return ''
 	}
-	if bind := facts.binding_at(receiver, line, 0) {
+	if bind := facts.binding_at(receiver, line, col) {
 		if bind.typ != '' {
 			return bind.typ
 		}
@@ -220,12 +222,12 @@ fn receiver_type_of(facts &FileFacts, receiver string, line int) string {
 // file-local owner. Only anon-typed fields carry a declared type in the facts
 // (named fields leave `MemberFacts.typ` empty), so this resolves exactly the
 // anon-chain case without perturbing the index-driven path for named types.
-fn file_member_chain_owner(facts &FileFacts, chain string, line int) string {
+fn file_member_chain_owner(facts &FileFacts, chain string, line int, col int) string {
 	mut parts := chain.split('.')
 	if parts.len == 0 {
 		return ''
 	}
-	mut owner := receiver_type_of(facts, parts[0], line)
+	mut owner := receiver_type_of(facts, parts[0], line, col)
 	for i in 1 .. parts.len {
 		if owner == '' {
 			return ''
@@ -259,12 +261,12 @@ fn file_field_declared_type(facts &FileFacts, owner string, name string) string 
 // synthetic name forward, so `b.st.val` resolves `val` inside the body. Mirrors
 // file_member_chain_owner (which reads the using file's own facts) for the
 // imported case. Returns '' when any step is not a known anon-typed field.
-fn ctx_member_chain_owner(ctx &AppResolveCtx, facts &FileFacts, chain string, line int) string {
+fn ctx_member_chain_owner(ctx &AppResolveCtx, facts &FileFacts, chain string, line int, col int) string {
 	mut parts := chain.split('.')
 	if parts.len < 2 {
 		return ''
 	}
-	mut owner := receiver_type_of(facts, parts[0], line)
+	mut owner := receiver_type_of(facts, parts[0], line, col)
 	if owner == '' {
 		return ''
 	}
@@ -307,7 +309,7 @@ fn (mut r SemResolver) correct(facts &FileFacts, tokens []SemToken, lines []stri
 			// A member access `.name` / `.name(`. Type the receiver and correct
 			// method<>field from the owner's members.
 			receiver := r.receiver_word(tok, line_txt)
-			mut owner := receiver_type_of(facts, receiver, tok.line)
+			mut owner := receiver_type_of(facts, receiver, tok.line, tok.start)
 			// An enum value receiver is often the bare type name (`Color.red`,
 			// `State.for`), which is not a binding with a `typ`. Fall back to the
 			// file's own known types so stage 3 resolves a directly-named enum
@@ -888,7 +890,7 @@ fn (mut r SemResolver) correct_app(mut app App, uri string, content string, ctx 
 					continue
 				}
 			}
-			mut owner := receiver_type_of(facts, receiver, tok.line)
+			mut owner := receiver_type_of(facts, receiver, tok.line, tok.start)
 			// An enum value receiver is often the bare type name (`Color.red`,
 			// `State.for`), which is not a binding with a `typ`. Fall back to the
 			// file's own known types so a directly-named enum receiver resolves
@@ -977,9 +979,9 @@ fn (mut r SemResolver) correct_app(mut app App, uri string, content string, ctx 
 					// Named field chains leave MemberFacts.typ empty, so they fall
 					// through to the index path (unchanged behavior).
 					if receiver_expr.contains('.') {
-						mut own := file_member_chain_owner(facts, receiver_expr, tok.line)
+						mut own := file_member_chain_owner(facts, receiver_expr, tok.line, tok.start)
 						if own == '' {
-							own = ctx_member_chain_owner(ctx, facts, receiver_expr, tok.line)
+							own = ctx_member_chain_owner(ctx, facts, receiver_expr, tok.line, tok.start)
 						}
 						if own != '' {
 							if it := r.resolve_member_app(ctx, own, word) {

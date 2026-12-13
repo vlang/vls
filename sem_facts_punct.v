@@ -57,7 +57,12 @@ fn (mut b FactBuilder) on_punct(i int, tok LexToken, text string) {
 			}
 			// fn body opens
 			if b.in_fn_sig {
-				scope_idx := b.push_scope(tok.line, b.brace_depth)
+				// The body scope's span starts at the signature's `fn` keyword (not
+				// the `{`), so the receiver/parameter declarations that sit in the
+				// signature before the `{` resolve inside the scope, including on
+				// an earlier line or earler column of a single-line signature. Its
+				// end is the body's `}` (set by pop_scope).
+				scope_idx := b.push_scope(b.fn_start_line, b.fn_start_col, b.brace_depth)
 				b.fn_body_scope = scope_idx
 				b.fn_body_brace_depth = b.brace_depth
 				// Drop rather than invent: a signature whose name was never
@@ -95,8 +100,19 @@ fn (mut b FactBuilder) on_punct(i int, tok LexToken, text string) {
 				b.struct_mut_section = false
 			} else {
 				if b.should_push_block_scope(i) {
-					scope_idx := b.push_scope(tok.line, b.brace_depth)
-					b.add_control_flow_bindings(i, scope_idx)
+					// For a control block the scope starts at the header keyword
+					// (not the `{`), so header-declared `for x in` / `if x :=`
+					// names resolve at their declaration column. A bare block
+					// (no header keyword) starts at the `{` as before.
+					header_idx := b.control_header_index(i)
+					if header_idx >= 0 && header_idx < b.tokens.len {
+						h := b.tokens[header_idx]
+						scope_idx := b.push_scope(h.line, h.start, b.brace_depth)
+						b.add_control_flow_bindings(i, scope_idx, header_idx)
+					} else {
+						scope_idx := b.push_scope(tok.line, tok.start, b.brace_depth)
+						b.add_control_flow_bindings(i, scope_idx, -1)
+					}
 				}
 			}
 			b.brace_depth++
@@ -124,7 +140,7 @@ fn (mut b FactBuilder) on_punct(i int, tok LexToken, text string) {
 			// close fn body scope
 			if b.fn_body_scope >= 0 && b.scope_stack.len > 1 && b.cur_scope() == b.fn_body_scope
 				&& b.brace_depth == b.fn_body_brace_depth {
-				b.pop_scope(tok.line)
+				b.pop_scope(tok.line, tok.start)
 				if b.facts.functions.len > 0 {
 					b.facts.functions[b.facts.functions.len - 1].end_line = tok.line
 				}
@@ -134,7 +150,7 @@ fn (mut b FactBuilder) on_punct(i int, tok LexToken, text string) {
 				for b.scope_stack.len > 1 && b.block_scope_marks.len > 0 {
 					mark := b.block_scope_marks[b.block_scope_marks.len - 1]
 					if mark == b.brace_depth && b.cur_scope() != b.fn_body_scope {
-						b.pop_scope(tok.line)
+						b.pop_scope(tok.line, tok.start)
 						continue
 					}
 					break
@@ -243,9 +259,16 @@ fn (b &FactBuilder) header_has_control_keyword(brace_idx int) bool {
 	return false
 }
 
-fn (mut b FactBuilder) add_control_flow_bindings(i int, scope_idx int) {
-	// Walk backward from '{' to find the controlling keyword (for/if) and parse mut bindings.
-	// Bounded scan.
+// control_header_index walks backward from the block-open `{` at token `i` to
+// find the controlling keyword (`for`/`if`) that opened this block, returning
+// its token index, or -1 when the block has no such keyword (a bare `else {}`,
+// a struct literal, or a non-control block). The scan balances parens, brackets
+// and inner braces so that `{` of a struct literal or closure inside the header
+// (e.g. `for t in [Box{}] {`) does not stop the walk. The same position is used
+// to (a) place the block scope's start column at the header keyword and
+// (b) anchor for/if header bindings, so a header-declared name resolves at its
+// declaration column on the line of the keyword, not just inside the `{`.
+fn (b &FactBuilder) control_header_index(i int) int {
 	mut j := i - 1
 	mut paren := 0
 	mut bracket := 0
@@ -263,16 +286,8 @@ fn (mut b FactBuilder) add_control_flow_bindings(i int, scope_idx int) {
 				'[' {
 					if bracket > 0 { bracket-- }
 				}
-				'}' {
-					brace_bal++
-				}
+				'}' { brace_bal++ }
 				'{' {
-					// A `{` inside the current header's brackets/parens belongs to
-					// a struct literal or closure (e.g. `for t in [Box{}] {`), not
-					// a block opener: balance it against a preceding `}` and keep
-					// walking so the backward scan still reaches the controlling
-					// `for`/`if`. Only an unmatched `{` at paren/bracket depth 0
-					// ends a previous block and stops the walk.
 					if paren > 0 || bracket > 0 || brace_bal > 0 {
 						if brace_bal > 0 {
 							brace_bal--
@@ -286,20 +301,34 @@ fn (mut b FactBuilder) add_control_flow_bindings(i int, scope_idx int) {
 		}
 		if t.kind == .keyword && paren == 0 && bracket == 0 {
 			txt := b.token_text(t)
-			if txt == 'for' {
-				b.add_for_bindings(j, i, scope_idx)
-				return
-			}
-			if txt == 'if' {
-				b.add_if_guard_bindings(j, i, scope_idx)
-				return
+			if txt == 'for' || txt == 'if' {
+				return j
 			}
 			if txt in ['else', 'match', 'select', 'defer', 'unsafe', 'lock', 'rlock', 'spawn',
 				'go', 'asm', 'or', 'compiletime'] {
-				return
+				return -1
 			}
 		}
 		j--
+	}
+	return -1
+}
+
+fn (mut b FactBuilder) add_control_flow_bindings(i int, scope_idx int, header_idx int) {
+	// header_idx is the controlling `for`/`if` keyword index (from
+	// control_header_index); parse the header's mut bindings into the block scope.
+	if header_idx < 0 {
+		return
+	}
+	t := b.tokens[header_idx]
+	txt := b.token_text(t)
+	if txt == 'for' {
+		b.add_for_bindings(header_idx, i, scope_idx)
+		return
+	}
+	if txt == 'if' {
+		b.add_if_guard_bindings(header_idx, i, scope_idx)
+		return
 	}
 }
 
