@@ -484,14 +484,19 @@ fn classify_v_identifier_at(line string, start int, end int, word string, import
 		}
 		return sem_tok_field
 	}
+	// A method declaration — `fn (receiver Type) name()` — is a method even when
+	// its name collides with a V builtin function or type (e.g. `free`, `copy`,
+	// `error`, `string`). The builtin kind it would otherwise get below applies
+	// only to bare uses, never to a receiver-owner declaration, so decide the
+	// declaration position before consulting `classify_v_identifier`.
+	if is_method_declaration_identifier(line, start) {
+		return sem_tok_method
+	}
 	base_type := classify_v_identifier(word)
 	if base_type >= 0 {
 		return base_type
 	}
 	if call_paren_follows(line, end) {
-		if is_method_declaration_identifier(line, start) {
-			return sem_tok_method
-		}
 		return sem_tok_function
 	}
 	// A lowercase-named type (produced by `translated`/`generated` code) in an
