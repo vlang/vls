@@ -10778,9 +10778,10 @@ fn test_semantic_tokens_v_attribute_multiline() {
 	tokens := tokenize_v_source(content)
 	name := tokens.filter(it.type_idx == sem_tok_attribute && lines[it.line][it.start..it.start + it.length] == 'direct_array_access')
 	assert name.len == 1, 'multi-line attribute name is tokenized once'
-	// The closing `]` on its own line is an attribute token.
+	// The closing `]` delimiter is not an attribute name, so it produces no
+	// attribute token (only the name inside `@[...]` is an attribute).
 	close_tok := tokens.filter(it.line == 3 && lines[3][it.start..it.start + it.length] == ']')
-	assert close_tok.len == 1 && close_tok[0].type_idx == sem_tok_attribute, 'multi-line attribute closing bracket is attribute'
+	assert close_tok.len == 0, 'multi-line attribute closing bracket is not an attribute token'
 }
 
 fn test_semantic_tokens_v_attribute_does_not_break_array_index() {
