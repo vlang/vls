@@ -1,5 +1,7 @@
 module main
 
+import os
+
 // V interpolates only `${expr}` in strings; an unbraced `$name` is plain text
 // (V prints it as it is), so it stays inside the string token.
 fn test_unbraced_dollar_name_is_string_text() {
@@ -1069,4 +1071,52 @@ fn test_repro_bare_call_forms() {
 		}
 		assert found, 'expected a synthetic use of ${name} in the bare higher-order calls'
 	}
+}
+
+// An inline anonymous struct used as a parameter's type
+// (`fn read_point(p struct { x int }) int`) declares its field `x` in a
+// type-position brace. The classifier must read it as a `field` declaration, not
+// as a `type`.
+fn test_repro_anon_struct_param_field_is_field() {
+	content := 'fn read_point(p struct { x int }) int {\n\treturn p.x\n}\n'
+	lines := content.split_into_lines()
+	tokens := tokenize_v_source(content)
+	toks := sem_em_find(tokens, lines, 0, 'x')
+	assert toks.len == 1, 'one x in the anon struct, got ${toks.len}: ${tokens}'
+	assert toks[0].type_idx == sem_tok_field, 'anon-param field x is field, got ${toks[0].type_idx}: ${tokens}'
+	assert toks[0].mod_bits & sem_mod_declaration != 0, 'anon-param field x carries <declaration>'
+}
+
+// A module-qualified enum member reference to an *imported* enum
+// (`import a { Ba }` then `Ba.value`, where `pub enum Ba { value foo }`) must
+// resolve to enumMember, not stay a field. Unlike a file-local `Color.red`, the
+// owner `Ba` is an imported symbol and not in the file's own module table.
+fn test_repro_imported_enum_member_is_enum_member() {
+	mut app := &App{}
+	root := os.join_path(os.temp_dir(), 'vls_repro_imported_enum_${os.getpid()}')
+	os.mkdir_all(root) or { panic(err) }
+	defer { os.rmdir_all(root) or {} }
+	os.write_file(os.join_path(root, 'v.mod'), "Module { name: 'repro' }\n") or {
+		panic(err)
+	}
+	os.write_file(os.join_path(root, 'a.v'),
+		'module a\n\n@[Attr(f: 10)]\npub enum Ba {\n\tvalue\n\tfoo\n}\n') or {
+		panic(err)
+	}
+	main_src := 'module main\n\nimport a { No, boo, Ba }\n\nfn main() {\n\tmut n := Ba.value\n}\n'
+	main_path := os.join_path(root, 'main.v')
+	os.write_file(main_path, main_src) or { panic(err) }
+	app.ensure_dir_shallow_indexed(root)
+	s := stage12_for(main_src)
+	tokens := resolve_local(mut app, path_to_uri(main_path), main_src, 'full', &s)
+	lines := main_src.split_into_lines()
+	// `value` after `Ba.` on line 5 is an enum member use.
+	mut found := false
+	for t in tokens {
+		if t.line == 5 && lines[5][t.start..t.start + t.length] == 'value' {
+			found = true
+			assert t.type_idx == sem_tok_enum_member, 'imported enum member Ba.value is enumMember, got ${t.type_idx}: ${tokens}'
+		}
+	}
+	assert found, 'Ba.value occurred on line 5: ${tokens}'
 }
