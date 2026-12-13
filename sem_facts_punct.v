@@ -38,6 +38,16 @@ fn (mut b FactBuilder) on_punct(i int, tok LexToken, text string) {
 			}
 		}
 		'{' {
+			// An anonymous inline struct/union PARAMETER type's body opens in the
+			// signature (`fn f(p struct { x int }) int {`). Its `{` is a type
+			// body, not the function body: push no fn-body scope, do not set
+			// FunctionFacts end_line, and keep `in_fn_sig` true so the real `{`
+			// below still becomes the function body. brace_depth still increments
+			// so the type body is scanned at one deeper depth.
+			if b.sig_anon_brace_depth >= 0 && b.brace_depth == b.sig_anon_brace_depth {
+				b.brace_depth++
+				return
+			}
 			// An anonymous function literal's body opens here (the enclosing real
 			// fn's body already opened, so in_fn_sig is false). Its anon scope was
 			// already pushed at the `fn` and its params bound as they were
@@ -120,6 +130,12 @@ fn (mut b FactBuilder) on_punct(i int, tok LexToken, text string) {
 		'}' {
 			if b.brace_depth > 0 {
 				b.brace_depth--
+			}
+			// close a signature-owned inline struct/union parameter body: keep
+			// the enclosing function signature (`in_fn_sig`) open and mark its
+			// `{` cleared so the real body `{` is recognized as the fn body.
+			if b.sig_anon_brace_depth >= 0 && b.brace_depth == b.sig_anon_brace_depth {
+				b.sig_anon_brace_depth = -1
 			}
 			// close type decl
 			if b.in_type_decl && b.brace_depth == b.type_decl_brace && b.type_name != '' {

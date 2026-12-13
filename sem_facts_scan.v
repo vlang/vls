@@ -79,6 +79,12 @@ fn (mut b FactBuilder) on_keyword(i int, tok LexToken, text string) {
 				// mode so handle_type_member fires at the anon body's inner
 				// depth; the members are recorded without a name.
 				b.start_anon_type(i)
+			} else if b.in_fn_sig {
+				// An anonymous inline struct/union used as a function-signature
+				// PARAMETER type (`fn f(p struct { x int }) int {`). It is not a
+				// declaration and not owned by a containing type; record where its
+				// body opens so the `{` is not mistaken for the function body.
+				b.start_sig_anon_type(i)
 			}
 		}
 		'enum' {
@@ -207,6 +213,17 @@ fn (mut b FactBuilder) start_anon_type(i int) {
 	if idx >= 0 && b.facts.types[idx].members.len > 0 {
 		b.anon_owner_field = b.facts.types[idx].members[b.facts.types[idx].members.len - 1].name
 	}
+}
+
+// start_sig_anon_type records an anonymous inline `struct { }`/`union { }` used
+// as a function-signature parameter type (`fn f(p struct { x int }) int {`).
+// Such a `struct` keyword is not a declaration and has no owning type, so its
+// body `{` must not be mistaken for the function body: the `{`/`}` punct handler
+// uses `sig_anon_brace_depth` to skip the fn-body/end_line work while keeping the
+// enclosing real signature (`in_fn_sig`) open, so the real body `{` still becomes
+// the function body and FunctionFacts.end_line is set from it.
+fn (mut b FactBuilder) start_sig_anon_type(_i int) {
+	b.sig_anon_brace_depth = b.brace_depth
 }
 
 fn (mut b FactBuilder) handle_mut_keyword(i int) {

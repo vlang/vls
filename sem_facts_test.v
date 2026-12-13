@@ -113,6 +113,34 @@ fn test_build_file_facts_fn_params_and_receiver() {
 	assert param.mutable
 }
 
+// An inline struct used as a function-signature PARAMETER type carries a body
+// `{` that is not the function body. FunctionFacts.end_line must come from the
+// real function body `{` (and its `}`), not from the inline struct's `{`.
+fn test_build_file_facts_inline_struct_param_fn_end_line() {
+	content := 'fn main() {\n\tuse(p)\n}\n\nfn handle(p struct {\n\tx int\n\ty string\n}) bool {\n\treturn p.x > 0\n}\n'
+	lines, tokens := facts_tokens(content)
+	facts := build_file_facts(lines, tokens)
+	mut h := ?FunctionFacts(none)
+	for f in facts.functions {
+		if f.name == 'handle' { h = f }
+	}
+	mut handle := h or {
+		assert false, 'handle function facts missing'
+		return
+	}
+	// The `fn handle(...) bool {` line is index 4; the real body spans to the
+	// closing `}` on the last line (index 9). end_line must be the body close, not
+	// the inline struct `{` line (index 4's `{` after `struct`).
+	assert handle.start_line == 4, 'handle start is the fn keyword line'
+	assert handle.end_line == 9, 'end_line is the real body close, not the struct {'
+	// The param `p` is a real parameter, visible in the body.
+	p := facts.binding_at('p', 8, 2) or {
+		assert false, 'param p missing in body'
+		return
+	}
+	assert p.kind == .parameter
+}
+
 fn test_build_file_facts_struct_mut_section_scoping() {
 	content := 'struct Foo {\n\ta int\nmut:\n\tb int\npub mut:\n\tc int\n}\n\nfn main() {\n\tmut x := 0\n\tx = 1\n}\n'
 	lines, tokens := facts_tokens(content)

@@ -316,6 +316,11 @@ mut:
 	anon_sig_paren_depth int
 	anon_sig_paren_seen  bool
 	anon_sig_brace_depth int
+	// signature-owned inline struct/union parameter body: the brace depth at
+	// which a `struct { }`/`union { }` used as a fn parameter type opens. Its
+	// `{` is a type body, not the function body, so the `{`/`}` handler uses this
+	// to skip the fn-body/end_line work and keep the enclosing signature open.
+	sig_anon_brace_depth int = -1
 	anon_params          []Binding
 	anon_scope           int = -1
 	anon_brace_depth     int // brace_depth of the enclosing body when the anon scope was opened
