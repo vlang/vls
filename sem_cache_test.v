@@ -13,7 +13,7 @@ import time
 // baseline: resolve_local over a fresh stage-1/2 pass. Test-only, so the
 // production build never compiles it and emits no "unused function" notice.
 fn sem_test_cache_app_resolve(mut app App, uri string, content string, mode string) []SemToken {
-	s := stage12_for(content)
+	s := build_stage_local(content)
 	return resolve_local(mut app, uri, content, mode, &s)
 }
 
@@ -135,7 +135,7 @@ fn test_sem_cache_bound_holds() {
 }
 
 // test_sem_cache_ab_latency measures the A/B gap: the uncached pipeline
-// (`resolve_local` over stage12_for, the phase 4 path) versus the post-change
+// (`resolve_local` over build_stage_local, the phase 4 path) versus the post-change
 // cached path (semantic_tokens_for on a warm cache), reporting p50/p95 for both
 // on a representative multi-function source. The gate reports these numbers and
 // asserts the warm cached p50 stays well within budget.

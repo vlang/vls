@@ -65,7 +65,7 @@ fn (mut app App) semantic_tokens_for(uri string, content string, mode string) []
 	}
 	// Text changed (or first request): full rebuild, then evict if over-bounded.
 	app.sem_cache_request_seq++
-	local := stage12_for(content)
+	local := build_stage_local(content)
 	resolved := resolve_local(mut app, uri, content, mode, &local)
 	if uri !in app.sem_doc_cache && app.sem_doc_cache.len >= sem_cache_max_entries {
 		app.evict_sem_cache()
@@ -82,7 +82,7 @@ fn (mut app App) semantic_tokens_for(uri string, content string, mode string) []
 
 // facts_for_open returns the FileFacts for the open buffer `content` of `uri`,
 // reusing the local (stage 1-2) output of the semantic-token cache entry when the
-// text fingerprint matches. When the text changed it builds stage12_for fresh and
+// text fingerprint matches. When the text changed it builds the local stage fresh and
 // caches it (updating the entry's local facts and fingerprint), sharing the
 // cache the semantic-token pipeline owns. The returned facts are read-only and
 // shared with the resolve pass, so callers must not mutate them. This is the
@@ -108,14 +108,14 @@ fn (mut app App) facts_for_open(uri string, content string) &FileFacts {
 	if existing := app.sem_doc_cache[uri] {
 		mut entry := existing
 		entry.fingerprint = fingerprint
-		entry.local = stage12_for(content)
+		entry.local = build_stage_local(content)
 		entry.last_request = app.sem_cache_request_seq
 		app.sem_doc_cache[uri] = entry
 		return &entry.local.facts
 	}
 	mut entry := SemDocCache{
 		fingerprint:         fingerprint
-		local:               stage12_for(content)
+		local:               build_stage_local(content)
 		resolved_generation: app.index_generation
 		last_request:        app.sem_cache_request_seq
 	}
