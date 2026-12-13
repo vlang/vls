@@ -368,7 +368,7 @@ fn highlight_binding_key(name string, line int, column int) string {
 // exactly when these sets single out the same declaration.
 fn (mut app App) facts_binding_keys_for(uri string, content string, line int, byte_col int, symbol string) map[string]int {
 	mut keys := map[string]int{}
-	for b in app.visible_facts_bindings(uri, content, line, byte_col) {
+	for b in app.bindings_visible_at(uri, content, line, byte_col) {
 		if b.name == symbol {
 			keys[highlight_binding_key(b.name, b.line, b.column)] = b.line
 		}
@@ -481,7 +481,7 @@ fn (app &App) highlight_candidate_fast(uri string, content string, lines []strin
 		return none
 	}
 	mut cand_keys := map[string]int{}
-	for b in app.visible_facts_bindings(uri, content, cand_line, start_byte) {
+	for b in app.bindings_visible_at(uri, content, cand_line, start_byte) {
 		if b.name == symbol {
 			cand_keys[highlight_binding_key(b.name, b.line, b.column)] = b.line
 		}
