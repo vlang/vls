@@ -348,30 +348,19 @@ fn classify_v_tokens(lines []string, lexed []LexToken, mut state ClassifyState) 
 			}
 			.attribute {
 				first := line[t.start]
+				// The `@[` opener, the nested `[`/`]` delimiters and the named-arg
+				// values are not attribute names: they only drive the depth
+				// bookkeeping so the enclosing attribute stays open while the
+				// real name (and any `parameter` named-arg keys) are classified.
+				// Only the actual attribute name inside `@[...]` renders as an
+				// `attribute` semantic token — never the `@`, the brackets or the
+				// argument values.
 				if first == `@` {
 					attribute_depth = 1
-					tokens << SemToken{
-						line:     t.line
-						start:    t.start
-						length:   t.len
-						type_idx: sem_tok_attribute
-					}
 				} else if first == `[` {
 					attribute_depth++
-					tokens << SemToken{
-						line:     t.line
-						start:    t.start
-						length:   t.len
-						type_idx: sem_tok_attribute
-					}
 				} else if first == `]` {
 					attribute_depth--
-					tokens << SemToken{
-						line:     t.line
-						start:    t.start
-						length:   t.len
-						type_idx: sem_tok_attribute
-					}
 				} else if attribute_parens > 0 && occurrence_is_field_label(line, end) {
 					// A `name:` key inside a function-call-style argument list
 					// (`@[attr(name: 1, other: 'x')]`) is a named argument, so it
