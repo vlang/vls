@@ -14,7 +14,7 @@ fn semantic_token_types() []string {
 
 // semantic_token_modifiers returns the ordered list of modifier names.
 fn semantic_token_modifiers() []string {
-	return ['declaration', 'constant', 'mutable', 'defaultLibrary', 'readonly']
+	return ['declaration', 'constant', 'mutable', 'defaultLibrary', 'synthetic']
 }
 
 // SemToken holds the absolute position and classification of one semantic token.

@@ -27,7 +27,7 @@ const sem_mod_declaration = 1 << 0
 const sem_mod_constant = 1 << 1
 const sem_mod_mutable = 1 << 2
 const sem_mod_default_library = 1 << 3
-const sem_mod_readonly = 1 << 4
+const sem_mod_synthetic = 1 << 4
 
 // ClassifyState carries the file facts stage 2 classifies with: the FileFacts
 // scope tree replaces the line-based collectors the old interleaved lexer used.
@@ -222,18 +222,18 @@ fn classify_v_tokens(lines []string, lexed []LexToken, mut state ClassifyState) 
 					// for a higher-order method trailing closure, the `x` of an
 					// `if x := ...` guard, or `err` in an `or`/guard `else` — is a
 					// read-only, source-never-declared variable. Mark it with the
-					// `readonly` modifier (a new legend entry) so clients can tell
-					// synthetic bindings from source-written variables; the LSP
-					// meaning — the value is read, never assigned — is accurate.
-					// A `mut` guard (`if mut n := ...`) is deliberately excepted:
-					// its `n` is reassigned, so it carries `mutable`, never `readonly`
-					// (both would contradict the LSP semantics of the two modifiers).
+					// `synthetic` modifier so clients can tell synthetic bindings
+					// from source-written variables; the LSP meaning — the value is
+					// read, never assigned — is accurate. A `mut` guard
+					// (`if mut n := ...`) is deliberately excepted: its `n` is
+					// reassigned, so it carries `mutable`, never `synthetic` (both
+					// would contradict the LSP semantics of the two modifiers).
 					if bound_ok && (tok_type == sem_tok_variable || tok_type == sem_tok_parameter
 						|| tok_type == sem_tok_receiver_parameter)
 						&& mod_bits & sem_mod_mutable == 0 {
 						db_read := bound or { Binding{} }
 						if db_read.synthetic {
-							mod_bits |= sem_mod_readonly
+							mod_bits |= sem_mod_synthetic
 						}
 					}
 					// `declaration` marks a declaration site: fn/method name at its

@@ -16659,7 +16659,7 @@ fn test_cov_is_fn_parameter_highlight() {
 
 fn test_cov_semantic_token_modifiers_legend() {
 	assert semantic_token_modifiers() == ['declaration', 'constant', 'mutable', 'defaultLibrary',
-		'readonly'], 'modifier legend'
+		'synthetic'], 'modifier legend'
 }
 
 fn test_cov_semantic_token_types_legend() {
