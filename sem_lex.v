@@ -2,9 +2,10 @@
 // Use of this source code is governed by a GPL license that can be found in the LICENSE file.
 module main
 
-// Stage 1 of the semantic-token pipeline: the V lexer. It decides where a
-// token starts and ends and which lexical kind it has, and never decides what
-// an identifier means — classification is stage 2 (sem_classify.v).
+// The V lexer: the first step of semantic tokenization. It splits each line
+// into tokens, deciding where a token starts and ends and which lexical kind it
+// has (identifier, keyword, number, string, …). It never decides what an
+// identifier means — that is the classifier's job (sem_classify.v).
 
 // LexKind is the lexical kind of a token: it answers "what text is this",
 // never "what does this mean". `foo` is an identifier whether it turns out to
@@ -25,7 +26,7 @@ enum LexKind {
 
 // LexToken is one lexical token. Spans are per line, absolute, sorted and
 // non-overlapping; `len` is a byte length. Every non-trivia byte of the source
-// belongs to exactly one token, punctuation included, so a later stage can
+// belongs to exactly one token, punctuation included, so a later pass can
 // bracket-match the stream.
 struct LexToken {
 	line  int
@@ -53,19 +54,17 @@ mut:
 	// `(...)` argument list of a function-call-style attribute (`@[attr(...)]`);
 	// carried across lines for multi-line call-style attributes.
 	attribute_parens int
-	// string_quote is the open quote of a string literal whose closing quote
-	// was not reached on the line where it started. It is 0 outside a literal,
-	// and `raw_string` marks a `r'…'`/`r"…"` literal, which skips escapes. Both
-	// let a `'begin\nsome\nstuff\n'` string's continuation lines keep lexing as
-	// literal text instead of identifiers (the same rule the index and
-	// fast-diagnostics scanners already apply across lines).
+	// string_quote is the quote of a string literal that opened on an earlier
+	// line and has not closed yet (0 outside a literal). `raw_string` marks a
+	// `r'…'`/`r"…"` literal, which skips escapes. Both let a multi-line string's
+	// continuation lines keep lexing as literal text instead of code.
 	string_quote u8
 	raw_string   bool
-	// interpolations is the stack of `…${…` literal contexts suspended while
-	// their interpolation body is lexed. Each frame holds the quote (and raw
-	// flag) of the literal that resumes after the matching `}`, so a `${…}` in
-	// a multi-line string whose body also spans lines reopens the literal on the
-	// line after its closing brace. Empty outside an interpolation body.
+	// interpolations is the stack of `…${…` literal contexts suspended while an
+	// interpolation body is lexed. Each frame holds the quote (and raw flag) of
+	// the literal that resumes after the matching `}`, so a `${…}` in a
+	// multi-line string reopens the literal on the line after its `}`. Empty
+	// outside an interpolation body.
 	interpolations []LexInterp
 }
 
@@ -180,9 +179,8 @@ fn lex_v_line(line string, line_idx int, mut state LexState, mut tokens []LexTok
 			return
 		}
 	}
-	// A multi-line string literal continuing from an earlier line takes over the
-	// whole line: its continuation lines (the `some`/`stuff` of a
-	// `'begin\nsome\nstuff\n'` string) must lex as literal text, not as code.
+	// A string literal continuing from an earlier line takes over the whole line:
+	// its continuation lines must lex as literal text, not as code.
 	if state.string_quote != 0 {
 		lex_string_region(line, 0, n, line_idx, mut state, mut tokens)
 		return
@@ -659,7 +657,7 @@ fn lex_v_code(line string, from int, to int, line_idx int, mut state LexState, m
 
 		// Identifier or keyword. The lexer marks the word as a keyword when it
 		// is one — that is a lexical fact — but never decides what the
-		// identifier means; that is stage 2's job.
+		// identifier means; that is the classifier's job.
 		if c in identifier_start_chars {
 			start := col
 			for col < n {
@@ -906,7 +904,7 @@ fn lex_attribute_content(line string, col int, n int, line_idx int, mut state Le
 		// Attribute name, possibly qualified (`module.attr`) or a bare config /
 		// condition name (the value of `@[if foo]` or `@[c malloc]`). The span
 		// covers the whole qualified name; whether it renders as `attribute`
-		// or as a `parameter` named argument is decided in stage 2.
+		// or as a `parameter` named argument is the classifier's decision.
 		if is_ident_start(c) {
 			start := i
 			for i < n {

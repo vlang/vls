@@ -2,37 +2,36 @@
 // Use of this source code is governed by a GPL license that can be found in the LICENSE file.
 module main
 
-// Stage 5: the per-document semantic-token cache (semantic-tokens architecture
-// section 8.2/8.3). It holds each open document's stage 1-2 output (lex, facts,
-// local tokens) and its stage 3 resolved byte tokens, so a repeated request for
-// unchanged text answers from the cache, and an index change (a sibling-file
-// edit, `index_generation` moving) re-runs only resolution — never the full
-// lex/facts/classify pass. `didClose` drops the entry and the map is LRU-bounded
-// to one constant, matching the definition_cache / format_cache pattern.
+// The per-document semantic-token cache. It stores each open document's parsed
+// facts and classified local tokens along with their final resolved byte tokens,
+// so an unchanged-text request answers straight from the cache. When only the
+// index moved (e.g. a sibling file was edited), it re-runs just the resolution
+// step — never re-lexing, re-parsing, or re-classifying the text. `didClose`
+// drops the entry, and the map is LRU-bounded like the other caches.
 
-// SemDocCache is one document's cached pipeline output.
+// SemDocCache is one document's cached semantic-token pipeline output.
 struct SemDocCache {
 mut:
-	// fingerprint is `content.hash()`: any text change keys a full rebuild.
+	// fingerprint is `content.hash()`; any text change keys a full rebuild.
 	fingerprint int
-	// local holds the stage 1-2 output, reused across index generations.
+	// local holds the parsed facts and classified local tokens, reused across
+	// index generations.
 	local StageLocal
-	// resolved is the stage 3 byte-token stream (positions are bytes, per-line,
-	// sorted). Stage 4 (encoding) is derived from it on demand so range slicing
-	// and position encoding changes work from the same source.
+	// resolved is the final per-line byte-token stream. The position-encoding
+	// format is derived from it on demand, so range slicing and encoding changes
+	// work from this single source.
 	resolved []SemToken
 	// resolved_generation is the index_generation at which `resolved` was produced.
 	resolved_generation u64
-	// last_request is a sequence used for LRU eviction.
+	// last_request is a sequence number used for LRU eviction.
 	last_request u64
 }
 
 // sem_cache_max_entries bounds the per-document semantic-token cache.
 const sem_cache_max_entries = 128
 
-// semantic_tokens_for is the cache-aware stage 1-4 pipeline. It returns the
-// resolved byte tokens for `content`, reusing cached stage 1-2 and stage 3 work
-// when the text (fingerprint) and the index generation are unchanged, and
+// semantic_tokens_for returns the resolved byte tokens for `content`, using the
+// cache when the text (fingerprint) and index generation are unchanged, and
 // re-resolving only when the index moved. Mode 'none' yields nothing.
 fn (mut app App) semantic_tokens_for(uri string, content string, mode string) []SemToken {
 	if mode == 'none' {
@@ -41,7 +40,7 @@ fn (mut app App) semantic_tokens_for(uri string, content string, mode string) []
 	fingerprint := content.hash()
 	if cached := app.sem_doc_cache[uri] {
 		if cached.fingerprint == fingerprint && cached.resolved_generation == app.index_generation {
-			// Full hit: same text, same index. Bump LRU recency and return.
+			// Same text and same index: return the cached result, bumping LRU recency.
 			mut entry := cached
 			app.sem_cache_request_seq++
 			entry.last_request = app.sem_cache_request_seq
@@ -49,8 +48,8 @@ fn (mut app App) semantic_tokens_for(uri string, content string, mode string) []
 			return entry.resolved
 		}
 		if cached.fingerprint == fingerprint {
-			// Text unchanged but the index moved (a sibling-file edit): reuse the
-			// stage 1-2 output and re-run resolution only.
+			// Text unchanged but the index moved (a sibling file was edited): reuse
+			// the parsed local output and re-run resolution only.
 			app.sem_cache_request_seq++
 			resolved := resolve_local(mut app, uri, content, mode, &cached.local)
 			app.sem_doc_cache[uri] = SemDocCache{
@@ -63,7 +62,8 @@ fn (mut app App) semantic_tokens_for(uri string, content string, mode string) []
 			return resolved
 		}
 	}
-	// Text changed (or first request): full rebuild, then evict if over-bounded.
+	// Text changed (or this is a first request): rebuild everything, then evict if
+	// the cache is over-bounded.
 	app.sem_cache_request_seq++
 	local := build_stage_local(content)
 	resolved := resolve_local(mut app, uri, content, mode, &local)
@@ -81,13 +81,12 @@ fn (mut app App) semantic_tokens_for(uri string, content string, mode string) []
 }
 
 // facts_for_open returns the FileFacts for the open buffer `content` of `uri`,
-// reusing the local (stage 1-2) output of the semantic-token cache entry when the
-// text fingerprint matches. When the text changed it builds the local stage fresh and
-// caches it (updating the entry's local facts and fingerprint), sharing the
-// cache the semantic-token pipeline owns. The returned facts are read-only and
-// shared with the resolve pass, so callers must not mutate them. This is the
-// single seam the hover/document-highlight/rename features use to read local
-// bindings from FileFacts instead of the text heuristics.
+// reusing the parsed facts from the semantic-token cache entry when the text
+// fingerprint matches, and parsing fresh (and caching the result) otherwise.
+// The returned facts are read-only and shared with the resolution pass, so
+// callers must not mutate them. This is the single seam the hover/
+// document-highlight/rename features use to read local bindings from FileFacts
+// instead of text heuristics.
 fn (mut app App) facts_for_open(uri string, content string) &FileFacts {
 	fingerprint := content.hash()
 	app.sem_cache_request_seq++
@@ -102,9 +101,9 @@ fn (mut app App) facts_for_open(uri string, content string) &FileFacts {
 	if uri !in app.sem_doc_cache && app.sem_doc_cache.len >= sem_cache_max_entries {
 		app.evict_sem_cache()
 	}
-	// Reuse the existing entry when present so any already-resolved tokens and the
-	// resolved generation are kept (a later resolve pass decides whether they are
-	// still valid by the index generation); otherwise add a fresh one.
+	// Reuse the existing entry when there is one so any already-resolved tokens and
+	// the resolved generation are kept (a later resolve pass decides whether they
+	// are still valid by the index generation); otherwise add a fresh entry.
 	if existing := app.sem_doc_cache[uri] {
 		mut entry := existing
 		entry.fingerprint = fingerprint
@@ -123,13 +122,11 @@ fn (mut app App) facts_for_open(uri string, content string) &FileFacts {
 	return &entry.local.facts
 }
 
-// bindings_visible_at returns, for the open buffer `content` of `uri`, every
-// local binding FileFacts makes visible at byte column `byte_col` of `line`, as
-// a LocalBinding. It mirrors the scope resolution that the resolver's
-// `binding_at` uses: a scope walk from the innermost covering scope up to the
-// file scope, deduped by name with the innermost scope winning. Param/receiver
-// and synthetic bindings carry their FileFacts decl column, so callers get a
-// uniform (name, decl_line, decl_col) identity (item 26 normalization).
+// bindings_visible_at returns the FileFacts bindings visible at byte column
+// `byte_col` of `line` for the open buffer `content` of `uri`, as LocalBindings.
+// It walks scopes from the innermost covering one up to the file scope, deduped
+// by name with the innermost scope winning. Every binding carries a uniform
+// (name, line, column) identity, so callers can rely on consistent positions.
 fn (mut app App) bindings_visible_at(uri string, content string, line int, byte_col int) []LocalBinding {
 	facts := app.facts_for_open(uri, content)
 	return file_facts_bindings_visible_at(facts, line, byte_col)
@@ -166,7 +163,7 @@ fn file_facts_bindings_visible_at(facts &FileFacts, line int, byte_col int) []Lo
 }
 
 // evict_sem_cache drops the least-recently-used half of the semantic-token cache,
-// keeping it bounded (section 8.2).
+// keeping it bounded.
 fn (mut app App) evict_sem_cache() {
 	mut items := []struct {
 		uri  string
