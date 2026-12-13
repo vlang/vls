@@ -33,8 +33,15 @@ struct Scope {
 	parent     int // -1 for the file scope
 	start_line int
 mut:
-	end_line int
-	bindings map[string]Binding
+	// start_col/end_col are the byte columns of the scope's opening `{` (or the
+	// leading `fn` of an anonymous fn's opening) and closing `}`. They make the
+	// scope's interval on a single physical line column-aware, so a block that
+	// opens and closes on one line can host an inner and an outer binding at
+	// different columns (see `scope_at`).
+	start_col int
+	end_line  int
+	end_col   int
+	bindings  map[string]Binding
 }
 
 enum MemberKind {
@@ -137,24 +144,59 @@ fn (mut facts FileFacts) mark_decl(line int, col int) {
 	facts.decl_positions['${line}:${col}'] = true
 }
 
-fn (facts &FileFacts) scope_for_line(line int) int {
-	if line >= 0 && line < facts.line_scope.len {
-		idx := facts.line_scope[line]
-		if idx >= 0 && idx < facts.scopes.len {
-			return idx
+// scope_interval_contains reports whether scope `idx` covers the byte position
+// `col` on `line`. A scope covers a line that lies inside its span; on its open
+// line the position must be at or after the `{` column, on its close line at or
+// before the `}` column. The file scope (0) covers everything.
+fn (facts &FileFacts) scope_interval_contains(idx int, line int, col int) bool {
+	if idx == 0 {
+		return true
+	}
+	s := facts.scopes[idx]
+	if line < s.start_line || line > s.end_line {
+		return false
+	}
+	if line == s.start_line && col < s.start_col {
+		return false
+	}
+	if line == s.end_line && col > s.end_col {
+		return false
+	}
+	return true
+}
+
+// scope_at returns the innermost scope whose open/close column interval on
+// `line` contains the byte column `col`. Scopes are pushed/populated in document
+// order and are laminar (nested or disjoint), so the deepest scope covering a
+// position is the latest-created one that still covers it; walking scopes in
+// reverse and returning the first interval that contains the point is an
+// O(depth)-in-practice lookup. This is the single column-aware primitive: two
+// scopes that open and close on the same line can each host bindings at
+// different columns, which the old per-line index could not represent.
+fn (facts &FileFacts) scope_at(line int, col int) int {
+	if facts.scopes.len == 0 {
+		return -1
+	}
+	for i := facts.scopes.len - 1; i >= 0; i-- {
+		if facts.scope_interval_contains(i, line, col) {
+			return i
 		}
 	}
-	if facts.scopes.len > 0 {
-		return 0
-	}
-	return -1
+	return 0
+}
+
+// scope_for_line is a compatibility alias for the file-scope lookup used by the
+// line-scope index: the innermost scope covering column 0 of `line`. New code
+// should use `scope_at(line, col)` with the real byte column.
+fn (facts &FileFacts) scope_for_line(line int) int {
+	return facts.scope_at(line, 0)
 }
 
 fn (facts &FileFacts) binding_at(name string, line int, col int) ?Binding {
 	if facts.scopes.len == 0 {
 		return none
 	}
-	mut cur := facts.scope_for_line(line)
+	mut cur := facts.scope_at(line, col)
 	for cur >= 0 && cur < facts.scopes.len {
 		scope := facts.scopes[cur]
 		if b := scope.bindings[name] {
@@ -168,7 +210,7 @@ fn (facts &FileFacts) binding_at(name string, line int, col int) ?Binding {
 }
 
 fn (facts &FileFacts) binding_at_decl(name string, line int, col int) ?Binding {
-	mut cur := facts.scope_for_line(line)
+	mut cur := facts.scope_at(line, col)
 	for cur >= 0 && cur < facts.scopes.len {
 		scope := facts.scopes[cur]
 		if b := scope.bindings[name] {
@@ -263,6 +305,7 @@ mut:
 	fn_receiver_mut        bool
 	fn_sig_receiver_closed bool
 	fn_start_line          int
+	fn_start_col           int
 	fn_params              []Binding
 	fn_body_scope          int = -1
 	fn_body_brace_depth    int
@@ -311,20 +354,22 @@ fn (mut b FactBuilder) cur_scope() int {
 	return b.scope_stack[b.scope_stack.len - 1]
 }
 
-fn (mut b FactBuilder) push_scope(start_line int, brace_mark int) int {
+fn (mut b FactBuilder) push_scope(start_line int, open_col int, brace_mark int) int {
 	parent := b.cur_scope()
 	idx := b.facts.scopes.len
 	b.facts.scopes << Scope{
 		parent:     parent
 		start_line: start_line
+		start_col:  open_col
 		end_line:   start_line
+		end_col:    open_col
 	}
 	b.scope_stack << idx
 	b.block_scope_marks << brace_mark
 	return idx
 }
 
-fn (mut b FactBuilder) pop_scope(end_line int) {
+fn (mut b FactBuilder) pop_scope(end_line int, end_col int) {
 	if b.scope_stack.len <= 1 {
 		return
 	}
@@ -332,6 +377,7 @@ fn (mut b FactBuilder) pop_scope(end_line int) {
 	b.block_scope_marks.pop()
 	if idx >= 0 && idx < b.facts.scopes.len {
 		b.facts.scopes[idx].end_line = end_line
+		b.facts.scopes[idx].end_col = end_col
 	}
 }
 

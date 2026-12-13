@@ -20,82 +20,25 @@ fn (mut b FactBuilder) run() {
 		i++
 	}
 	for b.scope_stack.len > 1 {
-		b.pop_scope(if b.lines.len == 0 { 0 } else { b.lines.len - 1 })
+		b.pop_scope(if b.lines.len == 0 { 0 } else { b.lines.len - 1 },
+			if b.lines.len == 0 { 0 } else { b.lines[b.lines.len - 1].len })
 	}
 }
 
-// scope_order_entry couples a scope index with the span the old O(scopes x
-// lines) finalize used for its innermost-scope selection. It exists only to sort
-// scopes by (span, index) cheaply.
-struct ScopeOrderEntry {
-	si   int
-	span int
-}
-
-// finalize assigns every line the innermost scope that contains it. Scopes are
-// pushed and popped in document order, so they form a laminar family (any two
-// are either properly nested or disjoint). That makes the innermost containing
-// scope for a line exactly the scope with the smallest span (end - start), with
-// equal spans decided by the larger index — the same selection the old O(scopes
-// x lines) loop made. Processing scopes smallest-span-first (larger index on
-// ties) and claiming each not-yet-claimed line once reproduces that result in
-// O(lines + scopes) using a disjoint-set "next unclaimed line" structure.
-// Lines no pushed scope covers keep the file scope (index 0), like before.
+// finalize fills line_scope[line] with the innermost scope covering column 0 of
+// that line (the column-aware `scope_at` selection). It exists to keep the
+// one-scope-per-line compatibility index populated for consumers that still read
+// it; the column-aware primitive is `scope_at`, which the binding lookups use so
+// a block that opens and closes on one line can host bindings at different
+// columns. The old union-find smallest-span sweep is gone: it worked around the
+// missing column dimension by collapsing each line to a single scope.
 fn (mut b FactBuilder) finalize() {
 	n := b.facts.line_scope.len
-	if n == 0 || b.facts.scopes.len <= 1 {
+	if n == 0 || b.facts.scopes.len == 0 {
 		return
 	}
-	mut order := []ScopeOrderEntry{len: b.facts.scopes.len}
-	for si, s in b.facts.scopes {
-		order[si] = ScopeOrderEntry{
-			si:   si
-			span: s.end_line - s.start_line
-		}
-	}
-	order.sort_with_compare(fn (a &ScopeOrderEntry, b &ScopeOrderEntry) int {
-		if a.span < b.span {
-			return -1
-		}
-		if a.span > b.span {
-			return 1
-		}
-		if a.si > b.si {
-			return -1
-		}
-		if a.si < b.si {
-			return 1
-		}
-		return 0
-	})
-	// next_[i] is the smallest line >= i not yet assigned to a smaller scope; n
-	// is the sentinel. find_line returns that next unclaimed line (path-halving
-	// keeps the whole sweep near-linear).
-	mut next_ := []int{len: n + 1}
-	for i in 0 .. n {
-		next_[i] = i
-	}
-	next_[n] = n
-	find_line := fn [mut next_] (i int) int {
-		mut x := i
-		for next_[x] != x {
-			next_[x] = next_[next_[x]]
-			x = next_[x]
-		}
-		return x
-	}
-	for e in order {
-		s := b.facts.scopes[e.si]
-		mut end := s.end_line
-		if end >= n {
-			end = n - 1
-		}
-		mut ln := find_line(s.start_line)
-		for ln <= end {
-			b.facts.line_scope[ln] = e.si
-			next_[ln] = ln + 1
-			ln = find_line(ln + 1)
-		}
+	for line in 0 .. n {
+		b.facts.line_scope[line] = b.facts.scope_at(line, 0)
 	}
 }
 
@@ -334,6 +277,7 @@ fn (mut b FactBuilder) start_fn_sig(tok LexToken) {
 	b.fn_receiver_mut = false
 	b.fn_sig_receiver_closed = false
 	b.fn_start_line = tok.line
+	b.fn_start_col = tok.start
 	b.fn_params = []
 	b.fn_body_scope = -1
 }
@@ -354,7 +298,7 @@ fn (mut b FactBuilder) start_anon_sig(tok LexToken) {
 	b.anon_sig_brace_depth = b.brace_depth
 	b.anon_params = []
 	b.anon_brace_depth = b.brace_depth
-	b.anon_scope = b.push_scope(tok.line, b.brace_depth)
+	b.anon_scope = b.push_scope(tok.line, tok.start, b.brace_depth)
 	b.anon_mark_depth = b.brace_depth
 }
 
