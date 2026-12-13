@@ -174,6 +174,47 @@ fn test_build_file_facts_struct_mut_section_scoping() {
 	}
 }
 
+// FactBuilder synthesizes bindings the source never declares but the language
+// makes available: `it` for a `.map/.filter/.all/.any/.count` chain, `a`/`b` for
+// `.sort/.sorted`, `err` for `or { }` and for `else { }` after a closed guard,
+// and the `x` of an `if x := ... {` guard. Each is a scope-only entry (never an
+// identifier/index member) marked `synthetic`.
+fn test_build_file_facts_synthesizes_implicit_bindings() {
+	content := 'fn main() {\n\tnums := [3, 1, 2]\n\tnums.sort(a, b) { return a < b }\n\tcount := nums.filter(it > 0).len\n\tread := os.read_file("f") or { eprintln(err)\n\t\t""\n\t}\n\tif v := check() { println(v)\n\t} else { println(err) }\n}\n'
+	lines, tokens := facts_tokens(content)
+	facts := build_file_facts(lines, tokens)
+	// `.sort(a, b) { ... }` binds a/b into the closure block; their uses inside the
+	// body (`return a < b`) resolve to the synthetic local.
+	a := facts.binding_at('a', 2, 26) or {
+		assert false, 'sort closure binding a missing'
+		return
+	}
+	assert a.kind == .local && a.synthetic, 'a is a synthetic local'
+	assert !a.mutable
+	b_ := facts.binding_at('b', 2, 30) or {
+		assert false, 'sort closure binding b missing'
+		return
+	}
+	assert b_.synthetic
+	// `or { ... }` binds `err` into its block.
+	err := facts.binding_at('err', 4, 41) or {
+		assert false, 'or block err missing'
+		return
+	}
+	assert err.kind == .local && err.synthetic, 'err is a synthetic local'
+	// `if v := ... { ... } else { ... }`: the guard binds v, the else binds err.
+	v := facts.binding_at('v', 7, 4) or {
+		assert false, 'guard v binding missing'
+		return
+	}
+	assert v.kind == .local && v.synthetic, 'guard v is a synthetic local'
+	else_err := facts.binding_at('err', 8, 18) or {
+		assert false, 'guard else err missing'
+		return
+	}
+	assert else_err.synthetic, 'guard else err is a synthetic local'
+}
+
 fn test_build_file_facts_enum_members() {
 	content := 'enum Color {\n\tred\n\tgreen\n\tblue\n}\n'
 	lines, tokens := facts_tokens(content)
