@@ -82,10 +82,10 @@ fn sem_em_find(tokens []SemToken, lines []string, line int, name string) []SemTo
 	return tokens.filter(it.line == line && l[it.start..it.start + it.length] == name)
 }
 
-// sem_em_resolve is the pure stage 3 pipeline (lex, facts, classify, then correct
-// provisional tokens from the file's own module table). It mirrors the phase-3
-// helper `sem_test_resolve` from sem_resolve_test.v but lives in this file, so a
-// `-run-only` run that compiles only this file still has it available.
+// sem_em_resolve runs the file-only resolution pipeline (lex, facts, classify,
+// then correct provisional tokens from the file's own module table). It mirrors
+// the helper `sem_test_resolve` from sem_resolve_test.v but lives in this file,
+// so a `-run-only` run that compiles only this file still has it available.
 fn sem_em_resolve(content string) []SemToken {
 	s := build_stage_local(content)
 	mut r := new_resolver(build_module_table(&s.facts), s.lines)
@@ -211,11 +211,12 @@ fn test_enum_member_shorthand_match_resolves_file_local() {
 	}
 }
 
-// sem_em_app_resolve runs the full phase-4 pipeline (stage 1-2 then correct_app
-// via resolve_local) over a fresh in-memory App, so a shorthand enum case arm
-// can be typed from the match subject's type. It uses only production entry
-// points (build_stage_local / resolve_local), so it does not depend on the test
-// helpers of another _test.v file (which -run-only does not always compile).
+// sem_em_app_resolve runs the full app-aware pipeline (lex, facts, classify,
+// then correct_app via resolve_local) over a fresh in-memory App, so a shorthand
+// enum case arm can be typed from the match subject's type. It uses only
+// production entry points (build_stage_local / resolve_local), so it does not
+// depend on the test helpers of another _test.v file (which -run-only does not
+// always compile).
 fn sem_em_app_resolve(content string) []SemToken {
 	s := build_stage_local(content)
 	mut app := &App{}
@@ -223,7 +224,7 @@ fn sem_em_app_resolve(content string) []SemToken {
 }
 
 // The same shorthand resolve works through the full app pipeline
-// (phase-4 `correct_app`), where a match case arm `.red` against a variable
+// (app-aware `correct_app`), where a match case arm `.red` against a variable
 // typed `Color` is the canonical enum-member use.
 fn test_enum_member_shorthand_match_resolves_app() {
 	content := 'module main\n\nenum Color { red green }\n\nfn pick(c Color) string {\n' +
@@ -839,10 +840,10 @@ fn test_classify_module_qualified_function_call_is_function() {
 
 // A module-qualified FUNCTION assigned to a variable WITHOUT calling it
 // (`f := g.make`) is a no-paren alias-qualified name, so classify-only emits the
-// provisional `type`; phase-4 `resolve_qualified` later re-demotes it to the
-// function via the indexed module. At classify stage the assertion is simply that
-// it is a type (never a field). The resolved kind is covered by the phase-4
-// fixture in sem_resolve_import_test.v.
+// provisional `type`; the resolver's `resolve_qualified` later re-demotes it to
+// the function via the indexed module. At classify-only the assertion is simply
+// that it is a type (never a field). The resolved kind is covered by a fixture
+// in sem_resolve_test.v.
 fn test_classify_module_qualified_function_value_is_provisional_type() {
 	content := 'import geom as g\n\nfn main() {\n\tf := g.make\n\t_ = f\n}\n'
 	lines := content.split_into_lines()
@@ -858,8 +859,8 @@ fn test_classify_module_qualified_function_value_is_provisional_type() {
 // provisional `type` at classify-only (never `field`). The resolver's
 // `resolve_qualified` maps a `.constant` to `variable`+`sem_mod_constant` and a
 // `.global` to `variable`+`sem_mod_mutable`, exactly as it does for the
-// `g.magic`/`g.counter` convention; those resolved modifiers are asserted in the
-// phase-4 fixture in sem_resolve_import_test.v.
+// `g.magic`/`g.counter` convention; those resolved modifiers are asserted in a
+// fixture in sem_resolve_test.v.
 fn test_classify_module_qualified_const_global_is_not_field() {
 	content := 'import geom as g\n\nfn main() {\n\t_ = g.magic\n\t_ = g.counter\n}\n'
 	lines := content.split_into_lines()
