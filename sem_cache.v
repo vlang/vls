@@ -123,23 +123,22 @@ fn (mut app App) facts_for_open(uri string, content string) &FileFacts {
 	return &entry.local.facts
 }
 
-// visible_facts_bindings returns, for the open buffer `content` of `uri`, every
+// bindings_visible_at returns, for the open buffer `content` of `uri`, every
 // local binding FileFacts makes visible at byte column `byte_col` of `line`, as
-// a LocalBinding. Like the text heuristic it returns, it mirrors the scope
-// resolution that the resolver's binding_at uses: a scope walk from the
-// innermost covering scope up to the file scope, deduped by name with the
-// innermost scope winning. Param/receiver and synthetic bindings carry their
-// FileFacts decl column, so callers get a uniform (name, decl_line, decl_col)
-// identity (item 26 normalization).
-fn (mut app App) visible_facts_bindings(uri string, content string, line int, byte_col int) []LocalBinding {
+// a LocalBinding. It mirrors the scope resolution that the resolver's
+// `binding_at` uses: a scope walk from the innermost covering scope up to the
+// file scope, deduped by name with the innermost scope winning. Param/receiver
+// and synthetic bindings carry their FileFacts decl column, so callers get a
+// uniform (name, decl_line, decl_col) identity (item 26 normalization).
+fn (mut app App) bindings_visible_at(uri string, content string, line int, byte_col int) []LocalBinding {
 	facts := app.facts_for_open(uri, content)
-	return file_facts_visible_bindings(facts, line, byte_col)
+	return file_facts_bindings_visible_at(facts, line, byte_col)
 }
 
-// file_facts_visible_bindings converts the FileFacts scope walk at a byte
+// file_facts_bindings_visible_at converts the FileFacts scope walk at a byte
 // position into LocalBindings, innermost-scope-wins, deduped by name. It is the
 // shared implementation both hover and document-highlight use.
-fn file_facts_visible_bindings(facts &FileFacts, line int, byte_col int) []LocalBinding {
+fn file_facts_bindings_visible_at(facts &FileFacts, line int, byte_col int) []LocalBinding {
 	mut result := []LocalBinding{}
 	if facts.scopes.len == 0 {
 		return result
