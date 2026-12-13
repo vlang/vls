@@ -839,18 +839,19 @@ mut:
 	lines []string
 	facts FileFacts
 	// import_aliases is the alias -> module path map for `content`, parsed once
-	// in stage12_for and reused by resolution so the expensive line scanner is
-	// not run twice for the same document. It is carried by the sem-tok cache
+	// in build_stage_local and reused by resolution so the expensive line scanner
+	// is not run twice for the same document. It is carried by the sem-tok cache
 	// (SemDocCache keys StageLocal by the content fingerprint), so no global
 	// state is involved.
 	import_aliases map[string]string
 	local          []SemToken
 }
 
-// stage12_for runs stages 1–2 (lex, facts, classify) over `content`. It is the
+// build_stage_local runs stages 1–2 (lex, facts, classify) over `content` and
+// returns the StageLocal the resolver and the document cache reuse. It is the
 // text-only part of the resolver; correctness depends on nothing the index
 // knows, so the cache can hold it across index-generation changes.
-fn stage12_for(content string) StageLocal {
+fn build_stage_local(content string) StageLocal {
 	lines := content.split_into_lines()
 	lexed, _ := lex_v_source(content)
 	mut import_aliases := map[string]bool{}

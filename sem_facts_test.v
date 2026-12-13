@@ -530,7 +530,7 @@ fn test_real_files_produce_no_phantom_records() {
 	if os.exists('interop.v') {
 		content := os.read_file('interop.v') or { '' }
 		if content != '' {
-			s := stage12_for(content)
+			s := build_stage_local(content)
 			mut r := new_resolver(build_module_table(&s.facts), s.lines)
 			resolved := r.correct(&s.facts, s.local, s.lines)
 			mut found_ravc := false

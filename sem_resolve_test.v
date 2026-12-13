@@ -16,7 +16,7 @@ import time
 // wrapper was removed from production), so the production build never compiles
 // it and no "unused function" notice is emitted.
 fn sem_test_resolve(content string) []SemToken {
-	s := stage12_for(content)
+	s := build_stage_local(content)
 	mut r := new_resolver(build_module_table(&s.facts), s.lines)
 	return r.correct(&s.facts, s.local, s.lines)
 }
@@ -266,7 +266,7 @@ fn mk_rokkit(root string) Rokkit {
 }
 
 fn run_app(mut app App, uri string, content string) []SemToken {
-	s := stage12_for(content)
+	s := build_stage_local(content)
 	return resolve_local(mut app, uri, content, "full", &s)
 }
 
@@ -570,7 +570,7 @@ fn test_sem_tok_cross_file_enum_value_classification() {
 	content := resm_enum_device
 	device_uri := path_to_uri(os.join_path(root, 'device.v'))
 	os.write_file(os.join_path(root, 'device.v'), content) or { panic(err) }
-	s := stage12_for(content)
+	s := build_stage_local(content)
 	tokens := resolve_local(mut app, device_uri, content, 'full', &s)
 
 	mut by_word := map[string]int{}
@@ -606,7 +606,7 @@ fn test_sem_tok_cross_file_enum_value_classification() {
 // is test-only, so the production build never compiles it and emits no
 // "unused function" notice.
 fn sem_test_p4_baseline(content string) []SemToken {
-	s := stage12_for(content)
+	s := build_stage_local(content)
 	mut r := new_resolver(build_module_table(&s.facts), s.lines)
 	return r.correct(&s.facts, s.local, s.lines)
 }
@@ -615,7 +615,7 @@ fn sem_test_p4_baseline(content string) []SemToken {
 // resolve_local over a fresh stage-1/2 pass. Test-only, mirroring the former
 // resolve_tokens_app wrapper without placing request-path code in production.
 fn sem_test_p4_app(mut app App, uri string, content string, mode string) []SemToken {
-	s := stage12_for(content)
+	s := build_stage_local(content)
 	return resolve_local(mut app, uri, content, mode, &s)
 }
 
@@ -902,7 +902,7 @@ fn f() int {
 '
 
 fn sem_chain_import_app(mut app App, uri string, content string) []SemToken {
-	s := stage12_for(content)
+	s := build_stage_local(content)
 	return resolve_local(mut app, uri, content, 'full', &s)
 }
 
@@ -1024,7 +1024,7 @@ fn main() {
 // resolver exactly as `sem_chain_import_app` does, so the primary fix's
 // `ensure_dir_shallow_indexed` runs inside `build_app_resolve_ctx`.
 fn sem_unindexed_import_app(mut app App, uri string, content string) []SemToken {
-	s := stage12_for(content)
+	s := build_stage_local(content)
 	return resolve_local(mut app, uri, content, 'full', &s)
 }
 
@@ -1206,7 +1206,7 @@ fn sem_xanon_same_module(owner_content string, use_content string) ([]SemToken, 
 	mut app := &App{}
 	app.symbol_index[path_to_uri(os.join_path(root, 'owner.v'))] = build_index_entry(owner_content,
 		app.position_encoding, owner_content.hash())
-	s := stage12_for(use_content)
+	s := build_stage_local(use_content)
 	return resolve_local(mut app, use_uri, use_content, 'full', &s), root
 }
 
@@ -1269,7 +1269,7 @@ fn test_cross_file_imported_module_anon_union_use_resolves() {
 	app.symbol_index[mod_uri] = build_index_entry(sem_xanon_modules_mod_v3, app.position_encoding,
 		sem_xanon_modules_mod_v3.hash())
 	content := sem_xanon_dot_com
-	s := stage12_for(content)
+	s := build_stage_local(content)
 	tokens := resolve_local(mut app, main_uri, content, 'full', &s)
 	q_line := 5 // `return g.inner.q`
 	mut q_toks := []SemToken{}
@@ -1390,7 +1390,7 @@ fn sem_targeted_index(root string, modules map[string]string, vmod string) SemTo
 // sem_targeted_resolve resolves `main_src` (module main) through the app-aware
 // resolve_local against the fixture's indexed modules.
 fn sem_targeted_resolve(mut f SemTokP4Fixture, main_src string) []SemToken {
-	s := stage12_for(main_src)
+	s := build_stage_local(main_src)
 	return resolve_local(mut f.app, f.main_uri, main_src, 'full', &s)
 }
 
@@ -2255,7 +2255,7 @@ fn sem_p12_samedir_resolve(main_src string) ([]SemToken, string) {
 		open_files: map[string]string{}
 	}
 	app.symbol_index[path_to_uri(os.join_path(dir, 'imported.v'))] = build_index_entry(sem_p12_samedir_imported, app.position_encoding, sem_p12_samedir_imported.hash())
-	s := stage12_for(main_src)
+	s := build_stage_local(main_src)
 	return resolve_local(mut app, main_uri, main_src, 'full', &s), dir
 }
 
@@ -2618,7 +2618,7 @@ fn other() int {
 // sem_param_app is the app-aware phase 4 resolver over a fresh stage-1/2 pass,
 // self-contained so this test file compiles and runs as its own binary.
 fn sem_param_app(mut app App, uri string, content string) []SemToken {
-	s := stage12_for(content)
+	s := build_stage_local(content)
 	return resolve_local(mut app, uri, content, 'full', &s)
 }
 
@@ -2746,7 +2746,7 @@ fn test_semantic_tokens_interface_mut_field_cross_module() {
 
 fn test_semantic_tokens_interface_mut_field_local() {
 	content := sem_param_local
-	s := stage12_for(content)
+	s := build_stage_local(content)
 	mut app := &App{
 		text:       ''
 		open_files: map[string]string{}
@@ -3216,7 +3216,7 @@ fn f() int {
 // mirroring sem_test_p4_app but self-contained so this test file, which V test
 // compiles as its own binary, can run alone.
 fn sem_same_app(mut app App, uri string, content string) []SemToken {
-	s := stage12_for(content)
+	s := build_stage_local(content)
 	return resolve_local(mut app, uri, content, 'full', &s)
 }
 
@@ -3372,7 +3372,7 @@ fn chain() int {
 // sem_chain_app resolves the chained-access fixture over the in-memory index,
 // reusing the same single-module setup as sem_same_new but for the chain files.
 fn sem_chain_app(mut app App, uri string, content string) []SemToken {
-	s := stage12_for(content)
+	s := build_stage_local(content)
 	return resolve_local(mut app, uri, content, 'full', &s)
 }
 

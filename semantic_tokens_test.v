@@ -87,7 +87,7 @@ fn sem_em_find(tokens []SemToken, lines []string, line int, name string) []SemTo
 // helper `sem_test_resolve` from sem_resolve_test.v but lives in this file, so a
 // `-run-only` run that compiles only this file still has it available.
 fn sem_em_resolve(content string) []SemToken {
-	s := stage12_for(content)
+	s := build_stage_local(content)
 	mut r := new_resolver(build_module_table(&s.facts), s.lines)
 	return r.correct(&s.facts, s.local, s.lines)
 }
@@ -214,10 +214,10 @@ fn test_enum_member_shorthand_match_resolves_file_local() {
 // sem_em_app_resolve runs the full phase-4 pipeline (stage 1-2 then correct_app
 // via resolve_local) over a fresh in-memory App, so a shorthand enum case arm
 // can be typed from the match subject's type. It uses only production entry
-// points (stage12_for / resolve_local), so it does not depend on the test
+// points (build_stage_local / resolve_local), so it does not depend on the test
 // helpers of another _test.v file (which -run-only does not always compile).
 fn sem_em_app_resolve(content string) []SemToken {
-	s := stage12_for(content)
+	s := build_stage_local(content)
 	mut app := &App{}
 	return resolve_local(mut app, 'file:///sem_em_shorthand.v', content, 'full', &s)
 }
@@ -1107,7 +1107,7 @@ fn test_repro_imported_enum_member_is_enum_member() {
 	main_path := os.join_path(root, 'main.v')
 	os.write_file(main_path, main_src) or { panic(err) }
 	app.ensure_dir_shallow_indexed(root)
-	s := stage12_for(main_src)
+	s := build_stage_local(main_src)
 	tokens := resolve_local(mut app, path_to_uri(main_path), main_src, 'full', &s)
 	lines := main_src.split_into_lines()
 	// `value` after `Ba.` on line 5 is an enum member use.
