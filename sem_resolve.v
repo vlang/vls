@@ -959,6 +959,21 @@ fn (mut r SemResolver) correct_app(mut app App, uri string, content string, ctx 
 			if owner == '' && receiver in r.table.types {
 				owner = receiver
 			}
+			// An imported symbol used as a receiver (`Ba.value` for
+			// `import a { Ba }`) is neither a file-local binding nor in the file's
+			// own module table. Its members are folded into the resolve context
+			// under the import's module (`ctx.enum_members['Ba.value']`, and
+			// `member_mutability['Ba.field']` for fields), so treat a
+			// module-qualified receiver that is a known imported TYPE as the member
+			// owner: its enum members resolve to enumMember and its fields carry
+			// the correct mutability.
+			if owner == '' && receiver != '' {
+				if qual := ctx.import_symbols[receiver] {
+					if qual.class == .typ {
+						owner = receiver
+					}
+				}
+			}
 			// A bare shorthand `.red` has no receiver word. Its owner is inferred
 			// from context: the enclosing match-subject type, or a file-local enum
 			// that declares the member. This is the phase-4 analogue of

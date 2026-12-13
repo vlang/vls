@@ -1100,6 +1100,17 @@ fn (b &FactBuilder) import_names_from(start int, line int) ([]string, map[string
 }
 
 fn (mut b FactBuilder) on_identifier(i int, tok LexToken, text string) {
+	// 0b) A signature-owned anonymous inline struct/union body
+	// (`fn read_point(p struct { x int }) int`): while `in_fn_sig` is still true
+	// its param handler would read a body identifier at a field-name position as
+	// a parameter type. Checked before the fn-signature path so each member is
+	// recorded as an anon `field` and the body's `{`/`}` stay the signature-inline
+	// type body (sig_anon_brace_depth) rather than the function body.
+	if b.sig_anon_brace_depth >= 0 && b.brace_depth == b.sig_anon_brace_depth + 1 {
+		b.handle_sig_anon_member(i, tok, text)
+		return
+	}
+
 	// 0) Anonymous / function-typed `fn` signature: bind its own parameter list
 	// into the dedicated anon scope. Checked before the enclosing real signature
 	// so a fn-typed param's inner params (`cb fn (a int) string`) bind to the
@@ -1337,6 +1348,36 @@ fn (mut b FactBuilder) handle_type_member(i int, tok LexToken, text string) {
 		.alias_, .sum_, .class_ {
 			// no member extraction needed for now
 		}
+	}
+}
+
+// handle_sig_anon_member records a field declaration inside a signature-owned
+// anonymous inline struct/union body (`fn read_point(p struct { x int }) int`).
+// Such a `struct { ... }` type body has no owning type name to index its members
+// under, and `in_anon_type` is off (that mode belongs to a field's anon body in a
+// named struct), so the body opens at `sig_anon_brace_depth`. The classifier needs
+// the body's identifiers at field-name positions to highlight as `field`, never
+// `type`, so each is appended to the flat `anon_members` list (the source the
+// classifier's member_at reads) with the same field-name/type disambiguation and
+// embedded-type detection as a named body. Unlike add_anon_member it does not push
+// to anon_body_members: there is no owning anon body to finalize, so accumulating
+// there would only leak.
+fn (mut b FactBuilder) handle_sig_anon_member(i int, tok LexToken, text string) {
+	if b.is_section_label_name(i, text) {
+		return
+	}
+	if b.is_struct_field_name(i) {
+		embedded := b.is_embedded_type_member(i, text)
+		b.facts.anon_members << MemberFacts{
+			name:     text
+			mutable:  b.struct_mut_section
+			embedded: embedded
+			line:     tok.line
+			col:      tok.start
+		}
+		b.field_name_line = tok.line
+		b.field_name_col = tok.start
+		b.facts.mark_decl(tok.line, tok.start)
 	}
 }
 
