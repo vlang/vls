@@ -8430,17 +8430,32 @@ struct CachedInlayHints {
 // (e.g. on a syntax error). Editors ask again on every scroll, so the answer is
 // reused until this document or any other open one changes.
 fn (mut app App) compiler_inlay_hints(uri string, content string) ?[]InlayHint {
-	stamp_started := time.now().unix_milli()
+	// log() checks the env itself, but its arguments are built first: guard the
+	// clock read and the interpolated strings so disabled logging costs only
+	// the check on this frequently called path.
+	logging := logging_is_enabled()
+	mut stamp_started := i64(0)
+	if logging {
+		stamp_started = time.now().unix_milli()
+	}
 	stamp := app.inlay_hint_stamp(uri, content)
-	log('inlay hints: stamp took ${time.now().unix_milli() - stamp_started} ms ${uri}')
+	if logging {
+		log('inlay hints: stamp took ${time.now().unix_milli() - stamp_started} ms ${uri}')
+	}
 	if cached := app.inlay_hint_cache[uri] {
 		if cached.stamp == stamp {
-			log('inlay hints: cache hit ${uri}')
+			if logging {
+				log('inlay hints: cache hit ${uri}')
+			}
 			return cached.hints
 		}
-		log('inlay hints: cache miss, stamp changed ${uri}')
+		if logging {
+			log('inlay hints: cache miss, stamp changed ${uri}')
+		}
 	} else {
-		log('inlay hints: cache miss, no entry ${uri}')
+		if logging {
+			log('inlay hints: cache miss, no entry ${uri}')
+		}
 	}
 	result := app.run_v_line_info(.inlay_hint, uri, '1:ih^1')
 	if result is []InlayHint {
