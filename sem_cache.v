@@ -88,10 +88,12 @@ fn (mut app App) semantic_tokens_for(uri string, content string, mode string) []
 // facts_for_open returns the FileFacts for the open buffer `content` of `uri`,
 // reusing the parsed facts from the semantic-token cache entry when the text
 // fingerprint matches, and parsing fresh (and caching the result) otherwise.
-// The returned facts are read-only and shared with the resolution pass, so
-// callers must not mutate them. This is the single seam the hover/
-// document-highlight/rename features use to read local bindings from FileFacts
-// instead of text heuristics.
+// The returned facts are a snapshot of this file's parse, independent of the
+// cache entry (V copies the entry out of the map), so callers must treat them
+// as read-only. They describe the buffer at the moment of the call, which is
+// all the hover/document-highlight/rename features need. This is the single
+// seam those features use to read local bindings from FileFacts instead of text
+// heuristics.
 fn (mut app App) facts_for_open(uri string, content string) &FileFacts {
 	fingerprint := content.hash()
 	app.sem_cache_request_seq++
