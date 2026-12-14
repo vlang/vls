@@ -15,6 +15,7 @@
 // child inherits PATH.
 module main
 
+import json2
 import os
 import time
 
@@ -101,6 +102,23 @@ fn read_frame_matching(mut conn SmokeConn, deadline_ms int, want fn (string) boo
 	return ''
 }
 
+// RpcMessage is the subset of a JSON-RPC envelope the smoke needs to tell a
+// response apart from a server-to-client request.
+struct RpcMessage {
+	id     int
+	method string
+}
+
+// is_response_with_id reports whether body is a JSON-RPC response carrying
+// exactly id. Server-to-client requests carry an id too, so require an empty
+// method: a request with id 1 must never pass for the initialize response.
+// This client only sends integer ids, so a frame with a string id cannot be
+// an answer to it and is skipped.
+fn is_response_with_id(body string, id int) bool {
+	msg := json2.decode[RpcMessage](body) or { return false }
+	return msg.id == id && msg.method == ''
+}
+
 fn smoke_main() {
 	// `v run` passes a `--` separator through on some toolchains; skip it.
 	mut argi := 1
@@ -148,9 +166,9 @@ fn smoke_main() {
 	}
 
 	// 1. initialize: the server must answer with its capabilities and name.
-	send(mut conn, '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"processId":null,"rootUri":"${doc_uri}","capabilities":{}}}')
+	send(mut conn, '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"processId":null,"rootUri":"${root_uri}","capabilities":{}}}')
 	init := read_frame_matching(mut conn, resp_deadline_ms, fn (body string) bool {
-		return body.contains('"id":1')
+		return is_response_with_id(body, 1)
 	})
 	if !init.contains('"serverInfo"') || !init.contains('"vls"') {
 		fail(mut conn, 'initialize answered without serverInfo/vls: ${init}')
@@ -176,7 +194,7 @@ fn smoke_main() {
 	// 3. hover over `println`: any well-formed answer proves the request path.
 	send(mut conn, '{"jsonrpc":"2.0","id":2,"method":"textDocument/hover","params":{"textDocument":{"uri":"${doc_uri}"},"position":{"line":3,"character":6}}}')
 	hover := read_frame_matching(mut conn, resp_deadline_ms, fn (body string) bool {
-		return body.contains('"id":2')
+		return is_response_with_id(body, 2)
 	})
 	if !hover.contains('"result"') {
 		fail(mut conn, 'hover answered without a result: ${hover}')
@@ -188,7 +206,7 @@ fn smoke_main() {
 	send(mut conn, '{"jsonrpc":"2.0","method":"textDocument/didChange","params":{"textDocument":{"uri":"${doc_uri}","version":2},"contentChanges":[{"text":"${changed}"}]}}')
 	send(mut conn, '{"jsonrpc":"2.0","id":3,"method":"shutdown","params":null}')
 	down := read_frame_matching(mut conn, resp_deadline_ms, fn (body string) bool {
-		return body.contains('"id":3')
+		return is_response_with_id(body, 3)
 	})
 	if !down.contains('"result":null') {
 		fail(mut conn, 'shutdown answered without null result: ${down}')
