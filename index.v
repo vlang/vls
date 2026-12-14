@@ -1372,7 +1372,7 @@ fn (mut scheduler IndexRefreshScheduler) stop_and_wait() {
 	done := scheduler.worker_done
 	scheduler.mutex.unlock()
 	if started {
-		_ := <-done or {}
+		_ = <-done
 	}
 }
 
@@ -1689,7 +1689,7 @@ fn (mut app App) merge_index_refresh(mut result IndexRefreshResult) {
 // so the session releases them after their file reads finish.
 fn (mut app App) stop_index_refresh() {
 	if scan := app.completion_imports_scan {
-		_ := <-scan.result or {}
+		_ = <-scan.result
 		app.completion_imports_scan = none
 	}
 	if mut scheduler := app.index_refresh {

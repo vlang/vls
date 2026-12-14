@@ -2340,7 +2340,7 @@ fn (mut b FactBuilder) add_for_bindings(for_idx int, brace_idx int, scope_idx in
 				}
 			}
 		}
-		// also handle `for i :=` (immutable) and `for i, j :=` 
+		// also handle `for i :=` (immutable) and `for i, j :=`
 		if t.kind == .identifier {
 			// check for `ident :=` (c-style / range index) - add as local (immutable) only if in simple for-init
 			n := b.next_non_comment(j) or { break }
@@ -2581,7 +2581,7 @@ fn (mut b FactBuilder) handle_fn_sig_identifier(i int, tok LexToken, text string
 	}
 
 	// we've seen '('. Are we inside receiver parens or param parens?
-	// Receiver parens: fn_sig_seen_paren true, fn_name == '', paren_depth was fn_sig_paren_depth+? 
+	// Receiver parens: fn_sig_seen_paren true, fn_name == '', paren_depth was fn_sig_paren_depth+?
 	// We detect by: if fn_name is empty and we're at paren_depth == fn_sig_paren_depth+1
 	if b.fn_name == '' && b.fn_receiver_name == '' && b.paren_depth == b.fn_sig_paren_depth + 1 {
 		// inside receiver list: (mut name Type) or (name Type) or (name &Type)
