@@ -1144,6 +1144,24 @@ fn parse_content_length_header(s string) !int {
 	return int(n)
 }
 
+// wait_for_next_message blocks until the client sends a message or a finished
+// background index refresh is ready. A refresh is merged on this thread, which
+// is the only thread that writes the index, and the CodeLens refresh that
+// follows is sent from here too. It returns none when it merged a refresh, so
+// the request loop simply waits again.
+fn (mut app App) wait_for_next_message(incoming chan IncomingMessage, index_wake chan bool) ?IncomingMessage {
+	select {
+		message := <-incoming {
+			return message
+		}
+		_ := <-index_wake {
+			app.apply_index_refresh_results()
+			return none
+		}
+	}
+	return none
+}
+
 // handle_requests is the main request handler loop for both stdio and TCP modes.
 fn (mut app App) handle_requests[T](mut reader T) {
 	// The messages are read on a thread of their own, so that the ones that
@@ -1181,13 +1199,26 @@ fn (mut app App) handle_requests[T](mut reader T) {
 		app.drop_all_overlays()
 	}
 	mut pending := []IncomingMessage{}
+	// A session without a background index scheduler (tests) waits on a
+	// channel nobody sends to, so its wait is only the incoming messages.
+	mut index_wake := chan bool{}
+	if mut scheduler := app.index_refresh {
+		index_wake = scheduler.wake
+	}
 	for {
 		// Reset the per-request raw id so a stale id can never leak into an
 		// error response emitted before a new message is fully read.
 		app.current_request_raw_id = ''
 		if pending.len == 0 {
-			first := <-incoming or { break }
-			pending << first
+			if message := app.wait_for_next_message(incoming, index_wake) {
+				if incoming.closed && incoming.len == 0 {
+					break
+				}
+				pending << message
+			} else {
+				// A finished refresh was merged: wait again, nothing to dispatch.
+				continue
+			}
 		}
 		// Dispatch a bounded batch even when the client keeps the queue full.
 		for pending.len < incoming_message_queue {
