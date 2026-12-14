@@ -39,8 +39,13 @@ fn (mut app App) semantic_tokens_for(uri string, content string, mode string) []
 	}
 	fingerprint := content.hash()
 	if cached := app.sem_doc_cache[uri] {
-		if cached.fingerprint == fingerprint && cached.resolved_generation == app.index_generation {
-			// Same text and same index: return the cached result, bumping LRU recency.
+		if cached.fingerprint == fingerprint && cached.resolved.len > 0
+			&& cached.resolved_generation == app.index_generation {
+			// Same text and same index with a non-empty resolved stream: return the
+			// cached result, bumping LRU recency. `facts_for_open` clears `resolved`
+			// when it rebuilds local for changed text, so an empty stream here means
+			// the resolved output no longer matches the current text and must not be
+			// served.
 			mut entry := cached
 			app.sem_cache_request_seq++
 			entry.last_request = app.sem_cache_request_seq
@@ -101,13 +106,19 @@ fn (mut app App) facts_for_open(uri string, content string) &FileFacts {
 	if uri !in app.sem_doc_cache && app.sem_doc_cache.len >= sem_cache_max_entries {
 		app.evict_sem_cache()
 	}
-	// Reuse the existing entry when there is one so any already-resolved tokens and
-	// the resolved generation are kept (a later resolve pass decides whether they
-	// are still valid by the index generation); otherwise add a fresh entry.
+	// Reuse the existing entry when there is one, but the text changed: keep the
+	// freshly parsed `local` (so the next resolve pass reuses it), update the
+	// fingerprint, and invalidate any resolved output that was produced for the
+	// OLD text. `resolved_generation` is set to a value that can never equal the
+	// current index, and `resolved` is cleared, so a later semantic_tokens_for
+	// never serves stale tokens from before the edit; it re-resolves against the
+	// new local instead. Otherwise add a fresh entry.
 	if existing := app.sem_doc_cache[uri] {
 		mut entry := existing
 		entry.fingerprint = fingerprint
 		entry.local = build_stage_local(content)
+		entry.resolved = []SemToken{}
+		entry.resolved_generation = 0
 		entry.last_request = app.sem_cache_request_seq
 		app.sem_doc_cache[uri] = entry
 		return &entry.local.facts

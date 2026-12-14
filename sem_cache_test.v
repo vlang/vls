@@ -84,6 +84,63 @@ fn test_sem_cache_edit_invalidates() {
 	_ := t2
 }
 
+// test_sem_cache_facts_for_open_edit_then_tokens verifies the regression where
+// facts_for_open, called on edited text (hover/highlight/rename before a tokens
+// request), rebuilt the parsed local and fingerpint for the new text but left
+// the resolved stream tied to the old text. A following semantic_tokens_for for
+// the same changed text must re-resolve against the fresh local instead of
+// serving tokens produced from the previous text.
+fn test_sem_cache_facts_for_open_edit_then_tokens() {
+	mut app := sem_cache_app()
+	uri := sem_cache_uri('fopen_edit_then_tokens')
+	content := sem_cache_contents()
+	first_tokens := app.semantic_tokens_for(uri, content, 'full')
+	assert first_tokens.len > 0
+	// An edit arrives that changes the token structure (a comment line added), so
+	// the stale resolved stream of the original text is observably different from
+	// the edited text's. hover/highlight reads facts before the tokens request.
+	changed := content.replace('println(y)', '// tooltip comment\n\tprintln(y)')
+	assert changed != content
+	_ = app.facts_for_open(uri, changed)
+	// facts_for_open must have invalidated the resolved stream tied to the old
+	// text, so the cache never serves it again.
+	entry := app.sem_doc_cache[uri]
+	assert entry.fingerprint == changed.hash(), 'facts_for_open keys the entry to the new text'
+	assert entry.resolved.len == 0, 'facts_for_open invalidates the stale resolved stream'
+	// The next tokens request for the edited text must re-resolve: result equals
+	// a fresh resolve of the changed text, not the old text's tokens.
+	fresh := sem_test_cache_app_resolve(mut app, uri, changed, 'full')
+	resolved := app.semantic_tokens_for(uri, changed, 'full')
+	assert resolved == fresh, 'tokens after facts_for_open re-resolve against the edited text, not stale output'
+	assert resolved != first_tokens, 'the edited text yields different tokens from the original'
+}
+
+// test_sem_cache_facts_for_open_edit_generation_zero covers the sentinel edge
+// the upstream comment claims: facts_for_open sets resolved_generation to 0,
+// which EQUALS index_generation 0 at server startup. Only the non-empty resolved
+// guard on the fast path must prevent a stale serve there, so the assertion here
+// pins that hard edge rather than the sentinel uniqueness.
+fn test_sem_cache_facts_for_open_edit_generation_zero() {
+	mut app := sem_cache_app()
+	app.index_generation = 0
+	uri := sem_cache_uri('fopen_edit_gen0')
+	content := sem_cache_contents()
+	first_tokens := app.semantic_tokens_for(uri, content, 'full')
+	assert first_tokens.len > 0
+	changed := content.replace('println(y)', '// tooltip comment\n\tprintln(y)')
+	_ = app.facts_for_open(uri, changed)
+	entry := app.sem_doc_cache[uri]
+	assert entry.fingerprint == changed.hash()
+	assert entry.resolved_generation == 0, 'sentinel equals the index generation by design here'
+	assert entry.resolved.len == 0, 'fast path must not serve on a collected generation'
+	// The following request at generation 0 must not serve the original text's
+	// tokens even though resolved_generation == index_generation == 0.
+	fresh := sem_test_cache_app_resolve(mut app, uri, changed, 'full')
+	resolved := app.semantic_tokens_for(uri, changed, 'full')
+	assert resolved == fresh, 'generation-0 sentinel collision must still re-resolve, not serve stale'
+	assert resolved != first_tokens
+}
+
 // test_sem_cache_generation_moves_reuses_text verifies an index-generation change
 // with unchanged text re-resolves without re-lexing: the parsed text output kept
 // in the cache is still the original text's, and the resolved tokens reflect the
