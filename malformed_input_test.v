@@ -317,11 +317,11 @@ fn test_malformed_ranges_through_code_actions_degrade_gracefully() {
 		LSPRange{
 			start: Position{
 				line: 4
-				char: 8
+				char: 4
 			}
 			end:   Position{
 				line: 4
-				char: 9
+				char: 5
 			}
 		},
 	]
