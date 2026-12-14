@@ -3700,10 +3700,10 @@ fn (mut app App) run_v_line_info(method Method, path string, line_info string) R
 	// can answer, including the V3 and pooled paths that leave `line_info_mode`
 	// at `.unknown`. The request loop uses this to start dispatching later
 	// misses to workers instead of running every one of them synchronously.
-	started_ms := time.now().unix_milli()
+	watch := time.new_stopwatch()
 	defer {
 		app.line_info_probe_done = true
-		log('line-info: method=${method} path=${path} elapsed_ms=${time.now().unix_milli() - started_ms}')
+		log('line-info: method=${method} path=${path} elapsed_ms=${watch.elapsed().milliseconds()}')
 	}
 	// Convert URI to local file path
 	real_path := uri_to_path(path)

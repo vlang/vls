@@ -7349,10 +7349,10 @@ fn (mut app App) resolve_indexed_definition(uri string, position Position) ?Loca
 fn (mut app App) module_declaration_location(requesting_uri string, content string, module_name string) ?Location {
 	// The elapsed time and resolved directory make a slow import jump answer
 	// "index or compiler" from one VLS_LOG trace, without a debugger.
-	started_ms := time.now().unix_milli()
+	watch := time.new_stopwatch()
 	mut resolved_dir := ''
 	defer {
-		log('module definition: name=${module_name} dir=${resolved_dir} elapsed_ms=${time.now().unix_milli() - started_ms}')
+		log('module definition: name=${module_name} dir=${resolved_dir} elapsed_ms=${watch.elapsed().milliseconds()}')
 	}
 	if module_name == '' {
 		return none
