@@ -371,12 +371,27 @@ fn (mut app App) struct_declared_fields(uri string, content string, type_name st
 	// The active test file is part of the answer: it decides which sources
 	// the requesting module sees.
 	cache_key := '${dir}\n${short_name}\n${require_public}\n${expected_module}\n${active_test_name}'
+	mut refreshed := false
 	if cached := app.struct_field_cache[cache_key] {
 		if cached.generation == app.index_generation {
-			return cached.fields
+			// A hit must not starve the throttled shallow refresh: without client
+			// file watchers that walk is how changed, added or removed unopened
+			// siblings are discovered (see index_dir_needs_refresh). It bumps the
+			// generation only when something changed, so an unchanged refresh
+			// keeps this hit cheap.
+			if !app.index_dir_needs_refresh(dir) {
+				return cached.fields
+			}
+			app.ensure_dir_shallow_indexed(dir)
+			refreshed = true
+			if cached.generation == app.index_generation {
+				return cached.fields
+			}
 		}
 	}
-	app.ensure_dir_shallow_indexed(dir)
+	if !refreshed {
+		app.ensure_dir_shallow_indexed(dir)
+	}
 	lex_dir := lexical_index_path(dir)
 	normalized_dir := normalized_index_path(dir)
 	for open_uri, _ in app.open_files {
