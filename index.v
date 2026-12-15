@@ -19,6 +19,7 @@ import time
 
 // IndexEntry is the parsed symbol information for one file.
 struct IndexEntry {
+	conditional_labels                 []GuardedCompletion
 	compact                            bool @[skip]
 	outline                            FileOutline @[skip]
 	fingerprint                        int // content.hash(); used to skip re-parsing unchanged files
@@ -77,6 +78,7 @@ fn build_index_entry(content string, enc PositionEncoding, fingerprint int) Inde
 		doc_symbols:                        doc_syms
 		docs:                               docs
 		module_completions:                 module_completion_index.items
+		conditional_labels:                 module_completion_index.conditional_labels
 		has_conditional_module_completions: module_completion_index.has_conditional
 		has_conditional_public_completions: module_completion_index.has_conditional_public
 		conditional_lines:                  conditional_lines
@@ -600,6 +602,7 @@ fn (app &App) path_is_in_removed_workspace(path string) bool {
 // replace the App's root slices at any time, and the worker must not read a
 // slice while that happens.
 fn path_is_under_removed_root(path string, active_roots []string, removed_roots []string) bool {
+	if removed_roots.len == 0 { return false }
 	p := path.replace('\\', '/')
 	mut active := []string{cap: active_roots.len}
 	for root in active_roots {
@@ -702,7 +705,12 @@ fn (mut app App) index_source_uri(uri string, outline_only bool, symbol_filter s
 		app.symbol_index[uri] = build_index_entry(content, app.position_encoding, fp)
 	}
 	app.index_generation++
-	app.update_buffer_directory(uri, was_indexed)
+	if was_indexed && app.index_dir_generation + 1 == app.index_generation {
+		// Promoting an outline or editing a file leaves directory membership intact.
+		app.index_dir_generation = app.index_generation
+	} else {
+		app.update_buffer_directory(uri, was_indexed)
+	}
 }
 
 // invalidate_index_uri drops a URI's entry so it is re-parsed on next access.
@@ -1119,8 +1127,11 @@ fn (mut app App) ensure_dir_shallow_indexed(dir string, filters ...ShallowIndexF
 		if is_indexed {
 			// Already indexed: on a throttled refresh re-read from disk so external
 			// edits to unopened siblings are picked up (fingerprint skips no-ops).
-			if refresh || (filter.symbol == '' && app.symbol_index[uri].compact) {
-				app.reindex_uri(uri)
+			compact := app.symbol_index[uri].compact
+			promote := compact && filter.symbol == ''
+				&& (filter.active_files.len == 0 || entry in filter.active_files)
+			if refresh || promote {
+				app.index_source_uri(uri, compact && !promote, '')
 			}
 			continue
 		}
@@ -1552,7 +1563,7 @@ fn (mut app App) run_recursive_index_refresh(job IndexRefreshJob) IndexRefreshRe
 	// Reconcile before the file loop, while `walk_complete` still says whether
 	// every file of the directory was seen: an incomplete walk could simply not
 	// have reached a file that is still there (see reconcile_indexed_dir).
-	if walk_complete && job.fingerprints.len > 0 {
+	if walk_complete && job.fingerprints.keys().any(it !in job.open_uris) {
 		mut present := map[string]bool{}
 		for f in files {
 			uri := index_uri_for_path(f, job.open_uris_by_path)
@@ -1574,17 +1585,39 @@ fn (mut app App) run_recursive_index_refresh(job IndexRefreshJob) IndexRefreshRe
 		run_source_index_pipeline(job, files, mut result)
 		return result
 	}
+	// Overlap cold parsing with disk reads on large workspaces. The
+	// coordinator owns all budgets and maps. At most one batch of source
+	// buffers can be in flight, and an explicit worker setting wins.
+	mut parsers := ?SourceIndexParsePool(none)
+	if files.len >= 512 && job.fingerprints.len <= job.open_uris.len
+		&& os.getenv('VLS_INDEX_WORKERS') == '' {
+		parsers = new_source_index_parse_pool(3, parse_workspace_outline)
+		result.parse_workers = 3
+	}
+	mut received := 0
 	mut bytes_seen := u64(0)
 	for f in files {
 		uri := index_uri_for_path(f, job.open_uris_by_path)
 		if uri in job.open_uris {
 			continue
 		}
-		stopped, new_bytes := app.index_refresh_file(uri, job, mut result, mut entries, bytes_seen)
+		if pool := parsers {
+			if result.reindexed - received >= result.parse_workers {
+				receive_workspace_outline(pool, mut entries)
+				received++
+			}
+		}
+		stopped, new_bytes := index_refresh_file(uri, f, job, mut result, mut entries, bytes_seen, parsers)
 		bytes_seen = new_bytes
 		if stopped {
 			break
 		}
+	}
+	if pool := parsers {
+		for _ in received .. result.reindexed {
+			receive_workspace_outline(pool, mut entries)
+		}
+		pool.close()
 	}
 	result.entries = entries.move()
 	return result
@@ -1594,9 +1627,8 @@ fn (mut app App) run_recursive_index_refresh(job IndexRefreshJob) IndexRefreshRe
 // its entry, skip it because its content fingerprint is unchanged or it is out
 // of the index's bounds, or drop it because it is gone. It returns true when the
 // walk must stop, which is only at the total entry cap.
-fn (mut app App) index_refresh_file(uri string, job IndexRefreshJob, mut result IndexRefreshResult, mut entries map[string]IndexEntry, bytes_seen u64) (bool, u64) {
+fn index_refresh_file(uri string, path string, job IndexRefreshJob, mut result IndexRefreshResult, mut entries map[string]IndexEntry, bytes_seen u64, parsers ?SourceIndexParsePool) (bool, u64) {
 	mut bs := bytes_seen
-	path := uri_to_path(uri)
 	if path_is_under_removed_root(path, job.workspace_roots, job.removed_roots) {
 		result.deletions << uri
 		return false, bs
@@ -1620,19 +1652,27 @@ fn (mut app App) index_refresh_file(uri string, job IndexRefreshJob, mut result 
 		result.skipped << uri
 		return false, bs
 	}
-	fingerprint := content.hash()
+	fingerprint := if parsers == none || uri in job.fingerprints { content.hash() } else { 0 }
 	if previous := job.fingerprints[uri] {
 		if previous == fingerprint {
 			result.skipped_files++
 			return false, bs
 		}
 	}
-	if uri !in job.fingerprints && job.indexed_count + entries.len >= index_max_files {
+	if uri !in job.fingerprints && job.indexed_count + result.reindexed >= index_max_files {
 		result.incomplete = true
 		result.skipped << uri
 		return true, bs
 	}
-	entries[uri] = build_outline_entry(content, job.position_encoding, fingerprint)
+	if pool := parsers {
+		pool.tasks <- SourceIndexParseTask{
+			uri: uri
+			content: content
+			encoding: job.position_encoding
+		}
+	} else {
+		entries[uri] = build_outline_entry(content, job.position_encoding, fingerprint)
+	}
 	result.reindexed++
 	return false, bs
 }
@@ -1670,7 +1710,7 @@ fn (mut app App) merge_index_refresh(mut result IndexRefreshResult) {
 		// which is what a complete walk of it would have recorded.
 		result.incomplete = true
 	}
-	// On the first serial walk the worker already owns a complete map
+	// On the first uncached walk the worker already owns a complete map
 	// except for open buffers. Transfer it without copying every row.
 	if result.entries.len > 0 && result.source_states.len == 0
 		&& app.symbol_index.len <= app.open_files.len
@@ -1722,7 +1762,9 @@ fn (mut app App) merge_index_refresh(mut result IndexRefreshResult) {
 	}
 	app.indexed_dirs[dir] = true
 	if result.walk_ms > 0 {
-		app.indexed_dir_walk_ms[dir] = result.walk_ms
+		// As in the synchronous walk, throttle from completion. A long
+		// initial scan must not immediately queue a second full walk.
+		app.indexed_dir_walk_ms[dir] = time.now().unix_milli()
 	}
 	if stale_sources {
 		app.indexed_dirs.delete(dir)

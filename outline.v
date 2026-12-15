@@ -112,7 +112,11 @@ fn build_outline_entry(content string, enc PositionEncoding, fingerprint int) In
 		fingerprint: fingerprint
 		module_name: indexed_module_name(content)
 		compact:     true
-		outline:     file_outline(symbols, conditional_lines_from_masked(masked))
+		outline:     file_outline(symbols, if content.contains('\$') || content.contains('@[') {
+			conditional_lines_from_masked(masked)
+		} else {
+			[]CompileTimeCondition{}
+		})
 	}
 }
 

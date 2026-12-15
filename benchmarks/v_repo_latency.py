@@ -43,7 +43,7 @@ def sample_rss(client, stop, readings):
             return  # The process exited between samples.
 
 
-def run(root, server, samples, cache, memory):
+def run(root, server, samples, cache, memory, vary=False):
     path = root / "vlib/os/path_ops.v"
     source = path.read_text()
     line, text = next((i, s) for i, s in enumerate(source.splitlines()) if "read_file(src)" in s)
@@ -87,9 +87,18 @@ def run(root, server, samples, cache, memory):
         for method, params, valid in requests:
             timings = []
             hits = 0
-            for _ in range(samples + 1):
+            # Alternate two prefixes of the same target so every response
+            # has the same correctness check but consecutive keys differ.
+            alternate = params
+            if vary and "position" in params:
+                pos = params["position"]
+                alternate = {**params, "position": {**pos, "character": pos["character"] + 1}}
+            elif vary and method == "workspace/symbol":
+                alternate = {"query": workspace["query"][:-1]}
+            for i in range(samples + 1):
+                payload = alternate if i % 2 else params
                 start = time.perf_counter()
-                result = client.request(method, params)
+                result = client.request(method, payload)
                 timings.append((time.perf_counter() - start) * 1000)
                 hits += bool(valid(result))
             current = rss(client)
@@ -129,9 +138,11 @@ if __name__ == "__main__":
     parser.add_argument("--samples", type=int, default=10)
     parser.add_argument("--memory", action="store_true",
                         help="Also sample server RSS every 250 ms and after the edit loop")
+    parser.add_argument("--vary", action="store_true",
+                        help="Alternate two positions and workspace prefixes between requests")
     args = parser.parse_args()
     if args.samples < 1:
         parser.error("--samples must be positive")
     for binary in args.servers:
         with tempfile.TemporaryDirectory() as directory:
-            run(args.root.resolve(), binary.resolve(), args.samples, directory, args.memory)
+            run(args.root.resolve(), binary.resolve(), args.samples, directory, args.memory, args.vary)

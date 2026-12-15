@@ -119,3 +119,74 @@ consecutively under heavy system load.
 Sampled memory fell by 86–89% and was comparable to VPLS for this workload. Repeated
 workspace searches became slower as they now scan packed names without keeping normalized
 copies. The results do not measure long sessions with many active modules or documents.
+
+## Indexing and interactive latency after compact outlines
+
+The baseline for this comparison is VLS `7e090f6`. Use the same production build flags,
+V checkout, compiler and VPLS compatibility change as above. Run both workloads.
+
+```sh
+python3 -B benchmarks/v_repo_latency.py --memory /path/to/v /tmp/vpls /tmp/vls /tmp/prior
+python3 -B benchmarks/v_repo_latency.py --memory --vary /path/to/v /tmp/vls /tmp/vpls
+```
+
+The standard workload repeats identical requests. The second workload alternates the
+cursor after `read_` and `read_f` in the same call and searches for `new_scanner` and
+`new_scanne`. It checks the same results. Document symbols and the edit loop are unchanged.
+The first workspace query for discovery already primes the workspace search.
+
+Large cold scans overlap reads with three outline parsers by default. Setting
+`VLS_INDEX_WORKERS` explicitly retains the configured path. A targeted definition
+lookup can keep closed files in outline form. Bare completion uses the typed prefix
+and guarded declaration names to avoid invoking V for unrelated declarations.
+
+VLS can reuse one successful position response for 100 ms on consecutive identical
+requests. Buffer and index revisions, intervening requests and newly available import
+results invalidate reuse. Unreported on-disk changes can take that extra interval
+to appear. Workspace search refreshes the index before consulting the previous result.
+It can rerank a longer query from a complete prefix containing at least three normalized
+bytes. A truncated prefix always requires a new scan for a different query.
+
+Times are milliseconds unless marked. Each cell gives two fresh processes under heavy
+concurrent load, with VLS and VPLS run in opposite orders. In the first alternating run
+the prior VLS measurement was taken separately. All reported processes passed 65/65
+checks. These cover five methods and the edit scenario. They do not establish a ranking
+across every LSP method or guarantee parity on other projects.
+
+### Identical requests
+
+| Measurement | Previous VLS | VLS | VPLS |
+| --- | ---: | ---: | ---: |
+| Workspace target (s) | 13.087 / 19.368 | 6.123 / 9.739 | 0.625 / 0.950 |
+| First hover | 191.332 / 426.340 | 52.855 / 158.160 | 28.389 / 29.906 |
+| Warm hover | 4.006 / 5.419 | 0.064 / 0.052 | 0.043 / 0.048 |
+| First definition | 2.729 / 5.258 | 2.517 / 2.674 | 1.409 / 1.688 |
+| Warm definition | 2.177 / 2.334 | 0.039 / 0.107 | 0.380 / 0.215 |
+| First completion | 1405.236 / 1697.065 | 21.100 / 72.500 | 16.570 / 2.209 |
+| Warm completion | 3.065 / 2.947 | 0.153 / 0.198 | 0.379 / 0.186 |
+| First document symbols | 0.288 / 0.289 | 0.267 / 0.419 | 1.446 / 1.729 |
+| Warm document symbols | 0.093 / 0.061 | 0.075 / 0.096 | 0.311 / 0.186 |
+| First workspace symbols | 27.492 / 88.669 | 45.439 / 25.864 | 36.479 / 7.365 |
+| Warm workspace symbols | 91.118 / 115.880 | 0.240 / 0.233 | 12.421 / 5.585 |
+| Edit + hover | 3.626 / 5.948 | 7.594 / 6.244 | 0.561 / 0.482 |
+| Sampled peak RSS (MiB) | 72.6 / 73.9 | 74.2 / 73.7 | 68.5 / 70.6 |
+
+### Alternating positions and prefixes
+
+| Measurement | Previous VLS | VLS | VPLS |
+| --- | ---: | ---: | ---: |
+| Workspace target (s) | 18.575 / 13.225 | 7.506 / 6.292 | 0.668 / 0.895 |
+| Warm hover | 3.731 / 2.369 | 2.877 / 2.694 | 0.151 / 0.035 |
+| Warm definition | 5.053 / 1.984 | 1.888 / 2.141 | 0.178 / 0.202 |
+| Warm completion | 1732.302 / 779.054 | 9.733 / 2.728 | 0.322 / 0.324 |
+| Warm document symbols | 0.104 / 0.085 | 0.085 / 0.084 | 0.447 / 0.341 |
+| Warm workspace symbols | 108.661 / 24.970 | 0.669 / 0.568 | 6.681 / 10.353 |
+| Edit + hover | 8.069 / 5.645 | 4.480 / 16.894 | 0.566 / 1.453 |
+| Sampled peak RSS (MiB) | 72.7 / 74.4 | 73.3 / 74.0 | 82.5 / 83.1 |
+
+The workspace target appeared in about half the previous time. VLS answered repeated
+definitions and document symbols faster than VPLS in both standard runs. It also led
+on repeated and refined workspace searches. VPLS still found the workspace target
+about ten times sooner. First workspace searches and position changes remain expensive.
+Edit-to-hover times regressed in both standard runs and varied in the alternating runs.
+These timings include scheduling delays and do not isolate the cause of that regression.

@@ -40,6 +40,7 @@ const module_completions_cache_max_entries = 512
 const definition_cache_max_entries = 512
 
 struct IndexedCompletionResult {
+	conditional_labels []GuardedCompletion
 	imports_pending bool
 	items           []Detail
 	use_compiler    bool
@@ -58,6 +59,7 @@ struct IndexedMethodSymbolResult {
 }
 
 struct IndexedModuleCompletionResult {
+	conditional_labels []GuardedCompletion
 	items        []Detail
 	use_compiler bool
 }
@@ -85,6 +87,7 @@ fn (item IndexedCompletion) to_detail() Detail {
 }
 
 struct ParsedModuleCompletionIndex {
+	conditional_labels []GuardedCompletion
 	items                  []IndexedCompletion
 	has_conditional        bool
 	has_conditional_public bool
@@ -1750,8 +1753,15 @@ fn (mut app App) operation_at_pos_native(method Method, request Request) Respons
 	if method == .completion {
 		prefix := app.word_prefix_at_cursor(path, params.position)
 		indexed := app.indexed_completions(path, params.position, prefix.to_lower())
+		line_key := '${line_nr}:${byte_col}'
 		items := if indexed.use_compiler {
-			merge_completion_items(indexed.items, app.compiler_completion(path, '${line_nr}:${byte_col}'))
+			if cached := app.cached_compiler_completion(path, line_key) {
+				merge_completion_items(indexed.items, cached)
+			} else if app.received_initialize && !indexed.needs_compiler_for_prefix(prefix.to_lower(), app.default_host_build(path)) {
+				indexed.items
+			} else {
+				merge_completion_items(indexed.items, app.compiler_completion(path, line_key))
+			}
 		} else {
 			indexed.items
 		}
@@ -2119,6 +2129,7 @@ fn (mut app App) indexed_completions(uri string, position Position, queries ...s
 	}
 	return IndexedCompletionResult{
 		items:           details
+		conditional_labels: module_result.conditional_labels
 		use_compiler:    module_result.use_compiler
 		imports_pending: imports_pending
 	}
@@ -4623,6 +4634,23 @@ mut:
 }
 
 fn source_line_import_code(line string, mut state ImportScanState) string {
+	// Ordinary lines need no masking. Keep the preceding delimiter for lifetime
+	// recognition on the next line, including across blank lines.
+	if state.quote == 0 && state.block_comment_depth == 0 && state.interpolations.len == 0 {
+		mut plain := true
+		mut trailer := -1
+		for c in line {
+			if c == `/` || c == 39 || c == 34 || c == 96 {
+				plain = false
+				break
+			}
+			if !c.is_space() { trailer = int(c) }
+		}
+		if plain {
+			if trailer >= 0 { state.prev_trailer = trailer }
+			return line
+		}
+	}
 	mut code := []u8{cap: line.len}
 	mut col := 0
 	for col < line.len {
@@ -4988,9 +5016,7 @@ fn conditional_lines_from_masked(lines []string) []CompileTimeCondition {
 	mut pending_conditional_attribute := false
 	mut attribute_depth := 0
 	mut attribute_content := []u8{}
-	mut scan_state := ImportScanState{}
-	for line_idx, raw_line in lines {
-		line := source_line_import_code(raw_line, mut scan_state)
+	for line_idx, line in lines {
 		result[line_idx] = if conditional_depths.len > 0 {
 			.block
 		} else if pending_conditional_attribute {
@@ -5074,6 +5100,8 @@ fn parse_module_member_completions_from_lines(lines []string, conditional_lines 
 	mut items := []IndexedCompletion{}
 	mut has_conditional := false
 	mut has_conditional_public := false
+	mut conditional_labels := []GuardedCompletion{}
+	mut disabled_depth := 0
 	mut in_const_block := false
 	mut const_block_public := false
 	mut const_expression_depth := 0
@@ -5084,8 +5112,24 @@ fn parse_module_member_completions_from_lines(lines []string, conditional_lines 
 		if trimmed == '' || trimmed.starts_with('//') {
 			continue
 		}
+		if disabled_depth > 0 {
+			for c in trimmed {
+				if c == `{` { disabled_depth++ }
+				if c == `}` {
+					disabled_depth--
+					if disabled_depth == 0 { break }
+				}
+			}
+		} else if conditional_lines[line_idx] == .block && disabled_host_branch(trimmed) {
+			disabled_depth = 1
+		}
 		if conditional_lines[line_idx] != .none {
 			if module_completion_declaration(trimmed, public_only) {
+				// A group or an incomplete header can introduce unknown names.
+				// An empty label conservatively requires compiler assistance.
+				header := trimmed.trim_string_left('pub ').all_after(' ').trim_space()
+				label := first_word(header).all_before('(').all_before('[').all_before('=')
+				conditional_labels << GuardedCompletion{label, disabled_depth > 0}
 				has_conditional = true
 				if trimmed.starts_with('pub ') {
 					has_conditional_public = true
@@ -5243,6 +5287,7 @@ fn parse_module_member_completions_from_lines(lines []string, conditional_lines 
 		}
 	}
 	return ParsedModuleCompletionIndex{
+		conditional_labels: conditional_labels
 		items:                  items
 		has_conditional:        has_conditional
 		has_conditional_public: has_conditional_public
@@ -5774,7 +5819,19 @@ fn (mut app App) handle_workspace_symbol(request Request) Response {
 	// queries reuse the index instead of re-reading and re-parsing the workspace.
 	app.ensure_indexed_for_request(app.index_query_dirs())
 	app.ensure_loose_file_dirs_shallow_indexed()
+	// Refresh first so completed walks and edits invalidate even cached misses.
+	if cached := app.last_workspace_matches {
+		if cached.generation == app.index_generation {
+			if matches := cached.refine(query) {
+				app.end_progress(token, '')
+				return Response{id: request.id, result: matches}
+			}
+		}
+	}
 	results := app.query_workspace_symbols(query)
+	if query.len <= 1024 {
+		app.last_workspace_matches = WorkspaceMatches{query, app.index_generation, results}
+	}
 	app.end_progress(token, '')
 	return Response{
 		id:     request.id
@@ -9870,14 +9927,15 @@ fn (mut app App) collect_module_completions(current_file_uri string, working_dir
 		}
 		app.reindex_uri(open_uri)
 	}
-	app.ensure_dir_shallow_indexed(working_dir)
 	active_names := app.active_indexed_source_file_names(working_dir, active_test_name)
+	app.ensure_dir_shallow_indexed(working_dir, ShallowIndexFilter{active_files: active_names})
 	if cached := app.module_completions_cache[cache_key] {
 		if cached.generation == app.index_generation {
 			return cached.result
 		}
 	}
 	mut items := []Detail{}
+	mut conditional_labels := []GuardedCompletion{}
 	mut has_conditional := false
 	for indexed_uri in app.indexed_uris_in_dir(working_dir) {
 		entry := app.symbol_index[indexed_uri] or { continue }
@@ -9886,12 +9944,18 @@ fn (mut app App) collect_module_completions(current_file_uri string, working_dir
 		}
 		if entry.has_conditional_module_completions {
 			has_conditional = true
+			if entry.conditional_labels.len == 0 {
+				conditional_labels << GuardedCompletion{}
+			} else {
+				conditional_labels << entry.conditional_labels
+			}
 		}
 		for item in entry.module_completions {
 			items << item.to_detail()
 		}
 	}
 	result := IndexedModuleCompletionResult{
+		conditional_labels: conditional_labels
 		items:        items
 		use_compiler: has_conditional
 	}

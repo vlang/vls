@@ -194,6 +194,7 @@ mut:
 	builtin_calls_cache                 map[string]map[string]Detail      // V's builtin functions as completion items, per vlib/builtin folder
 	index_generation                    u64 // bumps when any indexed file changes
 	last_compiler_completion            ?CompilerCompletion
+	last_workspace_matches              ?WorkspaceMatches
 	module_completions_cache            map[string]ModuleCompletionsCache // merged per-directory module completions
 	definition_cache                    map[string]DefinitionCache        // symbol -> declarations, per scope
 	format_cache                        map[string]FormatCacheEntry       // formatter answer by source and compiler
@@ -1135,6 +1136,7 @@ fn parse_content_length_header(s string) !int {
 
 // handle_requests is the main request handler loop for both stdio and TCP modes.
 fn (mut app App) handle_requests[T](mut reader T) {
+	mut previous := ?PositionReply(none)
 	// The messages are read on a thread of their own, so that the ones that
 	// already arrived can be told apart: see next_incoming_index.
 	incoming := chan IncomingMessage{cap: incoming_message_queue}
@@ -1349,11 +1351,19 @@ fn (mut app App) handle_requests[T](mut reader T) {
 				continue
 			}
 		}
+		if prior := previous {
+			if answer := prior.reuse(app, method, lsp_request) {
+				app.write_response_or_cancelled(lsp_request.id, answer)
+				continue
+			}
+			previous = none
+		}
 		match method {
 			.completion {
 				// Phase 0 baseline: opt-in per-request timing.
 				started_ms := time.now().unix_milli()
 				resp := app.operation_at_pos(method, lsp_request)
+				previous = app.position_reply(method, lsp_request, resp)
 				if os.getenv('VLS_PERF_LOG') != '' {
 					elapsed_ms := time.now().unix_milli() - started_ms
 					app.send_log_message('request method=${method.str()} elapsed_ms=${elapsed_ms}',
@@ -1364,6 +1374,7 @@ fn (mut app App) handle_requests[T](mut reader T) {
 			.signature_help, .definition, .hover, .declaration {
 				phased := app.operation_at_pos_indexed(method, lsp_request)
 				if phased.done {
+					previous = app.position_reply(method, lsp_request, phased.resp)
 					app.write_response_or_cancelled(lsp_request.id, phased.resp)
 				} else if app.should_dispatch_async_line_info() {
 					// A completed line-info request taught the session what this
