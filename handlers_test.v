@@ -6691,7 +6691,7 @@ fn source_declaration_is_compile_time_conditional(content string, declaration_li
 }
 
 fn parse_module_fn_completions(content string) []Detail {
-	return parse_module_member_completions(content, false).items.filter(it.kind == 3)
+	return parse_module_member_completions(content, false).items.filter(it.kind == 3).map(it.to_detail())
 }
 
 fn test_parse_module_fn_completions_basic() {
