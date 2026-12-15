@@ -28,6 +28,19 @@ struct IndexEntry {
 	has_conditional_module_completions bool
 	has_conditional_public_completions bool
 	conditional_lines                  []CompileTimeCondition // declarations guarded by $if/$else or @[if]
+	// member_mutability records which struct fields are declared under a `mut:`
+	// / `pub mut:` section, keyed by "Type.field". It also includes the fields of
+	// anonymous inline struct/union bodies under their module-qualified synthetic
+	// type ("@anon:<module>:<line>:<col>.field"), so a cross-file USE resolves an
+	// anon body's members through the same index. It is in-memory only (never
+	// serialized) and lets the semantics resolver apply the mutable modifier to a
+	// field access without re-scanning the declaring source on each request.
+	member_mutability map[string]bool
+	// anon_field_types maps "Owner.field" -> the module-qualified synthetic type
+	// of an anonymous inline `struct { ... }`/`union { ... }` body, so a USE in
+	// another file can type `owner.field` back to the body and resolve its
+	// members cross-file. In-memory only (never serialized).
+	anon_field_types map[string]string
 }
 
 fn (entry IndexEntry) condition_at(line int) CompileTimeCondition {
@@ -63,6 +76,19 @@ fn build_index_entry(content string, enc PositionEncoding, fingerprint int) Inde
 			}
 		}
 	}
+	mut member_mutability := build_member_mutability(lines, doc_syms)
+	// Anonymous inline struct/union body members are not top-level struct
+	// fields, so the doc-symbol scan above misses them. Build the facts view once
+	// (the single per-file parse — 3b) and fold its anon `member_mut` / `field_type`
+	// (qualified synthetic names + their mut status) into the same map, so a
+	// cross-file USE of an anon member resolves exactly like a named struct
+	// field's.
+	lexed, _ := lex_v_source(content)
+	facts := build_file_facts(lines, lexed)
+	anon := facts_anon_index(facts)
+	for k, v in anon.member_mut {
+		member_mutability[k] = v
+	}
 	return IndexEntry{
 		fingerprint:                        fingerprint
 		module_name:                        indexed_module_name(content)
@@ -73,7 +99,89 @@ fn build_index_entry(content string, enc PositionEncoding, fingerprint int) Inde
 		has_conditional_module_completions: module_completion_index.has_conditional
 		has_conditional_public_completions: public_module_completion_index.has_conditional
 		conditional_lines:                  conditional_lines
+		member_mutability:                  member_mutability
+		anon_field_types:                   anon.field_type
 	}
+}
+
+// build_member_mutability reports which struct fields are declared under a `mut:`
+// / `pub mut:` section, keyed by "Type.field", by scanning each struct symbol's
+// fields and the access-label sections preceding them (the same scan
+// struct_field_is_public uses). The last access label before a field decides.
+fn build_member_mutability(lines []string, doc_syms []DocumentSymbol) map[string]bool {
+	mut out := map[string]bool{}
+	for sym in doc_syms {
+		if sym.kind != sym_kind_struct && sym.kind != sym_kind_interface {
+			continue
+		}
+		struct_name := normalize_receiver_type(sym.name)
+		if struct_name == '' {
+			continue
+		}
+		for field in sym.children {
+			if field.kind != sym_kind_field {
+				continue
+			}
+			mut is_mutable := false
+			for line_idx in sym.range.start.line + 1 .. field.range.start.line + 1 {
+				if line_idx < 0 || line_idx >= lines.len {
+					continue
+				}
+				label := lines[line_idx].trim_space()
+				if label == 'mut:' || label == 'pub mut:' {
+					is_mutable = true
+				} else if label == 'pub:' || label == 'private:' || label == '__global:' {
+					is_mutable = false
+				}
+			}
+			out['${struct_name}.${field.name}'] = is_mutable
+		}
+	}
+	return out
+}
+
+// AnonIndexData carries the cross-file view of anonymous inline struct/union
+// bodies: the mutability of each body's inner members and the mapping from an
+// anon-typed struct field ("Owner.field") to the body's synthetic type name. It
+// is derived from the same facts builder the per-file resolver runs, so the
+// synthetic name, member set and mut status agree exactly with what a same-file
+// USE reads; a USING file therefore resolves those members through the index
+// with the same key. Stored in memory on the IndexEntry, never serialized.
+struct AnonIndexData {
+mut:
+	member_mut map[string]bool   // "<@anon:module:line:col>.<field>" -> mutable
+	field_type map[string]string // "Owner.field" -> "<@anon:module:line:col>"
+}
+
+// facts_anon_index folds the anonymous inline struct/union bodies already parsed
+// into `facts` into the cross-file index view. It reads the same facts builder
+// the resolver runs for a file's own declarations, so the synthetic name, member
+// set and mut status are exactly what a same-file USE would see. It runs at
+// index-build time only, never on the resolve/request path.
+fn facts_anon_index(facts FileFacts) AnonIndexData {
+	mut data := AnonIndexData{
+		member_mut: map[string]bool{}
+		field_type: map[string]string{}
+	}
+	for ty in facts.types {
+		if !ty.name.starts_with('@anon:') {
+			continue
+		}
+		for m in ty.members {
+			data.member_mut['${ty.name}.${m.name}'] = m.mutable
+		}
+	}
+	for ty in facts.types {
+		if ty.name.starts_with('@anon:') {
+			continue
+		}
+		for mb in ty.members {
+			if mb.typ.starts_with('@anon:') {
+				data.field_type['${ty.name}.${mb.name}'] = mb.typ
+			}
+		}
+	}
+	return data
 }
 
 // A file without a module declaration belongs to main.
@@ -186,22 +294,14 @@ struct OccEntry {
 	occ         map[string][]TokenOccurrence
 }
 
-struct OccurrenceInterpolationState {
-	quote u8
-mut:
-	brace_depth int
-}
-
-struct OccurrenceScanState {
-mut:
-	block_comment_depth int
-	quote               u8
-	raw_string          bool
-	interpolations      []OccurrenceInterpolationState
-	prev_trailer        int
-}
-
+// add_identifier_occurrence records one identifier occurrence spanned by the
+// byte range [start, end) on `line_text`, positioned in `enc` units. Number-
+// leading spans are ignored, mirroring the scanner this lexer token filter
+// replaces.
 fn add_identifier_occurrence(line_text string, line_idx int, start int, end int, enc PositionEncoding, mut occ map[string][]TokenOccurrence) {
+	if start >= end {
+		return
+	}
 	if line_text[start] >= `0` && line_text[start] <= `9` {
 		return
 	}
@@ -213,154 +313,59 @@ fn add_identifier_occurrence(line_text string, line_idx int, start int, end int,
 	}
 }
 
-// scan_literal_identifier_occurrences skips string and rune literal text while
-// indexing V string interpolation expressions. It preserves an unterminated
-// quote across source lines and returns the byte after the closing quote or the
-// end of the line.
-fn scan_literal_identifier_occurrences(line_text string, line_idx int, start int, enc PositionEncoding, mut state OccurrenceScanState, mut occ map[string][]TokenOccurrence) int {
-	mut col := start
-	if state.quote == 0 {
-		state.quote = line_text[start]
-		col++
+// add_attribute_occurrences indexes the identifier-like runs within one
+// `LexKind.attribute` token. The lexer folds a qualified attribute name
+// (`@[module.attr]`) into a single token, whereas the scanner it replaces
+// recorded each part (`module`, `attr`) as its own occurrence; the run-walk
+// also skips the `@[`/`]` delimiters, which carry no identifier.
+fn add_attribute_occurrences(line_text string, line_idx int, start int, end int, enc PositionEncoding, mut occ map[string][]TokenOccurrence) {
+	mut i := start
+	for i < end {
+		if is_ident_char(line_text[i]) {
+			run_start := i
+			for i < end && is_ident_char(line_text[i]) {
+				i++
+			}
+			add_identifier_occurrence(line_text, line_idx, run_start, i, enc, mut occ)
+		} else {
+			i++
+		}
 	}
-	quote := state.quote
-	for col < line_text.len {
-		if line_text[col] == `\\` && !state.raw_string {
-			col += 2
-			continue
-		}
-		if line_text[col] == quote {
-			state.quote = 0
-			state.raw_string = false
-			return col + 1
-		}
-		if !state.raw_string && line_text[col] == `$` && col + 1 < line_text.len
-			&& line_text[col + 1] == `{` {
-			state.quote = 0
-			state.interpolations << OccurrenceInterpolationState{
-				quote: quote
-			}
-			return scan_code_identifier_occurrences(line_text, line_idx, col + 2, enc, mut state, mut occ)
-		}
-		col++
-	}
-	return col
-}
-
-// scan_code_identifier_occurrences indexes code between `start` and the end of
-// the line. Braced interpolation state is retained across lines, including its
-// nested brace depth, and the suspended literal resumes after the matching `}`.
-fn scan_code_identifier_occurrences(line_text string, line_idx int, start int, enc PositionEncoding, mut state OccurrenceScanState, mut occ map[string][]TokenOccurrence) int {
-	mut col := start
-	for col < line_text.len {
-		if state.quote != 0 {
-			col = scan_literal_identifier_occurrences(line_text, line_idx, col, enc, mut state, mut occ)
-			continue
-		}
-		c := line_text[col]
-		if state.block_comment_depth > 0 {
-			if col + 1 < line_text.len && c == `/` && line_text[col + 1] == `*` {
-				state.block_comment_depth++
-				col += 2
-				continue
-			}
-			if col + 1 < line_text.len && c == `*` && line_text[col + 1] == `/` {
-				state.block_comment_depth--
-				col += 2
-				continue
-			}
-			col++
-			continue
-		}
-		if col + 1 < line_text.len && c == `/` && line_text[col + 1] == `/` {
-			return line_text.len
-		}
-		if col + 1 < line_text.len && c == `/` && line_text[col + 1] == `*` {
-			state.block_comment_depth = 1
-			col += 2
-			continue
-		}
-		if c in [`r`, `c`] && col + 1 < line_text.len
-			&& (line_text[col + 1] == `"` || line_text[col + 1] == `'`) {
-			state.raw_string = c == `r`
-			col = scan_literal_identifier_occurrences(line_text, line_idx, col + 1, enc, mut state, mut occ)
-			continue
-		}
-		// A lifetime name is an identifier occurrence: rename and references
-		// must see it, while the marker itself is not a string quote. Only the
-		// current line is scanned, so a `'` opening a continuation line falls
-		// back to the previous line's trailing delimiter (`[` or `,` of a
-		// multiline generic list) instead of looking like a string opener.
-		if c == `'` {
-			mut prev_nonspace := previous_nonspace_byte(line_text, col)
-			if prev_nonspace == 0 {
-				prev_nonspace = state.prev_trailer
-			}
-			_, life_end := lifetime_at(line_text, col, prev_nonspace)
-			if life_end > col {
-				add_identifier_occurrence(line_text, line_idx, col + 1, life_end, enc, mut occ)
-				col = life_end
-				continue
-			}
-		}
-		if c == `"` || c == `'` || c == 96 {
-			col =
-				scan_literal_identifier_occurrences(line_text, line_idx, col, enc, mut state, mut occ)
-			continue
-		}
-		if c == `{` {
-			if state.interpolations.len > 0 {
-				last := state.interpolations.len - 1
-				state.interpolations[last].brace_depth++
-			}
-			col++
-			continue
-		}
-		if c == `}` && state.interpolations.len > 0 {
-			last := state.interpolations.len - 1
-			if state.interpolations[last].brace_depth == 0 {
-				interpolation := state.interpolations.pop()
-				state.quote = interpolation.quote
-			} else {
-				state.interpolations[last].brace_depth--
-			}
-			col++
-			continue
-		}
-		if is_ident_char(c) {
-			ident_start := col
-			col++
-			for col < line_text.len && is_ident_char(line_text[col]) {
-				col++
-			}
-			add_identifier_occurrence(line_text, line_idx, ident_start, col, enc, mut occ)
-			continue
-		}
-		col++
-	}
-	return col
 }
 
 // extract_identifier_occurrences returns every identifier occurrence in `content`
-// grouped by name, positioned in `enc` units. Comments and string literal text
-// are skipped across source lines, interpolation expressions are scanned, and
-// number literals are ignored. This is the reference-index tokenizer:
-// references/rename read candidates from here instead of re-walking and
-// re-tokenizing files per request (P1-05).
+// grouped by name, positioned in `enc` units, derived from `lex_v_source`'s
+// token stream instead of a hand-rolled scanner. Identifiers and keywords keep
+// their full span; lifetime and macro tokens drop their `'`/`$`/`@` sigil;
+// attribute names are indexed per identifier-like part. Comment and string
+// literal text (including runes) and number literals produce no occurrences.
+// This is the reference-index tokenizer: references/rename read candidates from
+// here instead of re-walking and re-tokenizing files per request (P1-05).
 fn extract_identifier_occurrences(content string, enc PositionEncoding) map[string][]TokenOccurrence {
+	lines := content.split_into_lines()
 	mut occ := map[string][]TokenOccurrence{}
-	mut state := OccurrenceScanState{}
-	for line_idx, line_text in content.split_into_lines() {
-		scan_code_identifier_occurrences(line_text, line_idx, 0, enc, mut state, mut occ)
-		trailer := line_trailer_byte(line_text)
-		if trailer >= 0 {
-			state.prev_trailer = trailer
+	tokens, _ := lex_v_source(content)
+	for t in tokens {
+		line_text := lines[t.line]
+		tstart := t.start
+		tend := t.start + t.len
+		match t.kind {
+			.identifier, .keyword {
+				add_identifier_occurrence(line_text, t.line, tstart, tend, enc, mut occ)
+			}
+			.lifetime, .macro {
+				// Drop the `'` (lifetime) or `$`/`@` (macro) sigil.
+				add_identifier_occurrence(line_text, t.line, tstart + 1, tend, enc, mut occ)
+			}
+			.attribute {
+				add_attribute_occurrences(line_text, t.line, tstart, tend, enc, mut occ)
+			}
+			else {}
 		}
 	}
 	return occ
 }
 
-// occurrences_for returns the identifier occurrences of `uri`, building and
 // index_max_occ_entries caps the per-URI occurrence caches. Files nobody has
 // open are evicted past the cap and rebuilt on demand, so a references sweep
 // over a large workspace cannot pin its token maps in RAM for the session.
@@ -1367,7 +1372,7 @@ fn (mut scheduler IndexRefreshScheduler) stop_and_wait() {
 	done := scheduler.worker_done
 	scheduler.mutex.unlock()
 	if started {
-		_ := <-done or {}
+		_ = <-done
 	}
 }
 
@@ -1684,7 +1689,7 @@ fn (mut app App) merge_index_refresh(mut result IndexRefreshResult) {
 // so the session releases them after their file reads finish.
 fn (mut app App) stop_index_refresh() {
 	if scan := app.completion_imports_scan {
-		_ := <-scan.result or {}
+		_ = <-scan.result
 		app.completion_imports_scan = none
 	}
 	if mut scheduler := app.index_refresh {

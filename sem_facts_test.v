@@ -1,0 +1,709 @@
+module main
+
+import os
+
+fn facts_tokens(content string) ([]string, []LexToken) {
+	lines := content.split_into_lines()
+	tokens, _ := lex_v_source(content)
+	return lines, tokens
+}
+
+fn test_build_file_facts_module_and_imports() {
+	content := 'module mymod\n\nimport os\nimport net.http as nh\nimport time { now, utc }\n'
+	lines, tokens := facts_tokens(content)
+	facts := build_file_facts(lines, tokens)
+	assert facts.module_name == 'mymod'
+	assert 'os' in facts.imports
+	assert facts.imports['os'].module_path == 'os'
+	assert 'nh' in facts.imports
+	assert facts.imports['nh'].module_path == 'net.http'
+	assert 'time' in facts.imports
+	assert facts.imports['time'].module_path == 'time'
+	assert 'now' in facts.imports['time'].names
+	assert 'utc' in facts.imports['time'].names
+}
+
+fn test_build_file_facts_scopes_and_shadowing() {
+	content := 'fn main() {\n\tx := 1\n\tif true {\n\t\tx := 2\n\t\ty := x\n\t}\n\tz := x\n}\n'
+	lines, tokens := facts_tokens(content)
+	facts := build_file_facts(lines, tokens)
+	outer := facts.binding_at('x', 1, 1) or {
+		assert false, 'outer x missing'
+		return
+	}
+	assert outer.decl_line == 1
+	assert outer.kind == .local
+	inner := facts.binding_at('x', 3, 2) or {
+		assert false, 'inner x missing'
+		return
+	}
+	assert inner.decl_line == 3
+	assert inner.decl_line != outer.decl_line
+	inner_y := facts.binding_at('y', 4, 2) or {
+		assert false, 'inner y missing'
+		return
+	}
+	assert inner_y.decl_line == 4
+	if _ := facts.binding_at('y', 6, 1) {
+		assert false, 'y should not be visible after block'
+	}
+	after := facts.binding_at('x', 6, 7) or {
+		assert false, 'outer x not visible after block'
+		return
+	}
+	assert after.decl_line == 1
+}
+
+// A block that opens and closes on one line hosts both an outer and an inner
+// binding at different columns on that line. scope_at must pick the scope by
+// column: the `x` used in the `if` condition (before the inner `{`) is the
+// outer one, while the `x` body use (after the inner `{`) is the inner one.
+fn test_build_file_facts_column_aware_same_line_shadowing() {
+	content := 'fn main() {\n\tx := 0; if x > 3 { x := 5 }; use(x)\n}\n'
+	lines, tokens := facts_tokens(content)
+	facts := build_file_facts(lines, tokens)
+	// line 1: "\tx := 0; if x > 3 { x := 5 }; use(x)"
+	// outer `x := 0` at col 1; `if` at col 9; condition `x` at col 12; inner `{`
+	// at col 18; inner `x := 5` at col 20; closing `}` at col 27; `x` in `use(x)`
+	// at col 34.
+	cond := facts.binding_at('x', 1, 12) or {
+		assert false, 'condition x missing'
+		return
+	}
+	assert cond.decl_col == 1, 'condition x is the outer binding'
+	inner := facts.binding_at('x', 1, 20) or {
+		assert false, 'inner block x missing'
+		return
+	}
+	assert inner.decl_col == 20, 'body x is the inner binding'
+	// After the closing `}` (col >= 27) the outer `x` is visible again.
+	after := facts.binding_at('x', 1, 34) or {
+		assert false, 'x after block missing'
+		return
+	}
+	assert after.decl_col == 1, 'x after block reverts to the outer binding'
+}
+
+fn test_build_file_facts_fn_params_and_receiver() {
+	content := 'struct App {\n\tx int\n}\n\nfn (mut app App) run(mut value int, name string) int {\n\treturn value\n}\n'
+	lines, tokens := facts_tokens(content)
+	facts := build_file_facts(lines, tokens)
+	assert facts.functions.len >= 1
+	mut found := false
+	for f in facts.functions {
+		if f.name == 'run' {
+			found = true
+			assert f.receiver_type == 'App'
+			assert f.params.any(it.name == 'value' && it.mutable)
+			assert f.params.any(it.name == 'name' && !it.mutable)
+		}
+	}
+	assert found, 'run function not found'
+	rec := facts.binding_at('app', 5, 1) or {
+		assert false, 'receiver not visible in body'
+		return
+	}
+	assert rec.kind == .receiver
+	assert rec.mutable
+	param := facts.binding_at('value', 5, 8) or {
+		assert false, 'param not visible in body'
+		return
+	}
+	assert param.kind == .parameter
+	assert param.mutable
+}
+
+// An inline struct used as a function-signature PARAMETER type carries a body
+// `{` that is not the function body. FunctionFacts.end_line must come from the
+// real function body `{` (and its `}`), not from the inline struct's `{`.
+fn test_build_file_facts_inline_struct_param_fn_end_line() {
+	content := 'fn main() {\n\tuse(p)\n}\n\nfn handle(p struct {\n\tx int\n\ty string\n}) bool {\n\treturn p.x > 0\n}\n'
+	lines, tokens := facts_tokens(content)
+	facts := build_file_facts(lines, tokens)
+	mut h := ?FunctionFacts(none)
+	for f in facts.functions {
+		if f.name == 'handle' { h = f }
+	}
+	mut handle := h or {
+		assert false, 'handle function facts missing'
+		return
+	}
+	// The `fn handle(...) bool {` line is index 4; the real body spans to the
+	// closing `}` on the last line (index 9). end_line must be the body close, not
+	// the inline struct `{` line (index 4's `{` after `struct`).
+	assert handle.start_line == 4, 'handle start is the fn keyword line'
+	assert handle.end_line == 9, 'end_line is the real body close, not the struct {'
+	// The param `p` is a real parameter, visible in the body.
+	p := facts.binding_at('p', 8, 2) or {
+		assert false, 'param p missing in body'
+		return
+	}
+	assert p.kind == .parameter
+}
+
+fn test_build_file_facts_struct_mut_section_scoping() {
+	content := 'struct Foo {\n\ta int\nmut:\n\tb int\npub mut:\n\tc int\n}\n\nfn main() {\n\tmut x := 0\n\tx = 1\n}\n'
+	lines, tokens := facts_tokens(content)
+	facts := build_file_facts(lines, tokens)
+	mut foo := ?TypeFacts(none)
+	for t in facts.types {
+		if t.name == 'Foo' { foo = t }
+	}
+	tf := foo or {
+		assert false, 'Foo type not found'
+		return
+	}
+	mut a_mut := false
+	mut b_mut := false
+	mut c_mut := false
+	for m in tf.members {
+		if m.name == 'a' { a_mut = m.mutable }
+		if m.name == 'b' { b_mut = m.mutable }
+		if m.name == 'c' { c_mut = m.mutable }
+	}
+	assert a_mut == false
+	assert b_mut == true
+	assert c_mut == true
+	bind := facts.binding_at('x', 10, 1) or {
+		assert false, 'local x missing'
+		return
+	}
+	assert bind.mutable == true
+	if _ := facts.binding_at('b', 9, 0) {
+		assert false, 'struct field b leaked as binding'
+	}
+}
+
+// FactBuilder synthesizes bindings the source never declares but the language
+// makes available: `it` for a `.map/.filter/.all/.any/.count` chain, `a`/`b` for
+// `.sort/.sorted`, `err` for `or { }` and for `else { }` after a closed guard,
+// and the `x` of an `if x := ... {` guard. Each is a scope-only entry (never an
+// identifier/index member) marked `synthetic`.
+fn test_build_file_facts_synthesizes_implicit_bindings() {
+	content := 'fn main() {\n\tnums := [3, 1, 2]\n\tnums.sort(a, b) { return a < b }\n\tcount := nums.filter(it > 0).len\n\tread := os.read_file("f") or { eprintln(err)\n\t\t""\n\t}\n\tif v := check() { println(v)\n\t} else { println(err) }\n}\n'
+	lines, tokens := facts_tokens(content)
+	facts := build_file_facts(lines, tokens)
+	// `.sort(a, b) { ... }` binds a/b into the closure block; their uses inside the
+	// body (`return a < b`) resolve to the synthetic local.
+	a := facts.binding_at('a', 2, 26) or {
+		assert false, 'sort closure binding a missing'
+		return
+	}
+	assert a.kind == .local && a.synthetic, 'a is a synthetic local'
+	assert !a.mutable
+	b_ := facts.binding_at('b', 2, 30) or {
+		assert false, 'sort closure binding b missing'
+		return
+	}
+	assert b_.synthetic
+	// `or { ... }` binds `err` into its block.
+	err := facts.binding_at('err', 4, 41) or {
+		assert false, 'or block err missing'
+		return
+	}
+	assert err.kind == .local && err.synthetic, 'err is a synthetic local'
+	// `if v := ... { ... } else { ... }`: the guard binds v, the else binds err.
+	v := facts.binding_at('v', 7, 4) or {
+		assert false, 'guard v binding missing'
+		return
+	}
+	assert v.kind == .local && v.synthetic, 'guard v is a synthetic local'
+	else_err := facts.binding_at('err', 8, 18) or {
+		assert false, 'guard else err missing'
+		return
+	}
+	assert else_err.synthetic, 'guard else err is a synthetic local'
+}
+
+fn test_build_file_facts_enum_members() {
+	content := 'enum Color {\n\tred\n\tgreen\n\tblue\n}\n'
+	lines, tokens := facts_tokens(content)
+	facts := build_file_facts(lines, tokens)
+	mut ce := ?TypeFacts(none)
+	for t in facts.types {
+		if t.name == 'Color' { ce = t }
+	}
+	tf := ce or {
+		assert false, 'Color not found'
+		return
+	}
+	assert tf.kind == .enum_
+	names := tf.members.map(it.name)
+	assert 'red' in names
+	assert 'green' in names
+	assert 'blue' in names
+	for m in tf.members {
+		assert m.kind == .enum_value
+	}
+}
+
+fn test_build_file_facts_global_one_line_and_block() {
+	content := '__global g_counter int\n__global (\n\tg_total int\n\tg_name string\n)\n'
+	lines, tokens := facts_tokens(content)
+	facts := build_file_facts(lines, tokens)
+	assert 'g_counter' in facts.globals
+	assert 'g_total' in facts.globals
+	assert 'g_name' in facts.globals
+}
+
+fn test_build_file_facts_multiline_fn_signature() {
+	content := 'fn long_func(\n\tmut a int,\n\tb string,\n) int {\n\treturn a\n}\n'
+	lines, tokens := facts_tokens(content)
+	facts := build_file_facts(lines, tokens)
+	mut found := false
+	for f in facts.functions {
+		if f.name == 'long_func' {
+			found = true
+			assert f.params.any(it.name == 'a' && it.mutable)
+			assert f.params.any(it.name == 'b' && !it.mutable)
+		}
+	}
+	assert found
+	ab := facts.binding_at('a', 4, 8) or {
+		assert false, 'param a missing in body'
+		return
+	}
+	assert ab.kind == .parameter
+	assert ab.mutable
+}
+
+fn test_declaration_modifier_on_decl_and_use_sites() {
+	// `declaration` is emitted on declaration-site tokens (type name, fn/method
+	// name, receiver, params, struct fields, const/global names, enum members)
+	// but never on reference/use sites or struct-literal field keys.
+	content := 'struct Counter {\n\tcount int\n}\n\nconst limit = 10\n\n' +
+		'fn (mut app Counter) bump(mut n int) int {\n\treturn n + app.count + limit\n}\n\n' +
+		'fn main() {\n\tc := Counter{count: 5}\n\t_ := c.bump(1)\n\t_ := c.count\n}\n'
+	lines := content.split_into_lines()
+	tok := fn [lines] (t []SemToken, ln int, txt string) []SemToken {
+		return t.filter(it.line == ln && lines[it.line][it.start..it.start + it.length] == txt)
+	}
+	// Type name declaration carries `declaration`.
+	type_decl := tok(tokenize_v_source(content), 0, 'Counter')
+	assert type_decl.len == 1 && type_decl[0].mod_bits & sem_mod_declaration != 0, 'type declaration carries declaration'
+	// Struct field declaration carries `declaration`.
+	field_decl := tok(tokenize_v_source(content), 1, 'count')
+	assert field_decl.len == 1 && field_decl[0].mod_bits & sem_mod_declaration != 0, 'field declaration carries declaration'
+	// Const declaration carries `declaration`.
+	const_decl := tok(tokenize_v_source(content), 4, 'limit')
+	assert const_decl.len == 1 && const_decl[0].mod_bits & sem_mod_declaration != 0, 'const declaration carries declaration'
+	// Receiver declaration carries `declaration`.
+	recv_decl := tok(tokenize_v_source(content), 6, 'app')
+	assert recv_decl.len == 1 && recv_decl[0].mod_bits & sem_mod_declaration != 0, 'receiver declaration carries declaration'
+	// Parameter declaration carries `declaration`.
+	param_decl := tok(tokenize_v_source(content), 6, 'n')
+	assert param_decl.len == 1 && param_decl[0].mod_bits & sem_mod_declaration != 0, 'parameter declaration carries declaration'
+	// The struct-literal field key at the use site must NOT carry declaration.
+	field_key := tok(tokenize_v_source(content), 11, 'count')
+	key := field_key.filter(it.type_idx == sem_tok_field)
+	assert key.len == 1 && key[0].mod_bits & sem_mod_declaration == 0, 'struct-literal field key carries no declaration'
+	// A reference/use site of `limit` (line 7 body) must NOT carry declaration.
+	limit_use := tok(tokenize_v_source(content), 7, 'limit')
+	use := limit_use.filter(it.mod_bits & sem_mod_constant != 0)
+	assert use.len == 1 && use[0].mod_bits & sem_mod_declaration == 0, 'const use site carries no declaration'
+}
+
+fn sem_facts_fn_name(facts FileFacts, name string) bool {
+	for f in facts.functions {
+		if f.name == name {
+			return true
+		}
+	}
+	return false
+}
+
+// An anonymous function literal's return type must not carry the `declaration`
+// modifier. The sign of a phantom: the `string` (return type) of
+// `fill := fn [typ] (text string) string {` is recorded as a fake function name
+// and flagged as a declaration site. With the fn guard it is neither a phantom
+// function nor a declaration.
+fn test_classify_anon_fn_return_type_carries_no_declaration() {
+	content := 'fn language_member_items(typ string) string {\n' +
+		'\tfill := fn [typ] (text string) string {\n' +
+		'\t\treturn text\n' +
+		'\t}\n' +
+		'\treturn fill(typ)\n}\n'
+	lines := content.split_into_lines()
+	tokens := tokenize_v_source(content)
+	// The return-type `string` of the anon literal sits on line 1. It must not
+	// carry the declaration modifier.
+	mut ret_strings := []SemToken{}
+	for t in tokens {
+		if t.line == 1 && lines[1][t.start..t.start + t.length] == 'string' {
+			ret_strings << t
+		}
+	}
+	// The first `string` is the enclosing fn's return type (a real declaration
+	// site); the second is the anon literal's return type, which must not be a
+	// declaration. The anon literal's return type appears just before `{`.
+	assert ret_strings.len >= 1
+	for i in 1 .. ret_strings.len {
+		assert ret_strings[i].mod_bits & sem_mod_declaration == 0, 'anon fn return type carries no declaration'
+	}
+}
+
+// A `fn`-typed parameter must not derail the enclosing function signature: the
+// anonymous `fn () bool` inside the parameter list previously started (and
+// reset) the signature, capturing `bool` as a phantom function name and losing
+// the real function. The enclosing function keeps its record and params, and no
+// phantom `bool` function is invented.
+fn test_build_file_facts_fn_typed_param_keeps_enclosing_signature() {
+	content := 'fn run_v_argv_cancelled(args []string, cancelled fn () bool) os.Result {\n' +
+		'\treturn os.Result{}\n}\n'
+	lines, tokens := facts_tokens(content)
+	facts := build_file_facts(lines, tokens)
+	assert sem_facts_fn_name(facts, 'run_v_argv_cancelled'), 'real function keeps its record'
+	assert !sem_facts_fn_name(facts, 'bool'), 'no phantom function named bool'
+	assert !sem_facts_fn_name(facts, 'os.Result'), 'no phantom function named os.Result'
+	mut params := []string{}
+	for f in facts.functions {
+		if f.name == 'run_v_argv_cancelled' {
+			params = f.params.map(it.name)
+		}
+	}
+	assert params.len == 2, 'enclosing fn keeps both params, got ${params}'
+	assert 'args' in params && 'cancelled' in params
+}
+
+// An anonymous function literal in expression position must not derail the
+// enclosing signature nor invent a phantom record for its return type. Before the
+// fix `fill := fn [t,e,k,v] (text string) string {` started a nested signature,
+// capturing `string` as a phantom function name and miscasting text/string as
+// receiver/params.
+fn test_build_file_facts_anon_fn_literal_does_not_create_phantom() {
+	content := 'fn language_member_items(typ string) string {\n' +
+		'\tfill := fn [typ] (text string) string {\n' +
+		'\t\treturn text\n' +
+		'\t}\n' +
+		'\treturn fill(typ)\n}\n'
+	lines, tokens := facts_tokens(content)
+	facts := build_file_facts(lines, tokens)
+	assert sem_facts_fn_name(facts, 'language_member_items'), 'enclosing fn keeps its record'
+	assert !sem_facts_fn_name(facts, 'string'), 'no phantom function named string'
+	assert !sem_facts_fn_name(facts, 'text'), 'no phantom function named text'
+}
+
+// A single-line enum body (space-separated members on the same line) declares
+// every member, not just the first. Multiline enums already worked.
+fn test_build_file_facts_single_line_enum_all_members() {
+	content := 'enum Flags { a b c }\n'
+	lines, tokens := facts_tokens(content)
+	facts := build_file_facts(lines, tokens)
+	mut flags := ?TypeFacts(none)
+	for t in facts.types {
+		if t.name == 'Flags' {
+			flags = t
+		}
+	}
+	tf := flags or {
+		assert false, 'Flags type not found'
+		return
+	}
+	assert tf.kind == .enum_
+	names := tf.members.map(it.name)
+	assert 'a' in names, 'member a declared'
+	assert 'b' in names, 'member b declared'
+	assert 'c' in names, 'member c declared'
+	for m in tf.members {
+		assert m.kind == .enum_value
+	}
+}
+
+// A single-line `mut:` section: `struct S { mut: a int }` records field `a` as a
+// mutable member, exactly as the multiline `mut:` section does.
+fn test_build_file_facts_single_line_mut_section() {
+	content := 'struct S {\n\tmut: a int\n\tb int\n}\n'
+	lines, tokens := facts_tokens(content)
+	facts := build_file_facts(lines, tokens)
+	mut s := ?TypeFacts(none)
+	for t in facts.types {
+		if t.name == 'S' {
+			s = t
+		}
+	}
+	tf := s or {
+		assert false, 'S type not found'
+		return
+	}
+	mut a_mut := false
+	mut found_a := false
+	for m in tf.members {
+		if m.name == 'a' {
+			found_a = true
+			a_mut = m.mutable
+		}
+	}
+	assert found_a, 'field a recorded'
+	assert a_mut, 'mut: field a is mutable'
+
+	// The single-line form (body on one line) behaves identically.
+	content2 := 'struct S { mut: a int b int }\n'
+	lines2, tokens2 := facts_tokens(content2)
+	facts2 := build_file_facts(lines2, tokens2)
+	mut s2 := ?TypeFacts(none)
+	for t in facts2.types {
+		if t.name == 'S' {
+			s2 = t
+		}
+	}
+	tf2 := s2 or {
+		assert false, 'S type not found in single-line form'
+		return
+	}
+	mut a2_mut := false
+	mut found_a2 := false
+	mut found_b2 := false
+	for m in tf2.members {
+		if m.name == 'a' {
+			found_a2 = true
+			a2_mut = m.mutable
+		}
+		if m.name == 'b' {
+			found_b2 = true
+		}
+	}
+	assert found_a2 && a2_mut, 'single-line body field a is a mutable member'
+	assert found_b2, 'single-line body field b is also recorded'
+}
+
+// Bug 5 interim stopgap: unrecognizable signatures (operator overloads, anon fn
+// literals, multi-value returns) must not invent phantom records in the module
+// table — neither a function named by a return type nor a
+// `methods['Vec']['Vec']`-style self-method entry. The common case is already
+// dropped because an operator overload's `fn_name` is never captured
+// (`+`, `==`, ... are punctuation, not identifiers), so the signature guard must
+// not fabricate a method entry for it.
+fn test_build_file_facts_operator_overload_invents_no_phantom_method() {
+	content := 'struct Vec { x int\n y int }\n' +
+		'fn (a Vec) + (other Vec) Vec {\n\treturn a\n}\n' +
+		'fn (a Vec) == (other Vec) bool {\n\treturn false\n}\n'
+	lines, tokens := facts_tokens(content)
+	facts := build_file_facts(lines, tokens)
+	table := build_module_table(&facts)
+	// No phantom function named from a return type (e.g. `bool` for the `==`
+	// overload) is invented.
+	assert !sem_facts_fn_name(facts, 'bool'), 'no phantom function named bool'
+	// No operator overload recorded as a member of Vec (would surface as a
+	// methods['Vec'][...] self-entry; here the receiver type must not equal a
+	// member name).
+	if m := table.methods['Vec'] {
+		for name, _ in m {
+			assert name != 'Vec', 'nod phantom methods[Vec][Vec] entry'
+		}
+	}
+	// The two overloads (fn_name '') must not be recorded as functions at all —
+	// dropped rather than invented.
+	for f in facts.functions {
+		assert f.name != '', 'no receiverless phantom fn record invented for operator overload'
+	}
+}
+
+// Real-source regression: the two files Ferret flagged (interop.v and
+// expression_types.v) carry anon-fn literals and fn-typed params. Tokenizing
+// them must not invent phantom function/method entries in the module table — no
+// function named `bool`/`string` from an anon-fn return type, and no
+// `methods[Vec][Vec]` self-method.
+fn test_real_files_produce_no_phantom_records() {
+	paths := ['interop.v', 'expression_types.v']
+	for path in paths {
+		if !os.exists(path) {
+			continue
+		}
+		content := os.read_file(path) or { continue }
+		lines := content.split_into_lines()
+		tokens, _ := lex_v_source(content)
+		facts := build_file_facts(lines, tokens)
+		table := build_module_table(&facts)
+		// No phantom function invented from a builtin return type.
+		for name, _ in table.functions {
+			assert name !in ['bool', 'string', 'int', 'os.Result', 'Vec'], 'phantom bool/string fn in ${path}'
+		}
+		// No self-method inventoried under a type's own name.
+		for recv, methods in table.methods {
+			for name, _ in methods {
+				assert name != recv, 'phantom ${recv}.${name} in ${path}'
+			}
+		}
+	}
+	// Stage-3 resolve over interop.v: `run_v_argv_cancelled` stays a function (not
+	// demoted to a type), and neither it nor a declared helper ever loses its kind.
+	if os.exists('interop.v') {
+		content := os.read_file('interop.v') or { '' }
+		if content != '' {
+			s := build_stage_local(content)
+			mut r := new_resolver(build_module_table(&s.facts), s.lines)
+			resolved := r.correct(&s.facts, s.local, s.lines)
+			mut found_ravc := false
+			mut ravc_is_function := false
+			for tok in resolved {
+				line := if tok.line < s.lines.len { s.lines[tok.line] } else { '' }
+				word := token_word(tok, line)
+				if word == 'run_v_argv_cancelled' {
+					found_ravc = true
+					if tok.type_idx == sem_tok_function {
+						ravc_is_function = true
+					}
+				}
+			}
+			assert found_ravc, 'run_v_argv_cancelled tokenized in interop.v'
+			assert ravc_is_function, 'run_v_argv_cancelled resolves as a function, not a type'
+		}
+	}
+}
+
+// Bug-1-5 follow-up regression (a80e7d5): a real function whose parameters
+// follow content that leaves the heuristic paren_depth/bracket_depth counters
+// NONZERO must still classify its parameters as `sem_tok_parameter`. Before the
+// fix the depth guard in should_start_fn_sig refused the real `fn` a signature,
+// so `a` in `fn f2(a int)` degraded to `sem_tok_variable`.
+//
+// Both poison cases repro through tokenize_v_source: the first leaves an
+// unbalanced `(` (paren_depth > 0), the second an unbalanced `[`
+// (bracket_depth > 0), yet the following real fn's param must stay a parameter.
+fn test_real_fn_params_survive_stale_paren_and_bracket_depth() {
+	// Poison 1: a real fn after content with an unbalanced `(`.
+	paren := 'fn f1() { x := foo((1)\nfn f2(a int) int { return a }\n'
+	plines := paren.split_into_lines()
+	p_toks := tokenize_v_source(paren).filter(it.line == 1
+		&& plines[1][it.start..it.start + it.length] == 'a')
+	assert p_toks.len >= 1, 'param a tokenized in paren-poison case'
+	for t in p_toks {
+		assert t.type_idx == sem_tok_parameter, 'paren-poison: a must be parameter, got ${t.type_idx}'
+	}
+
+	// Poison 2: a real fn after content with an unbalanced `[`.
+	bracket := 'fn f1() { x := [1 2 3\nfn f2(a int) int { return a }\n'
+	blines := bracket.split_into_lines()
+	b_toks := tokenize_v_source(bracket).filter(it.line == 1
+		&& blines[1][it.start..it.start + it.length] == 'a')
+	assert b_toks.len >= 1, 'param a tokenized in bracket-poison case'
+	for t in b_toks {
+		assert t.type_idx == sem_tok_parameter, 'bracket-poison: a must be parameter, got ${t.type_idx}'
+	}
+}
+
+// Bug-2 behavior must be preserved: anonymous fn literals and fn-typed params
+// must never start (and reset) a real signature, and must not create phantom
+// function records named from their return type. The gate rewrote on top of a
+// statement-boundary test (rather than paren_depth/bracket_depth counters) must
+// still refuse these four cases.
+fn test_anon_fns_still_never_start_a_signature() {
+	// (a) fn-typed parameter inside a param list.
+	facts_a := sem_facts_for('fn run_v_argv_cancelled(args []string, cancelled fn () bool) os.Result {\n\treturn os.Result{}\n}\n')
+	assert sem_facts_fn_name(facts_a, 'run_v_argv_cancelled'), 'enclosing fn keeps its record'
+	assert !sem_facts_fn_name(facts_a, 'bool'), 'no phantom function named bool'
+	assert !sem_facts_fn_name(facts_a, 'os.Result'), 'no phantom function named os.Result'
+
+	// (b) `:=` expression-position anon fn with a generic list.
+	facts_b := sem_facts_for('fn language_member_items(typ string) string {\n\tfill := fn [typ] (text string) string {\n\t\treturn text\n\t}\n\treturn fill(typ)\n}\n')
+	assert sem_facts_fn_name(facts_b, 'language_member_items'), 'enclosing fn keeps its record'
+	assert !sem_facts_fn_name(facts_b, 'string'), 'no phantom function named string'
+	assert !sem_facts_fn_name(facts_b, 'text'), 'no phantom function named text'
+
+	// (c) `:=` expression-position anon fn.
+	facts_c := sem_facts_for('fn h() {\n\tx := fn () int { return 1 }\n}\n')
+	assert !sem_facts_fn_name(facts_c, 'int'), 'no phantom function named int for `x := fn () int`'
+
+	// (d) anon fn passed as an argument inside an open paren group.
+	facts_d := sem_facts_for('fn j() {\n\tarr := [1]\n\t_ := arr.map(fn (v int) int { return v })\n}\n')
+	assert !sem_facts_fn_name(facts_d, 'int'), 'no phantom function named int for arr.map(fn (v int) int)'
+	assert !sem_facts_fn_name(facts_d, 'v'), 'no phantom function named v'
+}
+
+// Helper: build FileFacts for a snippet using the stage of the facts builder used
+// by the corpus. Mirrors facts_tokens/build_file_facts used elsewhere in this file.
+fn sem_facts_for(content string) FileFacts {
+	lines, tokens := facts_tokens(content)
+	return build_file_facts(lines, tokens)
+}
+
+// stok filters tokenize_v_source output to the tokens whose source text is
+// `txt` on line `ln`, mirroring the per-test `tok` closure elsewhere in this
+// file.
+fn stok(content string, ln int, txt string) []SemToken {
+	lines := content.split_into_lines()
+	return tokenize_v_source(content).filter(it.line == ln
+		&& lines[it.line][it.start..it.start + it.length] == txt)
+}
+
+// An anonymous function literal assigned with `:=` binds its own parameter
+// names as parameters (kind `sem_tok_parameter`) carrying the `declaration`
+// modifier, without creating a phantom FunctionFacts record. The first paren
+// group after the `fn` is that literal's own param list, not the enclosing
+// function's.
+fn test_anon_fn_literal_params_bind_as_parameter_declaration() {
+	content := 'fn f() {\n\tx := fn (a int, b string) int { return a }\n}\n'
+	assert stok(content, 1, 'a').any(it.type_idx == sem_tok_parameter
+		&& it.mod_bits & sem_mod_declaration != 0), 'anon literal param a is parameter+declaration'
+	assert stok(content, 1, 'b').any(it.type_idx == sem_tok_parameter
+		&& it.mod_bits & sem_mod_declaration != 0), 'anon literal param b is parameter+declaration'
+}
+
+// An anonymous function literal passed as an argument binds its own parameter
+// name as parameter+declaration, even while the enclosing real function's
+// signature is still open around an unbalanced `(` from the call.
+fn test_anon_fn_argument_params_bind_as_parameter_declaration() {
+	content := 'fn j() {\n\tarr := [1]\n\t_ := arr.map(fn (v int) int { return v })\n}\n'
+	assert stok(content, 2, 'v').any(it.type_idx == sem_tok_parameter
+		&& it.mod_bits & sem_mod_declaration != 0), 'anon arg param v is parameter+declaration'
+}
+
+// A fn-typed parameter's own inner parameter list (`cb fn (a int) string`)
+// binds `a` as parameter+declaration bound to the inner fn's signature, while
+// the enclosing real fn keeps its own record, its param `cb` stays
+// parameter+declaration, and no phantom function record is created.
+fn test_fn_typed_param_inner_params_bind_as_parameter_declaration() {
+	content := 'fn outer(cb fn (a int) string) int { return 0 }\n'
+	mut a_ok := false
+	for t in tokenize_v_source(content) {
+		if t.line == 0 && t.type_idx == sem_tok_parameter
+			&& t.mod_bits & sem_mod_declaration != 0 {
+			word := content.split_into_lines()[t.line][t.start..t.start + t.length]
+			if word == 'a' {
+				a_ok = true
+			}
+		}
+	}
+	assert a_ok, 'fn-typed param inner param a is parameter+declaration'
+	assert stok(content, 0, 'cb').any(it.type_idx == sem_tok_parameter
+		&& it.mod_bits & sem_mod_declaration != 0), 'enclosing fn param cb stays parameter+declaration'
+	facts := sem_facts_for(content)
+	assert sem_facts_fn_name(facts, 'outer'), 'enclosing fn keeps its record'
+	assert !sem_facts_fn_name(facts, 'a'), 'no phantom function named a'
+	assert !sem_facts_fn_name(facts, 'int'), 'no phantom function named int'
+	assert !sem_facts_fn_name(facts, 'string'), 'no phantom function named string'
+}
+
+// A function-type alias declaration's own parameter list (`type Cb = fn (x
+// int) string`) binds `x` as parameter+declaration without inventing a
+// function record for the alias or the return type.
+fn test_fn_type_alias_params_bind_as_parameter_declaration() {
+	content := 'type Cb = fn (x int) string\n'
+	assert stok(content, 0, 'x').any(it.type_idx == sem_tok_parameter
+		&& it.mod_bits & sem_mod_declaration != 0), 'fn-type alias param x is parameter+declaration'
+	facts := sem_facts_for(content)
+	assert !sem_facts_fn_name(facts, 'x'), 'no phantom function named x'
+	assert !sem_facts_fn_name(facts, 'string'), 'no phantom function named string'
+}
+
+// The enclosing real function's own parameters must be untouched by anon/fn-type
+// param bindings: they stay parameter+declaration, and a name that appears only
+// as an anon param must not resolve into the enclosing function's body as that
+// anon param (no cross-contamination into the enclosing scope).
+fn test_anon_params_do_not_pollute_enclosing_fn() {
+	content := 'fn outer(cb fn (a int) string, p int) int {\n\treturn p\n}\n'
+	assert stok(content, 0, 'cb').any(it.type_idx == sem_tok_parameter
+		&& it.mod_bits & sem_mod_declaration != 0), 'outer param cb stays parameter+declaration'
+	assert stok(content, 0, 'p').any(it.type_idx == sem_tok_parameter
+		&& it.mod_bits & sem_mod_declaration != 0), 'outer param p stays parameter+declaration'
+	assert stok(content, 0, 'a').any(it.type_idx == sem_tok_parameter
+		&& it.mod_bits & sem_mod_declaration != 0), 'inner fn param a is parameter+declaration'
+	// `return p` — the use of `p` in the body must resolve to outer's param, not
+	// to any anon binding.
+	facts := sem_facts_for(content)
+	p_use := facts.binding_at('p', 1, 8) or {
+		assert false, 'outer param p missing in body'
+		return
+	}
+	assert p_use.kind == .parameter && p_use.decl_line == 0, 'body p resolves to outer param, not anon'
+}

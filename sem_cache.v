@@ -1,0 +1,203 @@
+// Copyright (c) 2025 Alexander Medvednikov. All rights reserved.
+// Use of this source code is governed by a GPL license that can be found in the LICENSE file.
+module main
+
+// The per-document semantic-token cache. It stores each open document's parsed
+// facts and classified local tokens along with their final resolved byte tokens,
+// so an unchanged-text request answers straight from the cache. When only the
+// index moved (e.g. a sibling file was edited), it re-runs just the resolution
+// step — never re-lexing, re-parsing, or re-classifying the text. `didClose`
+// drops the entry, and the map is LRU-bounded like the other caches.
+
+// SemDocCache is one document's cached semantic-token pipeline output.
+struct SemDocCache {
+mut:
+	// fingerprint is `content.hash()`; any text change keys a full rebuild.
+	fingerprint int
+	// local holds the parsed facts and classified local tokens, reused across
+	// index generations.
+	local StageLocal
+	// resolved is the final per-line byte-token stream. The position-encoding
+	// format is derived from it on demand, so range slicing and encoding changes
+	// work from this single source.
+	resolved []SemToken
+	// resolved_generation is the index_generation at which `resolved` was produced.
+	resolved_generation u64
+	// last_request is a sequence number used for LRU eviction.
+	last_request u64
+}
+
+// sem_cache_max_entries bounds the per-document semantic-token cache.
+const sem_cache_max_entries = 128
+
+// semantic_tokens_for returns the resolved byte tokens for `content`, using the
+// cache when the text (fingerprint) and index generation are unchanged, and
+// re-resolving only when the index moved. Mode 'none' yields nothing.
+fn (mut app App) semantic_tokens_for(uri string, content string, mode string) []SemToken {
+	if mode == 'none' {
+		return []SemToken{}
+	}
+	fingerprint := content.hash()
+	if cached := app.sem_doc_cache[uri] {
+		if cached.fingerprint == fingerprint && cached.resolved.len > 0
+			&& cached.resolved_generation == app.index_generation {
+			// Same text and same index with a non-empty resolved stream: return the
+			// cached result, bumping LRU recency. `facts_for_open` clears `resolved`
+			// when it rebuilds local for changed text, so an empty stream here means
+			// the resolved output no longer matches the current text and must not be
+			// served.
+			mut entry := cached
+			app.sem_cache_request_seq++
+			entry.last_request = app.sem_cache_request_seq
+			app.sem_doc_cache[uri] = entry
+			return entry.resolved
+		}
+		if cached.fingerprint == fingerprint {
+			// Text unchanged but the index moved (a sibling file was edited): reuse
+			// the parsed local output and re-run resolution only.
+			app.sem_cache_request_seq++
+			resolved := resolve_local(mut app, uri, content, mode, &cached.local)
+			app.sem_doc_cache[uri] = SemDocCache{
+				fingerprint:         fingerprint
+				local:               cached.local
+				resolved:            resolved
+				resolved_generation: app.index_generation
+				last_request:        app.sem_cache_request_seq
+			}
+			return resolved
+		}
+	}
+	// Text changed (or this is a first request): rebuild everything, then evict if
+	// the cache is over-bounded.
+	app.sem_cache_request_seq++
+	local := build_stage_local(content)
+	resolved := resolve_local(mut app, uri, content, mode, &local)
+	if uri !in app.sem_doc_cache && app.sem_doc_cache.len >= sem_cache_max_entries {
+		app.evict_sem_cache()
+	}
+	app.sem_doc_cache[uri] = SemDocCache{
+		fingerprint:         fingerprint
+		local:               local
+		resolved:            resolved
+		resolved_generation: app.index_generation
+		last_request:        app.sem_cache_request_seq
+	}
+	return resolved
+}
+
+// facts_for_open returns the FileFacts for the open buffer `content` of `uri`,
+// reusing the parsed facts from the semantic-token cache entry when the text
+// fingerprint matches, and parsing fresh (and caching the result) otherwise.
+// The returned facts are a snapshot of this file's parse, independent of the
+// cache entry (V copies the entry out of the map), so callers must treat them
+// as read-only. They describe the buffer at the moment of the call, which is
+// all the hover/document-highlight/rename features need. This is the single
+// seam those features use to read local bindings from FileFacts instead of text
+// heuristics.
+fn (mut app App) facts_for_open(uri string, content string) &FileFacts {
+	fingerprint := content.hash()
+	app.sem_cache_request_seq++
+	if cached := app.sem_doc_cache[uri] {
+		if cached.fingerprint == fingerprint {
+			mut entry := cached
+			entry.last_request = app.sem_cache_request_seq
+			app.sem_doc_cache[uri] = entry
+			return &entry.local.facts
+		}
+	}
+	if uri !in app.sem_doc_cache && app.sem_doc_cache.len >= sem_cache_max_entries {
+		app.evict_sem_cache()
+	}
+	// Reuse the existing entry when there is one, but the text changed: keep the
+	// freshly parsed `local` (so the next resolve pass reuses it), update the
+	// fingerprint, and invalidate any resolved output that was produced for the
+	// OLD text. `resolved_generation` is set to a value that can never equal the
+	// current index, and `resolved` is cleared, so a later semantic_tokens_for
+	// never serves stale tokens from before the edit; it re-resolves against the
+	// new local instead. Otherwise add a fresh entry.
+	if existing := app.sem_doc_cache[uri] {
+		mut entry := existing
+		entry.fingerprint = fingerprint
+		entry.local = build_stage_local(content)
+		entry.resolved = []SemToken{}
+		entry.resolved_generation = 0
+		entry.last_request = app.sem_cache_request_seq
+		app.sem_doc_cache[uri] = entry
+		return &entry.local.facts
+	}
+	mut entry := SemDocCache{
+		fingerprint:         fingerprint
+		local:               build_stage_local(content)
+		resolved_generation: app.index_generation
+		last_request:        app.sem_cache_request_seq
+	}
+	app.sem_doc_cache[uri] = entry
+	return &entry.local.facts
+}
+
+// bindings_visible_at returns the FileFacts bindings visible at byte column
+// `byte_col` of `line` for the open buffer `content` of `uri`, as LocalBindings.
+// It walks scopes from the innermost covering one up to the file scope, deduped
+// by name with the innermost scope winning. Every binding carries a uniform
+// (name, line, column) identity, so callers can rely on consistent positions.
+fn (mut app App) bindings_visible_at(uri string, content string, line int, byte_col int) []LocalBinding {
+	facts := app.facts_for_open(uri, content)
+	return file_facts_bindings_visible_at(facts, line, byte_col)
+}
+
+// file_facts_bindings_visible_at converts the FileFacts scope walk at a byte
+// position into LocalBindings, innermost-scope-wins, deduped by name. It is the
+// shared implementation both hover and document-highlight use.
+fn file_facts_bindings_visible_at(facts &FileFacts, line int, byte_col int) []LocalBinding {
+	mut result := []LocalBinding{}
+	if facts.scopes.len == 0 {
+		return result
+	}
+	mut cur := facts.scope_at(line, byte_col)
+	mut seen := map[string]bool{}
+	for cur >= 0 && cur < facts.scopes.len {
+		scope := facts.scopes[cur]
+		for name, b in scope.bindings {
+			if b.decl_line < line || (b.decl_line == line && b.decl_col <= byte_col) {
+				if name !in seen {
+					seen[name] = true
+					result << LocalBinding{
+						name:   name
+						line:   b.decl_line
+						column: b.decl_col
+						typ:    b.typ
+					}
+				}
+			}
+		}
+		cur = facts.scopes[cur].parent
+	}
+	return result
+}
+
+// evict_sem_cache drops the least-recently-used half of the semantic-token cache,
+// keeping it bounded.
+fn (mut app App) evict_sem_cache() {
+	mut items := []struct {
+		uri  string
+		last u64
+	}{}
+	for uri, entry in app.sem_doc_cache {
+		items << struct {
+			uri  string
+			last u64
+		}{ uri: uri, last: entry.last_request }
+	}
+	items.sort(a.last < b.last)
+	for item in items {
+		if app.sem_doc_cache.len <= sem_cache_max_entries / 2 {
+			break
+		}
+		app.sem_doc_cache.delete(item.uri)
+	}
+}
+
+// drop_sem_cache removes one document's cache entry, called on didClose.
+fn (mut app App) drop_sem_cache(uri string) {
+	app.sem_doc_cache.delete(uri)
+}

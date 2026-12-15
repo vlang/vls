@@ -4066,7 +4066,7 @@ fn (mut app App) line_info_result(method Method, path string, line_info string, 
 				result = app.compiler_location(uri_path, line_nr, col)
 			}
 		}
-		else { }
+		else {}
 	}
 
 	return result

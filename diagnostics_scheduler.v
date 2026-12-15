@@ -469,7 +469,7 @@ fn (mut scheduler DiagnosticsScheduler) stop_and_wait() {
 	scheduler.mutex.unlock()
 	scheduler.servers.stop_all()
 	if started {
-		_ := <-done or {}
+		_ = <-done
 	}
 	scheduler.servers.wait_closed()
 }
