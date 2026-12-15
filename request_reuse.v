@@ -3,6 +3,7 @@
 module main
 
 import time
+import json2
 
 // Editors can send the same position request from several views of a buffer.
 // Keep only the preceding successful answer during a short burst. Never retain
@@ -37,13 +38,21 @@ fn (app &App) position_reply(method Method, request Request, response Response) 
 }
 
 fn (reply &PositionReply) reuse(app &App, method Method, request Request) ?Response {
-	if reply.method != method || reply.params != request.params
+	if reply.method != method
 		|| reply.files != app.open_files_generation || reply.index != app.index_generation
 		|| reply.imports != app.completion_imports_generation {
 		return none
 	}
 	elapsed := time.now().unix_milli() - reply.at_ms
 	if elapsed < 0 || elapsed >= 100 { return none }
+	if reply.params != request.params {
+		// An indexed hover or jump belongs to a token. Completion and
+		// signature help depend on the exact insertion point.
+		if method !in [.hover, .definition, .declaration]
+			|| !app.same_position_identifier(reply.params, request.params) {
+			return none
+		}
+	}
 	if method == .completion {
 		if scan := app.completion_imports_scan {
 			if scan.result.len > 0 { return none }
@@ -79,4 +88,19 @@ fn (cached &WorkspaceMatches) refine(query string) ?[]WorkspaceSymbol {
 		matches << WorkspaceSymbol{ name: hit.name, kind: hit.kind, location: Location{ uri: hit.uri, range: hit.sel } }
 	}
 	return matches
+}
+
+// Both positions must be strictly inside the same identifier. At its edges
+// individual handlers can prefer the adjacent punctuation or member.
+fn (app &App) same_position_identifier(first string, second string) bool {
+	a := json2.decode[TextDocumentPositionParams](first) or { return false }
+	b := json2.decode[TextDocumentPositionParams](second) or { return false }
+	if a.text_document.uri != b.text_document.uri || a.position.line != b.position.line {
+		return false
+	}
+	content := app.open_files[a.text_document.uri] or { return false }
+	line := source_line_at_index(content, a.position.line) or { return false }
+	start, end := find_word_bounds_at_col(line, a.position.char, app.position_encoding)
+	return start >= 0 && a.position.char > start && a.position.char < end
+		&& b.position.char > start && b.position.char < end
 }

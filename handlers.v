@@ -1905,30 +1905,30 @@ fn apply_completion_budget(items []Detail) ([]Detail, bool) {
 	return items[..completion_item_budget], true
 }
 
-fn (app App) word_prefix_at_cursor(uri string, position Position) string {
-	content := app.open_files[uri] or { os.read_file(uri_to_path(uri)) or { '' } }
-	// Find the requested line without splitting the whole document.
-	mut line_start := 0
-	mut line_idx := 0
-	for line_idx < position.line && line_start < content.len {
-		if nl := content.index_after('\n', line_start) {
-			line_start = nl + 1
-			line_idx++
-		} else {
-			line_start = content.len
-			break
+// Read just the cursor line, including in CR-only documents.
+fn source_line_at_index(content string, target int) ?string {
+	if target < 0 { return none }
+	mut start := 0
+	mut line := 0
+	mut i := 0
+	for i < content.len {
+		if content[i] == `\n` || content[i] == `\r` {
+			if line == target { return content[start..i] }
+			if content[i] == `\r` && i + 1 < content.len && content[i + 1] == `\n` { i++ }
+			line++
+			start = i + 1
 		}
+		i++
 	}
-	if line_idx != position.line {
-		return ''
-	}
-	mut line_end := content.len
-	if nl := content.index_after('\n', line_start) {
-		line_end = nl
-	}
-	line := content[line_start..line_end]
-	col := position.char
-	if col <= 0 || col > line.len {
+	if line == target { return content[start..] }
+	return none
+}
+
+fn (app &App) word_prefix_at_cursor(uri string, position Position) string {
+	content := app.open_files[uri] or { os.read_file(uri_to_path(uri)) or { '' } }
+	line := source_line_at_index(content, position.line) or { return '' }
+	col := encoded_col_to_byte(line, position.char, app.position_encoding)
+	if col <= 0 || byte_to_encoded_col(line, col, app.position_encoding) != position.char {
 		return ''
 	}
 	mut start := col
@@ -2100,7 +2100,12 @@ fn (mut app App) indexed_completions(uri string, position Position, queries ...s
 			seen_labels[binding.alias] = true
 		}
 	}
+	// Reject nonmatching module entries before expanding the merged list.
+	// The same label in any other source fails the same final filter.
 	for detail in module_result.items {
+		if app.received_initialize && query != '' && !fuzzy_subsequence_matches(query, detail.label) {
+			continue
+		}
 		if detail.label !in seen_labels {
 			details << detail
 			seen_labels[detail.label] = true
@@ -6122,11 +6127,8 @@ fn (mut app App) rename_request(request Request) !Response {
 // the document/line is unavailable.
 fn (app &App) client_col_to_byte_col(uri string, line int, col int) int {
 	content := app.open_files[uri] or { os.read_file(uri_to_path(uri)) or { return col } }
-	lines := content.split_into_lines()
-	if line < 0 || line >= lines.len {
-		return col
-	}
-	return encoded_col_to_byte(lines[line], col, app.position_encoding)
+	text := source_line_at_index(content, line) or { return col }
+	return encoded_col_to_byte(text, col, app.position_encoding)
 }
 
 // byte_col_to_client_col converts a byte column reported by the compiler (for
@@ -6134,24 +6136,14 @@ fn (app &App) client_col_to_byte_col(uri string, line int, col int) int {
 // encoding. Falls back to the raw column when the document/line is unavailable.
 fn (app &App) byte_col_to_client_col(uri string, line int, byte_col int) int {
 	content := app.open_files[uri] or { os.read_file(uri_to_path(uri)) or { return byte_col } }
-	lines := content.split_into_lines()
-	if line < 0 || line >= lines.len {
-		return byte_col
-	}
-	return byte_to_encoded_col(lines[line], byte_col, app.position_encoding)
+	text := source_line_at_index(content, line) or { return byte_col }
+	return byte_to_encoded_col(text, byte_col, app.position_encoding)
 }
 
 fn (app &App) get_word_at_position(uri string, line int, col int) string {
 	content := app.open_files[uri] or { os.read_file(uri_to_path(uri)) or { return '' } }
-	lines := content.split_into_lines()
-	if line < 0 || line >= lines.len {
-		return ''
-	}
-	if col < 0 {
-		return ''
-	}
-
-	text := lines[line]
+	if col < 0 { return '' }
+	text := source_line_at_index(content, line) or { return '' }
 	byte_col := encoded_col_to_byte(text, col, app.position_encoding)
 	if byte_col >= text.len {
 		return ''
@@ -7084,6 +7076,10 @@ fn name_needs_other_defines(name string) bool {
 // separate targets, so it is judged on its own.
 fn (mut app App) active_indexed_source_file_names(dir string, active_test_file_name string) map[string]bool {
 	entries := os.ls(dir) or { return map[string]bool{} }
+	return app.active_names_from_entries(dir, active_test_file_name, entries)
+}
+
+fn (mut app App) active_names_from_entries(dir string, active_test_file_name string, entries []string) map[string]bool {
 	mut file_names := entries.filter(it.ends_with('.v'))
 	file_names.sort()
 	host := pref.host_target()
@@ -7165,19 +7161,28 @@ fn (mut app App) find_indexed_source_definition(dir string, symbol string, activ
 			app.reindex_uri(open_uri)
 		}
 	}
-	active_file_names := app.active_indexed_source_file_names(dir, active_test_file_name)
-	app.ensure_dir_shallow_indexed(dir, ShallowIndexFilter{
-		symbol:       symbol
-		active_files: active_file_names
-	})
+	active_file_names, generation := app.scan_module(dir, active_test_file_name, symbol)
 	simple_name := symbol.all_after_last('.')
 	mut found := ?Location(none)
 	mut found_kind := 0
-	// Building the symbol lookup walks every declaration in the scope. Keep it
-	// keyed by the index generation so repeated definition and hover requests
-	// pay for that walk only after a source actually changes.
-	key := '${normalized_index_path(dir)}\x00${expected_module}\x00${active_test_file_name}\x00${require_public}'
-	for candidate in app.cached_definition_symbols(key, dir, expected_module, active_file_names)[symbol] or { []DefinitionCandidate{} } {
+	// Disk declarations stay reusable during typing. Read open declarations
+	// from the current buffer index so additions and removals apply immediately.
+	key := '${normalized_dir}\x00${expected_module}\x00${active_test_file_name}\x00${require_public}'
+	closed := app.cached_definition_symbols(key, dir, expected_module, active_file_names, generation)
+	mut candidates := (closed[symbol] or { []DefinitionCandidate{} }).clone()
+	for open_uri, _ in app.open_files {
+		path := uri_to_path(open_uri)
+		if os.file_name(path) !in active_file_names
+			|| !same_index_dir(os.dir(path), lexical_index_path(dir), normalized_dir) { continue }
+		entry := app.symbol_index[open_uri] or { continue }
+		if entry.module_name != expected_module { continue }
+		for sym in entry.symbols() {
+			if source_definition_kind_is_supported(sym.kind) && extract_simple_fn_name(sym.name) == symbol {
+				candidates << DefinitionCandidate{open_uri, sym}
+			}
+		}
+	}
+	for candidate in candidates {
 		entry := app.symbol_index[candidate.uri] or { continue }
 		sym := candidate.sym
 		if !source_definition_kind_is_supported(sym.kind)
@@ -7280,17 +7285,17 @@ fn (mut app App) evict_module_completions_cache() {
 }
 
 // cached_definition_symbols returns the symbol -> declarations lookup for one
-// scope, rebuilding it when the index generation changes.
+// scope of closed files, rebuilding it after a new module scan.
 fn (mut app App) cached_definition_symbols(key string, dir string, expected_module string,
-	active_file_names map[string]bool) map[string][]DefinitionCandidate {
+	active_file_names map[string]bool, generation u64) map[string][]DefinitionCandidate {
 	if cached := app.definition_cache[key] {
-		if cached.generation == app.index_generation {
+		if cached.generation == generation && cached.open_uris == app.open_files.keys() {
 			return cached.by_symbol
 		}
 	}
 	mut by_symbol := map[string][]DefinitionCandidate{}
 	for uri in app.indexed_uris_in_dir(dir) {
-		if os.file_name(uri_to_path(uri)) !in active_file_names {
+		if uri in app.open_files || os.file_name(uri_to_path(uri)) !in active_file_names {
 			continue
 		}
 		entry := app.symbol_index[uri] or { continue }
@@ -7313,7 +7318,8 @@ fn (mut app App) cached_definition_symbols(key string, dir string, expected_modu
 	}
 	app.evict_definition_cache()
 	app.definition_cache[key] = DefinitionCache{
-		generation: app.index_generation
+		open_uris: app.open_files.keys()
+		generation: generation
 		by_symbol:  by_symbol
 	}
 	return by_symbol
@@ -9900,17 +9906,6 @@ fn (mut app App) collect_module_completions(current_file_uri string, working_dir
 	}
 	normalized_working_dir := normalized_index_path(working_dir)
 	cache_key := '${normalized_working_dir}\x00${current_module}\x00${active_test_name}'
-	// Refresh the directory before consulting the cache. The shallow walk
-	// discovers files created since the last walk even when the generation is
-	// unchanged (new files do not bump it until walked) and even within the
-	// watcherless throttle: unknown URIs are always indexed, and without file
-	// watchers deletions are reconciled on every walk, so only re-reads of
-	// unchanged files wait for the throttle. Directory membership is refreshed
-	// here too, before the generation check: a new sibling cannot bump the
-	// generation until it is indexed, so checking the cache first would keep
-	// serving a stale merged list until some other request happened to walk.
-	// The walk itself is one `ls` plus fingerprint checks; only the
-	// merged-list rebuild is cached.
 	working_prefix := if normalized_working_dir.ends_with('/') {
 		normalized_working_dir
 	} else {
@@ -9927,8 +9922,7 @@ fn (mut app App) collect_module_completions(current_file_uri string, working_dir
 		}
 		app.reindex_uri(open_uri)
 	}
-	active_names := app.active_indexed_source_file_names(working_dir, active_test_name)
-	app.ensure_dir_shallow_indexed(working_dir, ShallowIndexFilter{active_files: active_names})
+	active_names, _ := app.scan_module(working_dir, active_test_name, '')
 	if cached := app.module_completions_cache[cache_key] {
 		if cached.generation == app.index_generation {
 			return cached.result

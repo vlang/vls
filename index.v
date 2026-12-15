@@ -705,6 +705,7 @@ fn (mut app App) index_source_uri(uri string, outline_only bool, symbol_filter s
 		app.symbol_index[uri] = build_index_entry(content, app.position_encoding, fp)
 	}
 	app.index_generation++
+	if uri in app.open_files { app.buffer_index_updates++ }
 	if was_indexed && app.index_dir_generation + 1 == app.index_generation {
 		// Promoting an outline or editing a file leaves directory membership intact.
 		app.index_dir_generation = app.index_generation
@@ -718,6 +719,7 @@ fn (mut app App) invalidate_index_uri(uri string) {
 	was_indexed := uri in app.symbol_index
 	app.symbol_index.delete(uri)
 	app.index_generation++
+	if uri in app.open_files { app.buffer_index_updates++ }
 	app.update_buffer_directory(uri, was_indexed)
 }
 
@@ -845,7 +847,9 @@ fn collect_v_files_bounded(root string, max_files int, mut acc []string) bool {
 }
 
 struct IndexWalkBudget {
+	open_uris map[string]string
 mut:
+	aliases map[string]string
 	entries int
 }
 
@@ -891,6 +895,12 @@ fn collect_v_files_rec(dir string, canonical_root string, max_files int, mut acc
 			real_file := os.real_path(full).replace('\\', '/')
 			if path_is_within(real_file, canonical_root) && real_file !in visited {
 				visited[real_file] = true
+				// Reuse the canonical containment check to resolve open aliases.
+				if entries_seen.open_uris.len > 0 {
+					if uri := entries_seen.open_uris[lexical_index_path(real_file)] {
+						entries_seen.aliases[full] = uri
+					}
+				}
 				acc << full
 			}
 		}
@@ -1550,11 +1560,11 @@ fn (mut app App) run_recursive_index_refresh(job IndexRefreshJob) IndexRefreshRe
 		walk_ms:    time.now().unix_milli()
 	}
 	mut files := []string{}
-	walk_complete := collect_v_files(job.dir, if job.walk_budget > 0 {
-		job.walk_budget
-	} else {
-		index_max_files
-	}, mut files)
+	mut visited := map[string]bool{}
+	mut walk := IndexWalkBudget{open_uris: job.open_uris_by_path}
+	limit := if job.walk_budget > 0 { job.walk_budget } else { index_max_files }
+	root := os.real_path(job.dir).replace('\\', '/')
+	walk_complete := collect_v_files_rec(job.dir, root, limit, mut files, mut visited, mut walk)
 	result.incomplete = !walk_complete
 	mut entries := map[string]IndexEntry{}
 	if job.fingerprints.len <= job.open_uris.len && job.parse_workers == 1 && job.cache_directory == '' {
@@ -1566,7 +1576,7 @@ fn (mut app App) run_recursive_index_refresh(job IndexRefreshJob) IndexRefreshRe
 	if walk_complete && job.fingerprints.keys().any(it !in job.open_uris) {
 		mut present := map[string]bool{}
 		for f in files {
-			uri := index_uri_for_path(f, job.open_uris_by_path)
+			uri := walk.aliases[f] or { path_to_uri(f) }
 			if uri in job.fingerprints {
 				present[uri] = true
 			}
@@ -1597,7 +1607,7 @@ fn (mut app App) run_recursive_index_refresh(job IndexRefreshJob) IndexRefreshRe
 	mut received := 0
 	mut bytes_seen := u64(0)
 	for f in files {
-		uri := index_uri_for_path(f, job.open_uris_by_path)
+		uri := walk.aliases[f] or { path_to_uri(f) }
 		if uri in job.open_uris {
 			continue
 		}
@@ -2002,23 +2012,27 @@ fn (mut app App) query_workspace_symbols(query string) []WorkspaceSymbol {
 	mut results := []WorkspaceSymbol{cap: workspace_symbol_budget}
 	mut seen := map[string]bool{}
 	nq := fuzzy_normalize(query)
+	letters := outline_letters(nq)
 	query_tris := fuzzy_trigrams(nq)
 	mut ranked := []FuzzyRankedSymbol{cap: workspace_symbol_budget}
 	for uri in app.fuzzy_symbols_cache.uris {
 		entry := app.symbol_index[uri] or { continue }
 		outline := app.search_outline(uri, entry)
-		mut parent := ''
-		mut child_offset := 0
+		mut parent_idx := 0
 		for i in 0 .. outline.len() {
 			row := outline.row(i)
-			raw := outline.name(i)
 			child := row.child()
-			offset := outline_match_offset(raw, nq, if child { child_offset } else { 0 })
-			if !child {
-				parent = raw
-				child_offset = if offset < nq.len && nq[offset] == `.` { offset + 1 } else { offset }
+			if !child { parent_idx = i }
+			if row.letters & letters != letters { continue }
+			raw := outline.name(i)
+			mut offset := 0
+			mut parent := ''
+			if child {
+				parent = outline.name(parent_idx)
+				offset = outline_match_offset(parent, nq, 0)
+				if offset < nq.len && nq[offset] == `.` { offset++ }
 			}
-			if offset != nq.len { continue }
+			if outline_match_offset(raw, nq, offset) != nq.len { continue }
 			name := if child { '${parent}.${raw}' } else { raw.clone() }
 			if query == '' {
 				add_workspace_symbol(mut results, mut seen, name, int(row.kind), uri, row.selection())

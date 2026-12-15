@@ -8,6 +8,7 @@ import strings
 // declaration. VLS symbols occupy one line. Fields and enum members immediately
 // follow their parent, so neither child lists nor a parent ID are needed.
 struct OutlineRow[T] {
+	letters  u32
 	name_end T
 	line     T
 	start    T
@@ -42,7 +43,7 @@ fn (outline &FileOutline) len() int {
 fn (outline &FileOutline) row(i int) OutlineRow[int] {
 	if outline.wide.len > 0 { return outline.wide[i] }
 	r := outline.rows[i]
-	return OutlineRow[int]{int(r.name_end), int(r.line), int(r.start), int(r.end), int(r.width), r.kind, r.guard}
+	return OutlineRow[int]{r.letters, int(r.name_end), int(r.line), int(r.start), int(r.end), int(r.width), r.kind, r.guard}
 }
 
 @[inline]
@@ -52,10 +53,21 @@ fn (outline &FileOutline) name(i int) string {
 	return outline.names.substr_unsafe(start, outline.row(i).name_end)
 }
 
-fn outline_row[T](sym DocumentSymbol, guards []CompileTimeCondition, mut names strings.Builder) OutlineRow[T] {
+// A collision only admits an extra candidate. ASCII upper- and lowercase
+// share their low five bits, so this can reject rows before slicing names.
+fn outline_letters(name string) u32 {
+	mut bits := u32(0)
+	for c in name {
+		bits |= u32(1) << (c & 31)
+	}
+	return bits
+}
+
+fn outline_row[T](sym DocumentSymbol, guards []CompileTimeCondition, parent_letters u32, mut names strings.Builder) OutlineRow[T] {
 	names.write_string(sym.name)
 	line := sym.range.start.line
 	return OutlineRow[T]{
+		letters:  parent_letters | outline_letters(sym.name)
 		name_end: T(names.len)
 		line:     T(line)
 		start:    T(sym.selection_range.start.char)
@@ -96,18 +108,39 @@ fn file_outline(symbols []DocumentSymbol, guards []CompileTimeCondition) FileOut
 fn outline_rows[T](symbols []DocumentSymbol, guards []CompileTimeCondition, count int, mut names strings.Builder) []OutlineRow[T] {
 	mut rows := []OutlineRow[T]{cap: count}
 	for sym in symbols {
-		rows << outline_row[T](sym, guards, mut names)
+		parent := outline_row[T](sym, guards, 0, mut names)
+		rows << parent
 		for child in sym.children {
-			rows << outline_row[T](child, guards, mut names)
+			rows << outline_row[T](child, guards, parent.letters | outline_letters('.'), mut names)
 		}
 	}
 	return rows
 }
 
+// These slices borrow the worker's immutable source only until file_outline
+// copies declaration names. Record ASCII while splitting so positions in
+// ordinary files need no second tree of re-encoded symbols.
+fn outline_source_lines(content string) ([]string, bool) {
+	mut lines := []string{cap: content.len / 40 + 1}
+	mut ascii := true
+	mut start := 0
+	for i := 0; i < content.len; i++ {
+		c := content[i]
+		if c >= 128 { ascii = false }
+		if c != `\n` && c != `\r` { continue }
+		lines << content.substr_unsafe(start, i)
+		if c == `\r` && i + 1 < content.len && content[i + 1] == `\n` { i++ }
+		start = i + 1
+	}
+	if start < content.len { lines << content.substr_unsafe(start, content.len) }
+	return lines, ascii
+}
+
 fn build_outline_entry(content string, enc PositionEncoding, fingerprint int) IndexEntry {
-	lines := content.split_into_lines()
+	lines, ascii := outline_source_lines(content)
 	masked := mask_source_lines(lines)
-	symbols := encode_document_symbols(parse_document_symbols_from_lines(lines, masked), lines, enc)
+	raw := parse_document_symbols_from_lines(lines, masked)
+	symbols := if ascii || enc == .utf8 { raw } else { encode_document_symbols(raw, lines, enc) }
 	return IndexEntry{
 		fingerprint: fingerprint
 		module_name: indexed_module_name(content)

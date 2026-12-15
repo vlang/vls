@@ -195,6 +195,8 @@ mut:
 	index_generation                    u64 // bumps when any indexed file changes
 	last_compiler_completion            ?CompilerCompletion
 	last_workspace_matches              ?WorkspaceMatches
+	last_module_scan                    ?ModuleScan
+	buffer_index_updates                u64 // index changes confined to open buffers
 	module_completions_cache            map[string]ModuleCompletionsCache // merged per-directory module completions
 	definition_cache                    map[string]DefinitionCache        // symbol -> declarations, per scope
 	format_cache                        map[string]FormatCacheEntry       // formatter answer by source and compiler
@@ -240,6 +242,7 @@ struct DefinitionCandidate {
 
 // DefinitionCache is a per-scope symbol lookup, rebuilt when the index changes.
 struct DefinitionCache {
+	open_uris []string
 	generation u64
 	by_symbol  map[string][]DefinitionCandidate
 }

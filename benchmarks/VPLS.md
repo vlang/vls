@@ -190,3 +190,79 @@ on repeated and refined workspace searches. VPLS still found the workspace targe
 about ten times sooner. First workspace searches and position changes remain expensive.
 Edit-to-hover times regressed in both standard runs and varied in the alternating runs.
 These timings include scheduling delays and do not isolate the cause of that regression.
+
+## Edits, cursor movement and unrelated identifiers
+
+The baseline here is VLS `fc25693`. Use the same compiler, flags and VPLS compatibility
+change described above. The new workload alternates `read_file` and `write_file` in
+one expression and alternates workspace searches for `new_scanner` and `copy_file`.
+The client verifies the expected signature, destination file, completion label and
+workspace location separately for each target. All three modes run the same edit loop.
+
+```sh
+python3 -B benchmarks/v_repo_latency.py --memory --distinct /path/to/v /tmp/vls /tmp/vpls /tmp/prior
+python3 -B benchmarks/v_repo_latency.py --memory --vary /path/to/v /tmp/prior /tmp/vpls /tmp/vls
+python3 -B benchmarks/v_repo_latency.py --memory /path/to/v /tmp/vpls /tmp/vls /tmp/prior
+```
+
+VLS now keeps a complete module scan across edits and merges current open declarations
+with closed-file candidates at lookup time. Directory membership is checked on each
+lookup. Within the 100 ms reuse window a hover or jump can follow cursor movement
+inside one identifier. Completion still depends on the exact cursor position.
+
+Workspace search checks a 32-bit character mask before reading each name. A child
+includes its parent's characters and the separator. Collisions can admit extra candidates
+which still have to pass the full subsequence and ranking checks.
+
+The full walk covered 10,683 files. Rows and name buffers occupied 7,235,843 bytes
+(6.90 MiB), up from 6.18 MiB. Each cell below shows two fresh processes with the
+server order reversed on the second run. Times are milliseconds unless marked.
+Each process passed 65/65 workload checks. The machine was under concurrent load.
+
+### Different identifiers and unrelated queries
+
+| Measurement | VLS fc25693 | Updated VLS | VPLS |
+| --- | ---: | ---: | ---: |
+| Workspace target (s) | 6.126 / 5.414 | 4.474 / 4.058 | 0.486 / 0.576 |
+| Warm hover | 2.823 / 3.212 | 1.054 / 1.115 | 0.242 / 0.051 |
+| Warm definition | 2.378 / 2.295 | 0.431 / 0.456 | 0.333 / 0.202 |
+| First completion | 9.670 / 12.606 | 10.453 / 15.686 | 2.121 / 2.412 |
+| Warm completion | 2.742 / 3.511 | 0.643 / 0.570 | 0.340 / 0.226 |
+| Warm document symbols | 0.073 / 0.120 | 0.103 / 0.076 | 0.341 / 0.200 |
+| Warm workspace search | 71.107 / 20.549 | 5.873 / 5.358 | 11.711 / 10.365 |
+| Edit + hover | 9.116 / 7.287 | 1.826 / 1.904 | 0.442 / 0.611 |
+| Sampled peak RSS (MiB) | 73.2 / 74.4 | 74.3 / 91.7 | 69.7 / 70.3 |
+
+### Movement within one identifier
+
+| Measurement | VLS fc25693 | Updated VLS | VPLS |
+| --- | ---: | ---: | ---: |
+| Workspace target (s) | 5.700 / 5.090 | 4.266 / 3.942 | 0.511 / 0.465 |
+| Warm hover | 2.591 / 3.433 | 0.068 / 0.068 | 0.191 / 0.138 |
+| Warm definition | 2.030 / 1.989 | 0.054 / 0.056 | 0.314 / 0.165 |
+| First completion | 89.101 / 90.878 | 10.866 / 11.175 | 2.123 / 1.811 |
+| Warm completion | 5.590 / 3.402 | 0.800 / 1.225 | 0.366 / 0.327 |
+| Warm document symbols | 0.123 / 0.112 | 0.085 / 0.098 | 0.340 / 0.360 |
+| Warm workspace search | 0.519 / 0.551 | 0.618 / 0.570 | 9.924 / 6.613 |
+| Edit + hover | 4.863 / 22.539 | 1.908 / 1.913 | 0.793 / 0.737 |
+| Sampled peak RSS (MiB) | 75.0 / 73.7 | 70.0 / 61.7 | 84.2 / 79.3 |
+
+### Identical requests
+
+| Measurement | VLS fc25693 | Updated VLS | VPLS |
+| --- | ---: | ---: | ---: |
+| Workspace target (s) | 5.775 / 4.861 | 4.073 / 3.983 | 0.453 / 0.477 |
+| Warm hover | 0.080 / 0.040 | 0.052 / 0.062 | 0.043 / 0.116 |
+| Warm definition | 0.070 / 0.038 | 0.062 / 0.089 | 0.179 / 0.266 |
+| First completion | 69.188 / 10.634 | 10.271 / 11.139 | 2.758 / 1.336 |
+| Warm completion | 0.259 / 0.114 | 0.119 / 0.127 | 0.267 / 0.248 |
+| Warm document symbols | 0.106 / 0.065 | 0.085 / 0.083 | 0.306 / 0.312 |
+| Warm workspace search | 0.307 / 0.350 | 0.412 / 0.372 | 12.629 / 7.324 |
+| Edit + hover | 11.624 / 11.540 | 1.745 / 1.865 | 0.532 / 0.594 |
+| Sampled peak RSS (MiB) | 64.3 / 73.1 | 58.6 / 74.2 | 70.0 / 70.5 |
+
+Edits and unrelated workspace searches improved in both orders. The repeated-request
+case showed small regressions in workspace search and some sub-millisecond operations.
+VPLS remained faster on discovery, edits and moving between different identifiers for
+hover, definition and completion. Sampled peak RSS varied from 58.6 to 91.7 MiB for
+updated VLS and 69.7 to 84.2 MiB for VPLS. The samples cannot rule out shorter peaks.

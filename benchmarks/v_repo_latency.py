@@ -13,20 +13,20 @@ import time
 from lsp_latency import Client
 
 
-def definition(result):
+def definition(result, file="os.c.v"):
     locations = result if isinstance(result, list) else [result]
-    return any(loc and loc.get("targetUri", loc.get("uri", "")).endswith("/vlib/os/os.c.v")
+    return any(loc and loc.get("targetUri", loc.get("uri", "")).endswith(f"/vlib/os/{file}")
                for loc in locations)
 
 
-def completion(result):
+def completion(result, name="read_file"):
     items = result.get("items") if isinstance(result, dict) else result
-    return any(item["label"] == "read_file" for item in items or [])
+    return any(item["label"] == name for item in items or [])
 
 
-def scanner(result):
-    return any(item["name"] == "new_scanner" and
-               item["location"]["uri"].endswith("/vlib/v/scanner/scanner.v")
+def scanner(result, name="new_scanner", file="v/scanner/scanner.v"):
+    return any(item["name"] == name and
+               item["location"]["uri"].endswith(f"/vlib/{file}")
                for item in result or [])
 
 
@@ -43,7 +43,7 @@ def sample_rss(client, stop, readings):
             return  # The process exited between samples.
 
 
-def run(root, server, samples, cache, memory, vary=False):
+def run(root, server, samples, cache, memory, vary=False, distinct=False):
     path = root / "vlib/os/path_ops.v"
     source = path.read_text()
     line, text = next((i, s) for i, s in enumerate(source.splitlines()) if "read_file(src)" in s)
@@ -59,6 +59,16 @@ def run(root, server, samples, cache, memory, vary=False):
          lambda r: any(item["name"] == "copy_file" for item in r or [])),
         ("workspace/symbol", workspace, scanner),
     ]
+    if distinct:
+        write = {"textDocument": document, "position": {
+            "line": line, "character": text.index("write_file(dst") + len("write_")}}
+        other = {
+            "textDocument/hover": (write, lambda r: r and "fn write_file(" in str(r["contents"])),
+            "textDocument/definition": (write, lambda r: definition(r, "os.v")),
+            "textDocument/completion": (write, lambda r: completion(r, "write_file")),
+            "workspace/symbol": ({"query": "copy_file"},
+                                 lambda r: scanner(r, "copy_file", "os/path_ops.v")),
+        }
     print(server, flush=True)
     client = Client([str(server)], root, sys.stderr, timeout=120,
                     extra_env={"VLS_DIAG_CACHE_DIR": cache})
@@ -87,10 +97,13 @@ def run(root, server, samples, cache, memory, vary=False):
         for method, params, valid in requests:
             timings = []
             hits = 0
-            # Alternate two prefixes of the same target so every response
-            # has the same correctness check but consecutive keys differ.
+            # Varying a prefix keeps the target. Different identifiers need
+            # separate checks so stale replies cannot count as fast hits.
             alternate = params
-            if vary and "position" in params:
+            alternate_valid = valid
+            if distinct:
+                alternate, alternate_valid = other.get(method, (params, valid))
+            elif vary and "position" in params:
                 pos = params["position"]
                 alternate = {**params, "position": {**pos, "character": pos["character"] + 1}}
             elif vary and method == "workspace/symbol":
@@ -100,7 +113,7 @@ def run(root, server, samples, cache, memory, vary=False):
                 start = time.perf_counter()
                 result = client.request(method, payload)
                 timings.append((time.perf_counter() - start) * 1000)
-                hits += bool(valid(result))
+                hits += bool((alternate_valid if i % 2 else valid)(result))
             current = rss(client)
             readings.append(current)
             print(f"{method:30} first {timings[0]:9.3f} ms  warm p50 {median(timings[1:]):9.3f} ms"
@@ -138,11 +151,15 @@ if __name__ == "__main__":
     parser.add_argument("--samples", type=int, default=10)
     parser.add_argument("--memory", action="store_true",
                         help="Also sample server RSS every 250 ms and after the edit loop")
-    parser.add_argument("--vary", action="store_true",
-                        help="Alternate two positions and workspace prefixes between requests")
+    variation = parser.add_mutually_exclusive_group()
+    variation.add_argument("--distinct", action="store_true",
+                           help="Alternate different identifiers and unrelated workspace queries")
+    variation.add_argument("--vary", action="store_true",
+                           help="Alternate two positions and workspace prefixes between requests")
     args = parser.parse_args()
     if args.samples < 1:
         parser.error("--samples must be positive")
     for binary in args.servers:
         with tempfile.TemporaryDirectory() as directory:
-            run(args.root.resolve(), binary.resolve(), args.samples, directory, args.memory, args.vary)
+            run(args.root.resolve(), binary.resolve(), args.samples, directory,
+                args.memory, args.vary, args.distinct)
