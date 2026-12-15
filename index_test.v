@@ -1310,7 +1310,16 @@ fn test_large_vlang_v_workspace_from_env() {
 		})
 	}
 
+	mut outline_bytes := u64(0)
+	for _, entry in app.symbol_index {
+		assert entry.compact
+		outline_bytes += u64(entry.outline.names.len) + u64(entry.outline.rows.cap) * sizeof(OutlineRow[u16])
+		outline_bytes += u64(entry.outline.wide.cap) * sizeof(OutlineRow[int])
+	}
+	assert outline_bytes > 0
+	eprintln('${app.symbol_index.len} files, ${outline_bytes} bytes of outline data')
 	preferences := app.query_workspace_symbols('Preferences')
+	assert app.fuzzy_uri_cache.len == 0
 	if preferences.len == 0 {
 		// The source-byte budget may stop before the file defining this symbol.
 		assert !app.index_is_complete()
@@ -1867,4 +1876,46 @@ fn test_shallow_index_source_byte_budget_is_reported_incomplete() {
 	assert !app.index_is_complete_for_scope(IndexScope{
 		dir: root
 	})
+}
+
+fn test_directory_lookup_tracks_add_remove_and_preserves_order() {
+	mut app := index_test_app()
+	root := index_test_tmpdir('dir_lookup')
+	defer { os.rmdir_all(root) or {} }
+	a := path_to_uri(os.join_path(root, 'a.v'))
+	b := path_to_uri(os.join_path(root, 'b.v'))
+	for uri in [b, a, path_to_uri(os.join_path(root, 'other', 'c.v'))] {
+		app.open_files[uri] = 'module main\nfn example() {}'
+		app.reindex_uri(uri)
+	}
+	previous := app.indexed_uris_in_dir(root)
+	assert previous == [a, b]
+	app.open_files[a] = 'module main\nfn edited() {}'
+	app.invalidate_index_uri(a)
+	assert app.index_dir_generation == app.index_generation
+	assert app.indexed_uris_in_dir(root) == [b]
+	app.reindex_uri(a)
+	assert app.index_dir_generation == app.index_generation
+	assert previous == [a, b]
+	assert app.indexed_uris_in_dir(root) == [a, b]
+	app.open_files.delete(a)
+	app.drop_index_uri(a)
+	assert app.indexed_uris_in_dir(root) == [b]
+	app.open_files[a] = 'module main'
+	app.reindex_uri(a)
+	assert app.indexed_uris_in_dir(root) == [a, b]
+}
+
+fn test_compact_completion_visibility_and_snippets() {
+	source := 'module lib\nfn local() {}\npub fn greet(name string) {}\npub const (\nanswer = 42\n)\n@[if debug]\nfn debug_only() {}\n'
+	entry := build_index_entry(source, .utf8, source.hash())
+	assert entry.has_conditional_module_completions
+	assert !entry.has_conditional_public_completions
+	assert entry.module_completions.map(it.label) == ['local', 'greet', 'answer']
+	exported := entry.module_completions.filter(it.is_public)
+	assert exported.map(it.label) == ['greet', 'answer']
+	assert exported[0].to_detail().insert_text_format or { 0 } == 2
+	assert exported[0].to_detail().insert_text or { '' } == 'greet(\${1:name})\$0'
+	assert entry.module_completions[0].to_detail().insert_text_format or { 0 } == 1
+	assert sizeof(IndexedCompletion) < sizeof(Detail)
 }

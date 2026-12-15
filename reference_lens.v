@@ -26,13 +26,36 @@ fn (mut app App) reference_lens_matches(data PresentationLensData, range LSPRang
 				return none
 			}
 			matched := app.semantic_candidate_fast(symbol, anchor, map[string]int{}, false,
-				false, -1, candidate, mut snapshots, false) or { return none }
+				false, -1, candidate, mut snapshots, false) or {
+				app.reference_lens_type_use(symbol, candidate, snapshots) or { return none }
+			}
 			if matched {
 				matches << candidate
 			}
 		}
 	}
 	return matches
+}
+
+// reference_lens_type_use decides a candidate the fast path leaves to the
+// compiler, such as `Game` in `Game.new()` or `SoundKind` in `SoundKind.paddle`.
+// V reserves capitalized names for types, so an unqualified capitalized use in
+// the lens scope names the declared type; anything else stays undecided.
+fn (app &App) reference_lens_type_use(symbol string, candidate Location, snapshots map[string]SemanticFileSnapshot) ?bool {
+	if symbol == '' || !symbol[0].is_capital() {
+		return none
+	}
+	snap := snapshots[candidate.uri] or { return none }
+	line := candidate.range.start.line
+	if line < 0 || line >= snap.lines.len {
+		return none
+	}
+	_, member, _ := member_qualifier_at_cursor(snap.lines[line], candidate.range.start.char,
+		app.position_encoding)
+	if member {
+		return none
+	}
+	return true
 }
 
 fn (app &App) reference_lens_command(data PresentationLensData, locations ?[]Location) Command {
@@ -52,14 +75,17 @@ fn (app &App) reference_lens_command(data PresentationLensData, locations ?[]Loc
 				}
 			}
 		}
-		if matches.len > 1 && app.client_name in ['Visual Studio Code', 'Visual Studio Code - Insiders']
-			&& app.position_encoding == .utf16 {
-			if arguments := vscode_find_references_arguments(data) {
-				return Command{
-					title:     title
-					command:   'editor.action.findReferences'
-					arguments: arguments
-				}
+	}
+	// VS Code peeks at references inline. Only a known single reference skips
+	// the peek and jumps directly; an uncounted lens peeks like a counted one.
+	single := if matches := locations { matches.len == 1 } else { false }
+	if !single && app.client_name in ['Visual Studio Code', 'Visual Studio Code - Insiders']
+		&& app.position_encoding == .utf16 {
+		if arguments := vscode_find_references_arguments(data) {
+			return Command{
+				title:     title
+				command:   'editor.action.findReferences'
+				arguments: arguments
 			}
 		}
 	}
@@ -159,4 +185,22 @@ fn (mut app App) show_reference_location(location Location) {
 		take_focus: true
 		selection:  location.range
 	}, escape_unicode: true))
+}
+
+// reference_lens_range anchors a reference lens on the name its usages share.
+// A static method's selection spans `Game.new`, but its calls name `new`.
+fn reference_lens_range(symbol DocumentSymbol) LSPRange {
+	range := symbol.selection_range
+	dot := symbol.name.last_index('.') or { return range }
+	if range.start.line != range.end.line
+		|| range.end.char - range.start.char != symbol.name.len {
+		return range
+	}
+	return LSPRange{
+		start: Position{
+			line: range.start.line
+			char: range.start.char + dot + 1
+		}
+		end:   range.end
+	}
 }

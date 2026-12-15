@@ -713,7 +713,7 @@ fn (mut app App) module_type_declaration(word Location, symbol string) ?Location
 		if os.dir(uri_to_path(uri)) != dir {
 			continue
 		}
-		for s in entry.doc_symbols {
+		for s in entry.symbols() {
 			if s.name == symbol && s.kind in type_declaration_kinds {
 				found << Location{
 					uri:   uri
@@ -1267,7 +1267,7 @@ fn (mut app App) line_at(loc Location) string {
 // index_doc_symbols returns the declarations that the index holds for `uri`.
 fn (mut app App) index_doc_symbols(uri string) []DocumentSymbol {
 	if entry := app.symbol_index[uri] {
-		return entry.doc_symbols
+		return entry.symbols()
 	}
 	return []DocumentSymbol{}
 }

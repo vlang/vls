@@ -328,3 +328,37 @@ fn test_presentation_struct_field_threshold_includes_boundary_and_master_gate() 
 	first := defaults[0].command or { panic('missing empty-struct lens') }
 	assert first.title == '0 fields'
 }
+
+fn test_vscode_uncounted_reference_lens_peeks_references() {
+	mut app := presentation_test_app()
+	app.client_name = 'Visual Studio Code'
+	app.supports_show_document = true
+	data := PresentationLensData{
+		uri:      'file:///tmp/game/main.v'
+		position: Position{
+			line: 2
+			char: 7
+		}
+		kind:     'references'
+	}
+	uncounted := app.reference_lens_command(data, none)
+	assert uncounted.title == 'Find references'
+	assert uncounted.command == 'editor.action.findReferences'
+	single := app.reference_lens_command(data, [Location{ uri: data.uri }])
+	assert single.title == '1 reference'
+	assert single.command == 'vls.pickReferences'
+}
+
+fn test_static_method_reference_lens_anchors_on_method_name() {
+	content := 'module main\n\nfn Game.new() {}\n'
+	symbols := encode_document_symbols(parse_document_symbols(content), content.split_into_lines(),
+		.utf16)
+	method := symbols.filter(it.name == 'Game.new')
+	assert method.len == 1
+	range := reference_lens_range(method[0])
+	assert range.start == Position{
+		line: 2
+		char: 8
+	}
+	assert range.end == method[0].selection_range.end
+}

@@ -16,6 +16,24 @@ environment variable.
 
 Otherwise, you can set the path to the vls binary in your editor's settings.
 
+### Finding the V compiler
+
+VLS resolves the V compiler in this order:
+
+1. `VLS_V_COMMAND` when set (a path, a `.bat`/`.cmd` launcher shim, or a bare
+   name resolved through `PATH`; on Windows a missing `.exe` suffix is added
+   when the `.exe` sibling exists).
+2. `v` on `PATH` (with Windows executable-suffix handling).
+
+A `.bat`/`.cmd` shim is unwrapped to the real compiler so `vlib` lookups work.
+When no compiler is found, VLS answers with empty results and shows
+`vls: the V compiler (v) was not found on PATH`.
+
+Persistent diagnostics cache lives under an OS-appropriate directory
+(`%LOCALAPPDATA%\vls\check-diag` on Windows,
+`~/Library/Caches/vls/check-diag` on macOS, `$XDG_CACHE_HOME/vls/check-diag`
+or `~/.cache/vls/check-diag` elsewhere; `VLS_DIAG_CACHE_DIR` overrides it).
+
 ### Installing VLS for your editor
 
 - [Sublime Text](#sublime-text)

@@ -272,6 +272,17 @@ fn test_velvet_actions_make_mutable_refuses_fields_parameters_and_already_mutabl
 	assert velvet_action_test_find(mut app, content, 'x)', 'Make x mutable') == none
 }
 
+fn test_velvet_actions_make_mutable_ignores_words_in_commented_out_code() {
+	// Commenting out a block leaves the cursor on words that have no code
+	// under them: the comment-stripped line is shorter than the raw one, and
+	// used to be sliced past its end.
+	content := 'module main\nfn main() {\n// ab := 1\n// ab = 2\n\t// x = 3 // note\n}\n'
+	mut app := velvet_action_test_app(content)
+	assert velvet_action_test_find(mut app, content, 'ab := 1', 'Make ab mutable') == none
+	assert velvet_action_test_find(mut app, content, 'ab = 2', 'Make ab mutable') == none
+	assert velvet_action_test_find(mut app, content, 'note', 'Make note mutable') == none
+}
+
 fn test_velvet_actions_if_to_match_preserves_branch_bodies() {
 	content := "module main\nfn answer(x int) string {\n\tif x == 1 {\n\t\treturn 'one'\n\t} else if x == 2 {\n\t\t// keep this\n\t\treturn 'two'\n\t} else {\n\t\treturn 'other'\n\t}\n}\n"
 	mut app := velvet_action_test_app(content)
