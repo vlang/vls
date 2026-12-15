@@ -69,3 +69,53 @@ With empty client capabilities VLS advertised 28 top-level provider fields and V
 For example, VLS advertised code actions and code lenses, while VPLS advertised document
 colors and on-type formatting. The counts depend on capability negotiation. The checks above
 cover five methods and one edit scenario. They cannot verify a separate assertion suite.
+
+## Compact workspace outlines
+
+Run the comparison with periodic memory sampling enabled. The middle binary uses
+the compact workspace index. The first binary is the earlier optimized VLS at
+`48df65f`, labeled "VLS after" in the table above.
+
+```sh
+python3 -B benchmarks/v_repo_latency.py --memory /path/to/v /tmp/prior /tmp/vls /tmp/vpls
+VLS_VLANG_V_REPO=/path/to/v VTEST_ONLY_FN=test_large_vlang_v_workspace_from_env \
+  v -stats test index_test.v
+```
+
+The memory run samples RSS every 250 ms, after each group and after the last edit.
+Use the same compiler, build flags and VPLS compatibility change described above.
+The second command independently checks the index against a full file walk and
+counts name bytes and allocated row capacity. That count excludes paths, maps,
+allocator overhead, active files and temporary parser data.
+
+VLS follows the [VPLS symbol catalog][catalog]
+by storing each closed file's names together and selecting row widths per file.
+Rows use 16-bit offsets unless a name boundary or source position requires 32 bits.
+VLS stores child rows immediately after their parent and retains the compile-time guard.
+Search borrows names from these buffers, allocates matches and bounds ranked batches.
+Open files and modules requested by a shallow scan retain richer completion data.
+VLS keeps its existing file-count and source-byte limits. VPLS separately budgets
+12 MiB for its symbol catalog and can rescan uncached files.
+
+[catalog]: https://github.com/plos-clan/vpls/blob/72b8708/modules/server/symbol.v
+
+The full walk indexed 10,683 files. Names and rows occupied 6,477,139 bytes
+(6.18 MiB). The workspace search for `Preferences` populated no additional
+per-file search cache for those outlines.
+
+Each cell shows two fresh processes. The first prior VLS run was collected separately,
+then compact VLS and VPLS ran consecutively. The reverse run used all three servers
+consecutively under heavy system load.
+
+| Measurement | Prior VLS | Compact VLS | VPLS |
+| --- | ---: | ---: | ---: |
+| Highest sampled RSS (MiB) | 703.9 / 550.4 | 74.1 / 74.4 | 69.8 / 82.9 |
+| RSS after edits (MiB) | 703.9 / 550.4 | 63.1 / 64.8 | 69.8 / 82.9 |
+| Workspace target (s) | 38.38 / 54.89 | 18.86 / 17.62 | 1.33 / 1.29 |
+| Warm workspace symbols (ms) | 79 / 49 | 158 / 139 | 49 / 21 |
+| Edit + hover (ms) | 22.6 / 44.7 | 12.2 / 12.7 | 0.45 / 0.43 |
+| Checks passed per process | 65/65 | 65/65 | 65/65 |
+
+Sampled memory fell by 86–89% and was comparable to VPLS for this workload. Repeated
+workspace searches became slower as they now scan packed names without keeping normalized
+copies. The results do not measure long sessions with many active modules or documents.

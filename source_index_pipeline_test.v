@@ -162,7 +162,7 @@ fn test_source_index_cache_invalidates_same_size_disk_edits_without_mtime_change
 	result := restarted.run_recursive_index_refresh(source_index_test_job(restarted, root, cache, 2))
 	assert result.cache_hits == 0
 	assert result.reindexed == 1
-	assert result.entries[path_to_uri(path)].doc_symbols[0].name == 'bravo'
+	assert result.entries[path_to_uri(path)].symbols()[0].name == 'bravo'
 }
 
 fn test_source_index_merge_rejects_unwatched_edits_and_deletions_after_parsing() {
@@ -183,7 +183,7 @@ fn test_source_index_merge_rejects_unwatched_edits_and_deletions_after_parsing()
 	mut fresh := app.run_recursive_index_refresh(source_index_test_job(app, root, os.join_path(root, 'cache'), 4))
 	app.merge_index_refresh(mut fresh)
 	assert app.symbol_index.len == 1
-	assert app.symbol_index[path_to_uri(os.join_path(root, 'first.v'))].doc_symbols[0].name == 'bravo'
+	assert app.symbol_index[path_to_uri(os.join_path(root, 'first.v'))].symbols()[0].name == 'bravo'
 }
 
 fn test_source_index_cached_disk_never_overrides_an_open_buffer_or_uri_alias() {
@@ -214,7 +214,7 @@ fn test_source_index_cached_disk_never_overrides_an_open_buffer_or_uri_alias() {
 	mut restarted := App{}
 	warm := restarted.run_recursive_index_refresh(source_index_test_job(restarted, root, cache, 2))
 	assert warm.cache_hits == 1
-	assert warm.entries[uri].doc_symbols[0].name == 'disk_symbol'
+	assert warm.entries[uri].symbols()[0].name == 'disk_symbol'
 }
 
 fn test_source_index_cache_isolates_projects_versions_and_position_encodings() {
@@ -235,7 +235,7 @@ fn test_source_index_cache_isolates_projects_versions_and_position_encodings() {
 	mut second := App{ position_encoding: .utf8 }
 	encoded := second.run_recursive_index_refresh(source_index_test_job(second, root, cache, 2))
 	assert encoded.cache_hits == 0
-	assert encoded.entries[path_to_uri(os.join_path(root, 'main.v'))].doc_symbols[0].selection_range.start.char == 18
+	assert encoded.entries[path_to_uri(os.join_path(root, 'main.v'))].symbols()[0].selection_range.start.char == 18
 	mut third := App{ position_encoding: .utf16 }
 	separate := third.run_recursive_index_refresh(source_index_test_job(third, other, cache, 2))
 	assert separate.cache_hits == 0
@@ -397,7 +397,7 @@ fn test_source_index_public_walk_and_single_file_paths_honor_opt_in_and_open_ali
 	result := restarted.run_recursive_index_refresh(restarted.index_refresh_job(root))
 	assert result.cache_hits == 1
 	assert result.reindexed == 1
-	assert result.entries[uri].doc_symbols[0].name == 'disk_symbol'
+	assert result.entries[uri].symbols()[0].name == 'disk_symbol'
 }
 
 fn test_source_index_parallel_walk_keeps_byte_bounds_and_encoding_snapshot() {
@@ -416,7 +416,7 @@ fn test_source_index_parallel_walk_keeps_byte_bounds_and_encoding_snapshot() {
 	assert result.incomplete
 	assert result.skipped.len == 2
 	for _, entry in result.entries {
-		assert entry.doc_symbols[0].selection_range.start.char == 16
+		assert entry.symbols()[0].selection_range.start.char == 16
 	}
 	app.merge_index_refresh(mut result)
 	assert !app.index_is_complete_for_scope(IndexScope{ dir: root, recursive: true })

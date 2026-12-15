@@ -232,7 +232,7 @@ fn (mut app App) navigation_shape(typ NavigationType, mut cache map[string]Navig
 			entry := app.symbol_index[uri] or { continue }
 			if entry.module_name != indexed_module_name(typ.content) { continue }
 			source := app.index_source_for(uri) or { continue }
-			for symbol in entry.doc_symbols {
+			for symbol in entry.symbols() {
 				if symbol.kind != sym_kind_method
 					|| method_receiver_type(symbol.name) != typ.symbol.name.all_before('[') {
 					continue

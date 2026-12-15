@@ -4,6 +4,7 @@
 import argparse
 from pathlib import Path
 from statistics import median
+from threading import Event, Thread
 import subprocess
 import sys
 import tempfile
@@ -34,7 +35,15 @@ def rss(client):
     return int(output) / 1024
 
 
-def run(root, server, samples, cache):
+def sample_rss(client, stop, readings):
+    while not stop.wait(0.25):
+        try:
+            readings.append(rss(client))
+        except (subprocess.CalledProcessError, ValueError):
+            return  # The process exited between samples.
+
+
+def run(root, server, samples, cache, memory):
     path = root / "vlib/os/path_ops.v"
     source = path.read_text()
     line, text = next((i, s) for i, s in enumerate(source.splitlines()) if "read_file(src)" in s)
@@ -53,6 +62,11 @@ def run(root, server, samples, cache):
     print(server, flush=True)
     client = Client([str(server)], root, sys.stderr, timeout=120,
                     extra_env={"VLS_DIAG_CACHE_DIR": cache})
+    readings = []
+    stop = Event()
+    monitor = Thread(target=sample_rss, args=(client, stop, readings), daemon=True)
+    if memory:
+        monitor.start()
     try:
         reply = client.request("initialize", {
             "processId": None, "rootUri": root.as_uri(),
@@ -78,8 +92,10 @@ def run(root, server, samples, cache):
                 result = client.request(method, params)
                 timings.append((time.perf_counter() - start) * 1000)
                 hits += bool(valid(result))
+            current = rss(client)
+            readings.append(current)
             print(f"{method:30} first {timings[0]:9.3f} ms  warm p50 {median(timings[1:]):9.3f} ms"
-                  f"  correct {hits}/{len(timings)}  RSS {rss(client):.1f} MiB", flush=True)
+                  f"  correct {hits}/{len(timings)}  RSS {current:.1f} MiB", flush=True)
         # Alternate the actual callee at the same position. Include didChange
         # and require each hover to describe the current unsaved buffer.
         edits = []
@@ -95,7 +111,14 @@ def run(root, server, samples, cache):
             edits.append((time.perf_counter() - start) * 1000)
             hits += bool(result and f"fn {name}(" in str(result["contents"]))
         print(f"Edit + hover p50 {median(edits):.3f} ms  correct {hits}/{samples}", flush=True)
+        if memory:
+            current = rss(client)
+            readings.append(current)
+            print(f"Highest sampled RSS {max(readings):.1f} MiB, after edits {current:.1f} MiB")
     finally:
+        if memory:
+            stop.set()
+            monitor.join()
         client.close(False)
 
 
@@ -104,9 +127,11 @@ if __name__ == "__main__":
     parser.add_argument("root", type=Path)
     parser.add_argument("servers", nargs="+", type=Path)
     parser.add_argument("--samples", type=int, default=10)
+    parser.add_argument("--memory", action="store_true",
+                        help="Also sample server RSS every 250 ms and after the edit loop")
     args = parser.parse_args()
     if args.samples < 1:
         parser.error("--samples must be positive")
     for binary in args.servers:
         with tempfile.TemporaryDirectory() as directory:
-            run(args.root.resolve(), binary.resolve(), args.samples, directory)
+            run(args.root.resolve(), binary.resolve(), args.samples, directory, args.memory)

@@ -212,26 +212,16 @@ mut:
 	vdoc_index                          &VDocIndexCache = &VDocIndexCache{}
 }
 
-// FuzzyUriSymbols are one indexed file's prepared search keys, reused while
-// its content fingerprint is unchanged.
+// Active files with full entries also need a searchable outline.
 struct FuzzyUriSymbols {
 	fingerprint int
-	candidates  []WorkspaceSymbolCandidate
+	outline     FileOutline
 }
 
-// WorkspaceSymbolCandidate is one declaration prepared for fuzzy search.
-struct WorkspaceSymbolCandidate {
-	name       string
-	normalized string
-	uri        string
-	kind       int
-	sel        LSPRange
-}
-
-// FuzzySymbolsCache holds prepared search keys computed from the index once.
+// Keep only the stable traversal order across workspace queries.
 struct FuzzySymbolsCache {
-	generation  u64
-	candidates  []WorkspaceSymbolCandidate
+	generation u64
+	uris       []string
 }
 
 // FormatCacheEntry is a formatter answer for one source/compiler pair.
@@ -640,7 +630,7 @@ fn main() {
 		app.open_files[uri] = content
 		app.reindex_uri(uri)
 		if entry := app.symbol_index[uri] {
-			println(json2.encode(entry.doc_symbols))
+			println(json2.encode(entry.symbols()))
 		} else {
 			println('[]')
 		}
@@ -1571,6 +1561,9 @@ fn (mut app App) handle_requests[T](mut reader T) {
 					if doc_content := app.open_files[uri] {
 						app.write_notification(app.build_diagnostics_notification(uri, doc_content))
 					}
+				}
+				if app.open_files.len == 1 {
+					app.ensure_indexed_for_request(app.index_query_dirs())
 				}
 			}
 			.did_close {
@@ -2865,7 +2858,11 @@ fn (mut app App) on_initialized(_ Request) {
 	if !app.did_request_workspace_configuration {
 		app.request_workspace_configuration()
 	}
-	app.ensure_indexed_for_request(app.index_query_dirs())
+	// Starting the walk before didOpen would discard the entire first
+	// snapshot as soon as the client sends its first buffer.
+	if app.open_files.len > 0 {
+		app.ensure_indexed_for_request(app.index_query_dirs())
+	}
 	if !app.supports_dynamic_watched_files_registration {
 		log('VLS: client does not support dynamic watched-files registration; skipping watcher registration')
 		return

@@ -1310,7 +1310,16 @@ fn test_large_vlang_v_workspace_from_env() {
 		})
 	}
 
+	mut outline_bytes := u64(0)
+	for _, entry in app.symbol_index {
+		assert entry.compact
+		outline_bytes += u64(entry.outline.names.len) + u64(entry.outline.rows.cap) * sizeof(OutlineRow[u16])
+		outline_bytes += u64(entry.outline.wide.cap) * sizeof(OutlineRow[int])
+	}
+	assert outline_bytes > 0
+	eprintln('${app.symbol_index.len} files, ${outline_bytes} bytes of outline data')
 	preferences := app.query_workspace_symbols('Preferences')
+	assert app.fuzzy_uri_cache.len == 0
 	if preferences.len == 0 {
 		// The source-byte budget may stop before the file defining this symbol.
 		assert !app.index_is_complete()

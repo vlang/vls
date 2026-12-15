@@ -19,6 +19,8 @@ import time
 
 // IndexEntry is the parsed symbol information for one file.
 struct IndexEntry {
+	compact                            bool @[skip]
+	outline                            FileOutline @[skip]
 	fingerprint                        int // content.hash(); used to skip re-parsing unchanged files
 	module_name                        string
 	doc_symbols                        []DocumentSymbol  // hierarchical symbols (as parse_document_symbols returns)
@@ -30,6 +32,14 @@ struct IndexEntry {
 }
 
 fn (entry IndexEntry) condition_at(line int) CompileTimeCondition {
+	if entry.compact {
+		for i in 0 .. entry.outline.len() {
+			row := entry.outline.row(i)
+			if row.line == line { return row.guard }
+			if row.line > line { break }
+		}
+		return .none
+	}
 	return entry.conditional_lines[line] or { CompileTimeCondition.none }
 }
 
@@ -617,6 +627,10 @@ fn path_is_under_removed_root(path string, active_roots []string, removed_roots 
 // Disk-backed entries obey the same file-size and total-entry limits as workspace
 // walks, including when this function is reached through file-watcher events.
 fn (mut app App) reindex_uri(uri string, symbol_filter ...string) {
+	app.index_source_uri(uri, false, symbol_filter[0] or { '' })
+}
+
+fn (mut app App) index_source_uri(uri string, outline_only bool, symbol_filter string) {
 	if uri !in app.open_files && (source_index_cache_enabled() || source_index_workers() > 1) {
 		if open_uri := app.open_index_uris_by_path()[normalized_index_path(uri_to_path(uri))] {
 			app.reindex_uri(open_uri)
@@ -665,12 +679,12 @@ fn (mut app App) reindex_uri(uri string, symbol_filter ...string) {
 	}
 	// A targeted module walk needn't parse unopened files that cannot contain
 	// the requested declaration. A later full walk still indexes these files.
-	if symbol_filter.len > 0 && !content.contains(symbol_filter[0]) {
+	if symbol_filter != '' && !content.contains(symbol_filter) {
 		return
 	}
 	fp := content.hash()
 	if existing := app.symbol_index[uri] {
-		if existing.fingerprint == fp {
+		if existing.fingerprint == fp && (outline_only || !existing.compact) {
 			return
 		}
 	}
@@ -681,7 +695,9 @@ fn (mut app App) reindex_uri(uri string, symbol_filter ...string) {
 			app.index_skipped_uris[uri] = true
 			return
 		}
-		app.symbol_index[uri] = entry
+		app.symbol_index[uri] = if outline_only { entry.as_outline() } else { entry }
+	} else if outline_only && uri !in app.open_files {
+		app.symbol_index[uri] = build_outline_entry(content, app.position_encoding, fp)
 	} else {
 		app.symbol_index[uri] = build_index_entry(content, app.position_encoding, fp)
 	}
@@ -985,18 +1001,11 @@ fn (mut app App) ensure_dirs_indexed(dirs []string) {
 				}
 				bytes_seen += size
 			}
-			if uri in app.symbol_index {
-				// Already indexed: on a refresh walk, re-read from disk so edits to
-				// unopened files are picked up (the fingerprint check skips work
-				// when the content is unchanged).
-				app.reindex_uri(uri)
-				continue
-			}
-			if app.symbol_index.len >= index_max_files {
+			if uri !in app.symbol_index && app.symbol_index.len >= index_max_files {
 				app.index_incomplete_scopes[scope] = true
 				break
 			}
-			app.reindex_uri(uri)
+			app.index_source_uri(uri, true, '')
 		}
 		app.indexed_dirs[dir] = true
 		app.indexed_dir_walk_ms[dir] = time.now().unix_milli()
@@ -1110,7 +1119,7 @@ fn (mut app App) ensure_dir_shallow_indexed(dir string, filters ...ShallowIndexF
 		if is_indexed {
 			// Already indexed: on a throttled refresh re-read from disk so external
 			// edits to unopened siblings are picked up (fingerprint skips no-ops).
-			if refresh {
+			if refresh || (filter.symbol == '' && app.symbol_index[uri].compact) {
 				app.reindex_uri(uri)
 			}
 			continue
@@ -1385,7 +1394,7 @@ fn (mut scheduler IndexRefreshScheduler) take_results() []IndexRefreshResult {
 		scheduler.outstanding.delete(result.dir)
 	}
 	finished := scheduler.results.clone()
-	scheduler.results.clear()
+	scheduler.results = []IndexRefreshResult{}
 	return finished
 }
 
@@ -1537,14 +1546,20 @@ fn (mut app App) run_recursive_index_refresh(job IndexRefreshJob) IndexRefreshRe
 	}, mut files)
 	result.incomplete = !walk_complete
 	mut entries := map[string]IndexEntry{}
-	mut present := map[string]bool{}
-	for f in files {
-		present[index_uri_for_path(f, job.open_uris_by_path)] = true
+	if job.fingerprints.len <= job.open_uris.len && job.parse_workers == 1 && job.cache_directory == '' {
+		entries.reserve(u32(files.len + job.open_uris.len))
 	}
 	// Reconcile before the file loop, while `walk_complete` still says whether
 	// every file of the directory was seen: an incomplete walk could simply not
 	// have reached a file that is still there (see reconcile_indexed_dir).
-	if walk_complete {
+	if walk_complete && job.fingerprints.len > 0 {
+		mut present := map[string]bool{}
+		for f in files {
+			uri := index_uri_for_path(f, job.open_uris_by_path)
+			if uri in job.fingerprints {
+				present[uri] = true
+			}
+		}
 		dir_norm := job.dir.replace('\\', '/')
 		for uri, _ in job.fingerprints {
 			if uri in present || uri in job.open_uris {
@@ -1617,7 +1632,7 @@ fn (mut app App) index_refresh_file(uri string, job IndexRefreshJob, mut result 
 		result.skipped << uri
 		return true, bs
 	}
-	entries[uri] = build_index_entry(content, job.position_encoding, fingerprint)
+	entries[uri] = build_outline_entry(content, job.position_encoding, fingerprint)
 	result.reindexed++
 	return false, bs
 }
@@ -1655,7 +1670,17 @@ fn (mut app App) merge_index_refresh(mut result IndexRefreshResult) {
 		// which is what a complete walk of it would have recorded.
 		result.incomplete = true
 	}
-	if result.entries.len > 0 {
+	// On the first serial walk the worker already owns a complete map
+	// except for open buffers. Transfer it without copying every row.
+	if result.entries.len > 0 && result.source_states.len == 0
+		&& app.symbol_index.len <= app.open_files.len
+		&& app.symbol_index.keys().all(it in app.open_files) {
+		app.index_generation += u64(result.entries.len)
+		for uri, entry in app.symbol_index {
+			result.entries[uri] = entry
+		}
+		app.symbol_index = result.entries.move()
+	} else if result.entries.len > 0 {
 		// Pre-size once, for the same reason ensure_dirs_indexed does.
 		app.symbol_index.reserve(u32(index_reserve_target(app.symbol_index.len, result.entries.len)))
 	}
@@ -1844,7 +1869,7 @@ fn (app &App) query_module_fn_completions(module_name string, exclude_uri string
 		// Free functions are the kind-3 subset of the module completions;
 		// filtering at query time avoids storing a duplicated item list
 		// per file in the index.
-		for item in entry.module_completions {
+		for item in app.completion_entries(uri, entry) {
 			if item.kind == 3 {
 				items << item.to_detail()
 			}
@@ -1926,112 +1951,69 @@ fn (mut app App) ensure_loose_file_dirs_shallow_indexed() {
 // symbol, including struct fields and enum members as `Parent.child`. The
 // index must already be populated.
 fn (mut app App) query_workspace_symbols(query string) []WorkspaceSymbol {
-	prepared := app.prepared_workspace_symbols()
+	if app.fuzzy_symbols_cache.generation != app.index_generation
+		|| app.fuzzy_symbols_cache.uris.len != app.symbol_index.len {
+		mut uris := app.symbol_index.keys()
+		uris.sort()
+		app.fuzzy_symbols_cache = FuzzySymbolsCache{app.index_generation, uris}
+	}
 	mut results := []WorkspaceSymbol{cap: workspace_symbol_budget}
 	mut seen := map[string]bool{}
-	seen.reserve(u32(workspace_symbol_budget * 2))
-	if query == '' {
-		for c in prepared.candidates {
-			add_workspace_symbol(mut results, mut seen, c.name, c.kind, c.uri, c.sel)
-			if results.len >= workspace_symbol_budget { break }
-		}
-		return results
-	}
 	nq := fuzzy_normalize(query)
-	use_fuzzy_recall := nq.len >= 3
 	query_tris := fuzzy_trigrams(nq)
-	// Most names do not match. Avoid reserving the entire workspace per keystroke.
 	mut ranked := []FuzzyRankedSymbol{cap: workspace_symbol_budget}
-	for c in prepared.candidates {
-		fuzzy_rank_prepared(mut ranked, c.name, c.normalized, c.uri, c.kind, c.sel, nq,
-			query_tris, use_fuzzy_recall)
+	for uri in app.fuzzy_symbols_cache.uris {
+		entry := app.symbol_index[uri] or { continue }
+		outline := app.search_outline(uri, entry)
+		mut parent := ''
+		mut child_offset := 0
+		for i in 0 .. outline.len() {
+			row := outline.row(i)
+			raw := outline.name(i)
+			child := row.child()
+			offset := outline_match_offset(raw, nq, if child { child_offset } else { 0 })
+			if !child {
+				parent = raw
+				child_offset = if offset < nq.len && nq[offset] == `.` { offset + 1 } else { offset }
+			}
+			if offset != nq.len { continue }
+			name := if child { '${parent}.${raw}' } else { raw.clone() }
+			if query == '' {
+				add_workspace_symbol(mut results, mut seen, name, int(row.kind), uri, row.selection())
+				if results.len >= workspace_symbol_budget { return results }
+				continue
+			}
+			fuzzy_rank_prepared(mut ranked, name, fuzzy_normalize(name), uri, int(row.kind),
+				row.selection(), nq, query_tris, nq.len >= 3)
+			if ranked.len >= workspace_symbol_budget * 2 {
+				trim_ranked_symbols(mut ranked)
+			}
+		}
 	}
 	ranked.sort_with_compare(fuzzy_rank_compare)
 	for r in ranked {
-		if results.len >= workspace_symbol_budget {
-			break
-		}
+		if results.len >= workspace_symbol_budget { break }
 		add_workspace_symbol(mut results, mut seen, r.name, r.kind, r.uri, r.sel)
 	}
 	return results
 }
 
-// Cache normalized names by file fingerprint. Flatten in URI order for
-// deterministic results, including empty queries.
-fn (mut app App) prepared_workspace_symbols() FuzzySymbolsCache {
-	cached := app.fuzzy_symbols_cache
-	if cached.generation == app.index_generation && cached.candidates.len > 0 {
-		return cached
-	}
-	mut uris := app.symbol_index.keys()
-	uris.sort()
-	// Count symbols first so the flat lists are allocated once. Growing them
-	// by repeated doubling fragments the Windows GC heap and aborts large
-	// workspaces with `GC_alloc_large`.
-	mut total_syms := 0
-	for uri in uris {
-		entry := app.symbol_index[uri] or { continue }
-		total_syms += entry.doc_symbols.len
-		for sym in entry.doc_symbols {
-			total_syms += sym.children.len
+// The rank comparator ends with the same identity fields as add_workspace_symbol.
+// Deduplicate before keeping the best batch so repeated hits cannot crowd out
+// distinct results. Later batches can still displace any retained match.
+fn trim_ranked_symbols(mut ranked []FuzzyRankedSymbol) {
+	ranked.sort_with_compare(fuzzy_rank_compare)
+	mut kept := 0
+	for item in ranked {
+		if kept > 0 {
+			previous := ranked[kept - 1]
+			if fuzzy_rank_compare(&previous, &item) == 0 { continue }
 		}
+		ranked[kept] = item
+		kept++
+		if kept == workspace_symbol_budget { break }
 	}
-	mut candidates := []WorkspaceSymbolCandidate{cap: if total_syms > 0 { total_syms } else { 16 }}
-	// Drop prepared keys of files the index no longer holds.
-	for key in app.fuzzy_uri_cache.keys() {
-		if key !in app.symbol_index {
-			app.fuzzy_uri_cache.delete(key)
-		}
-	}
-	// Bound the per-file cache like the occurrence cache: a large workspace
-	// would otherwise retain a prepared entry per file for the whole session.
-	if app.fuzzy_uri_cache.len > index_max_occ_entries {
-		app.evict_fuzzy_uri_cache()
-	}
-	// Pre-size so inserting thousands of entries does not repeatedly double
-	// the backing store (GC_alloc_large abort on big trees, Windows).
-	if app.fuzzy_uri_cache.len < uris.len {
-		app.fuzzy_uri_cache.reserve(u32(uris.len))
-	}
-	for uri in uris {
-		entry := app.symbol_index[uri] or { continue }
-		if per_uri := app.fuzzy_uri_cache[uri] {
-			if per_uri.fingerprint == entry.fingerprint {
-				candidates << per_uri.candidates
-				continue
-			}
-		}
-		mut uri_candidates := []WorkspaceSymbolCandidate{}
-		for sym in entry.doc_symbols {
-			add_prepared_symbol(mut uri_candidates, sym.name, sym.kind, uri, sym.selection_range)
-			for child in sym.children {
-				add_prepared_symbol(mut uri_candidates, '${sym.name}.${child.name}',
-					child.kind, uri, child.selection_range)
-			}
-		}
-		app.fuzzy_uri_cache[uri] = FuzzyUriSymbols{
-			fingerprint: entry.fingerprint
-			candidates:  uri_candidates
-		}
-		candidates << uri_candidates
-	}
-	app.fuzzy_symbols_cache = FuzzySymbolsCache{
-		generation:  app.index_generation
-		candidates:  candidates
-	}
-	return app.fuzzy_symbols_cache
-}
-
-fn add_prepared_symbol(mut candidates []WorkspaceSymbolCandidate,
-	name string, kind int, uri string, sel LSPRange) {
-	normalized := fuzzy_normalize(name)
-	candidates << WorkspaceSymbolCandidate{
-		name:       name
-		normalized: normalized
-		uri:        uri
-		kind:       kind
-		sel:        sel
-	}
+	ranked.trim(kept)
 }
 
 // find_indexed_doc_in_scope returns the vdoc comment for `name`. When
@@ -2053,7 +2035,7 @@ fn (app &App) find_indexed_doc_in_scope(name string, cur_dir string, scope_root 
 				continue
 			}
 			entry := app.symbol_index[uri] or { continue }
-			if doc := entry.docs[name] {
+			if doc := app.entry_doc(entry, uri, name) {
 				if doc != '' {
 					return doc
 				}
@@ -2068,7 +2050,7 @@ fn (app &App) find_indexed_doc_in_scope(name string, cur_dir string, scope_root 
 				continue
 			}
 			entry := app.symbol_index[uri] or { continue }
-			if doc := entry.docs[name] {
+			if doc := app.entry_doc(entry, uri, name) {
 				if doc != '' {
 					return doc
 				}
@@ -2086,7 +2068,7 @@ fn (app &App) find_indexed_doc_in_scope(name string, cur_dir string, scope_root 
 			continue
 		}
 		entry := app.symbol_index[uri] or { continue }
-		if doc := entry.docs[name] {
+		if doc := app.entry_doc(entry, uri, name) {
 			if doc != '' {
 				return doc
 			}
@@ -2125,7 +2107,7 @@ fn (app &App) find_indexed_fn(name string, include_tests bool, dirs []string) ?(
 			continue
 		}
 		entry := app.symbol_index[uri] or { continue }
-		for sym in entry.doc_symbols {
+		for sym in entry.symbols() {
 			if sym.kind != sym_kind_function && sym.kind != sym_kind_method {
 				continue
 			}

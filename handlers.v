@@ -1236,7 +1236,7 @@ fn (mut app App) module_const_hover(uri string, content string, module_name stri
 		indexed_entry := app.symbol_index[indexed_uri] or { continue }
 		source := app.index_source_for(indexed_uri) or { continue }
 		source_lines := source.split_into_lines()
-		for symbol in indexed_entry.doc_symbols {
+		for symbol in indexed_entry.symbols() {
 			if symbol.kind != sym_kind_constant || symbol.name != name {
 				continue
 			}
@@ -1275,7 +1275,7 @@ fn (mut app App) indexed_enum_member_declaration(uri string, content string, typ
 		}
 		source := app.index_source_for(indexed_uri) or { continue }
 		source_lines := source.split_into_lines()
-		for symbol in entry.doc_symbols {
+		for symbol in entry.symbols() {
 			if symbol.kind != sym_kind_enum || symbol.name != type_name {
 				continue
 			}
@@ -3305,7 +3305,7 @@ fn (mut app App) function_return_type_raw(uri string, content string, candidate 
 		if entry.module_name != expected_module {
 			continue
 		}
-		for symbol in entry.doc_symbols {
+		for symbol in entry.symbols() {
 			if symbol.kind != sym_kind_function || extract_simple_fn_name(symbol.name) != fn_name
 				|| !source_declaration_is_public(indexed_uri, symbol, app) {
 				continue
@@ -3340,7 +3340,7 @@ fn (mut app App) module_function_return_type_raw(uri string, content string, fn_
 	for indexed_uri in app.indexed_uris_in_dir(dir) {
 		entry := app.symbol_index[indexed_uri] or { continue }
 		if entry.module_name != module_name
-			|| !entry.doc_symbols.any(it.kind == sym_kind_function && it.name == fn_name) {
+			|| !entry.symbols().any(it.kind == sym_kind_function && it.name == fn_name) {
 			continue
 		}
 		source := app.index_source_for(indexed_uri) or { continue }
@@ -3706,7 +3706,7 @@ fn (mut app App) indexed_method_symbols(uri string, content string, receiver_typ
 		mut source_lines := []string{}
 		mut file_occurrences := map[string][]TokenOccurrence{}
 		mut source_loaded := false
-		for symbol in entry.doc_symbols {
+		for symbol in entry.symbols() {
 			if symbol.kind != sym_kind_method || method_receiver_type(symbol.name) != type_name {
 				continue
 			}
@@ -3916,14 +3916,14 @@ fn (mut app App) indexed_struct_field_completions_visited(uri string, content st
 	for indexed_uri in app.indexed_uris_in_dir(dir) {
 		entry := app.symbol_index[indexed_uri] or { continue }
 		if entry.module_name != expected_module || os.file_name(uri_to_path(indexed_uri)) !in active_names
-			|| !entry.doc_symbols.any(it.kind == sym_kind_struct && normalize_receiver_type(it.name) == type_name) {
+			|| !entry.symbols().any(it.kind == sym_kind_struct && normalize_receiver_type(it.name) == type_name) {
 			continue
 		}
 		source := app.index_source_for(indexed_uri) or { continue }
 		source_lines := source.split_into_lines()
 		code_lines := source_code_lines(source)
 		declaration_imports := parse_import_aliases(source)
-		for symbol in entry.doc_symbols {
+		for symbol in entry.symbols() {
 			if symbol.kind != sym_kind_struct || normalize_receiver_type(symbol.name) != type_name {
 				continue
 			}
@@ -4200,7 +4200,7 @@ fn (mut app App) indexed_enum_members(uri string, content string, type_name stri
 		if entry.module_name != expected_module {
 			continue
 		}
-		for symbol in entry.doc_symbols {
+		for symbol in entry.symbols() {
 			if symbol.kind == sym_kind_enum && symbol.name == name {
 				return symbol.children.filter(it.kind == sym_kind_enum_member).map(Detail{
 					kind:   20 // CompletionItemKind.EnumMember
@@ -4971,7 +4971,7 @@ fn update_expression_delimiter_depth(line string, initial_depth int) int {
 	return depth
 }
 
-enum CompileTimeCondition {
+enum CompileTimeCondition as u8 {
 	none
 	attribute
 	block
@@ -7240,7 +7240,7 @@ fn (mut app App) cached_definition_symbols(key string, dir string, expected_modu
 		if entry.module_name != expected_module {
 			continue
 		}
-		for sym in entry.doc_symbols {
+		for sym in entry.symbols() {
 			if !source_definition_kind_is_supported(sym.kind) {
 				continue
 			}
@@ -8098,7 +8098,7 @@ fn (mut app App) handle_document_symbols(request Request) Response {
 	if entry := app.symbol_index[uri] {
 		return Response{
 			id:     request.id
-			result: entry.doc_symbols
+			result: entry.symbols()
 		}
 	}
 	content := app.open_files[uri] or { '' }
