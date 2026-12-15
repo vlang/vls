@@ -140,6 +140,23 @@ fn test_extract_function_refuses_an_untyped_name() {
 	assert app.build_extract_function_action(uri, content, xtr_range(content, 4, 4)) == none
 }
 
+fn test_extract_function_handles_a_selection_ending_on_the_last_empty_line() {
+	// A selection that runs to the end of a file ending in a newline stops on
+	// the empty line after it, which `split_into_lines` does not return.
+	content := 'module main\n\nfn run(a int) {\n\tprintln(a)\n}\n\n// trailing note\n'
+	to_end := LSPRange{
+		start: Position{
+			line: 6
+			char: 0
+		}
+		end:   Position{
+			line: 7
+			char: 0
+		}
+	}
+	assert !xtr_offered('last_line', content, to_end)
+}
+
 fn test_extract_function_refuses_an_empty_selection() {
 	empty := LSPRange{
 		start: Position{
