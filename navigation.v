@@ -105,7 +105,7 @@ fn (mut app App) navigation_named_type(uri string, content string, typ string) ?
 		app.reindex_uri(uri)
 		entry := app.symbol_index[uri] or { return none }
 		mut matches := []NavigationType{}
-		for symbol in entry.doc_symbols {
+		for symbol in entry.symbols() {
 			if symbol.name.all_before('[') != name { continue }
 			node := navigation_type_from_symbol(uri, content, symbol) or { continue }
 			if entry.condition_at(symbol.range.start.line) != .none { return none }
@@ -136,7 +136,7 @@ fn (mut app App) navigation_named_type(uri string, content string, typ string) ?
 		if entry.module_name != module_name { continue }
 		source := app.index_source_for(candidate_uri) or { continue }
 		lines := source_code_lines(source)
-		for symbol in entry.doc_symbols {
+		for symbol in entry.symbols() {
 			if symbol.name.all_before('[') != simple { continue }
 			node := navigation_type_from_symbol(candidate_uri, source, symbol) or { continue }
 			if entry.condition_at(symbol.range.start.line) != .none { return none }
@@ -310,7 +310,7 @@ fn (mut app App) navigation_types(uri string, target NavigationType) []Navigatio
 			&& os.file_name(uri_to_path(indexed_uri)) !in active {
 			continue
 		}
-		for symbol in entry.doc_symbols {
+		for symbol in entry.symbols() {
 			node := navigation_type_from_symbol(indexed_uri, source, symbol) or { continue }
 			key := navigation_key(node)
 			if entry.condition_at(symbol.range.start.line) != .none || key in seen {
