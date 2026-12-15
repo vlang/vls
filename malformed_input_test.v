@@ -1,0 +1,269 @@
+// Copyright (c) 2025 Alexander Medvednikov. All rights reserved.
+// Use of this source code is governed by a GPL license that can be found in the LICENSE file.
+module main
+
+import json2
+import os
+
+// Adversarial client positions: negative, past-EOF, and huge. One bad position
+// must never panic the server process: every entry point below answers
+// gracefully with none, an empty list, or a null response.
+const malformed_probe_positions = [
+	Position{ line: -1, char: 0 },
+	Position{ line: 0, char: -1 },
+	Position{ line: -3, char: -7 },
+	Position{ line: 1000000, char: 0 },
+	Position{ line: 0, char: 1000000 },
+	Position{ line: 1000000, char: 1000000 },
+	// Past the end of the ten-line fixture below.
+	Position{ line: 100, char: 0 },
+]
+
+const malformed_fixture_source = 'module main\n\nfn helper() int {\n\treturn 1\n}\n\nfn main() {\n\tx := helper()\n\tprintln(x)\n}\n'
+
+fn malformed_mkdir_all(path string) {
+	os.mkdir_all(path) or {
+		assert false, 'Failed to create directory ${path}: ${err}'
+		return
+	}
+}
+
+fn malformed_write_file(path string, content string) {
+	os.write_file(path, content) or {
+		assert false, 'Failed to write file ${path}: ${err}'
+		return
+	}
+}
+
+fn malformed_create_app() &App {
+	temp_dir := os.join_path(os.temp_dir(), 'vls_malformed_${os.getpid()}')
+	os.mkdir_all(temp_dir) or {
+		assert false, 'Failed to create test temp dir: ${err}'
+		return &App{
+			text:       ''
+			open_files: map[string]string{}
+			temp_dir:   temp_dir
+		}
+	}
+	return &App{
+		text:       ''
+		open_files: map[string]string{}
+		temp_dir:   temp_dir
+	}
+}
+
+fn malformed_cleanup_app(app &App) {
+	os.rmdir_all(app.temp_dir) or {}
+}
+
+fn malformed_open_fixture(mut app App) string {
+	dir := os.join_path(app.temp_dir, 'malformed')
+	malformed_mkdir_all(dir)
+	path := os.join_path(dir, 'main.v')
+	malformed_write_file(path, malformed_fixture_source)
+	uri := path_to_uri(path)
+	app.open_files[uri] = malformed_fixture_source
+	return uri
+}
+
+fn malformed_pos_request(id int, method string, uri string, pos Position) Request {
+	return Request{
+		id:     id
+		method: method
+		params: json2.encode(Params{
+			text_document: TextDocumentIdentifier{
+				uri: uri
+			}
+			position:      pos
+		}, escape_unicode: true)
+	}
+}
+
+// with_unusable_compiler points VLS_V_COMMAND at a path that cannot be spawned,
+// so every compiler-backed path must degrade instead of hanging the test. The
+// retired-lookup test proves this fails fast on all platforms.
+fn with_unusable_compiler() string {
+	previous := os.getenv('VLS_V_COMMAND')
+	os.setenv('VLS_V_COMMAND', os.join_path(os.temp_dir(), 'vls_no_such_compiler'), true)
+	return previous
+}
+
+fn malformed_restore_compiler(previous string) {
+	if previous == '' {
+		os.unsetenv('VLS_V_COMMAND')
+	} else {
+		os.setenv('VLS_V_COMMAND', previous, true)
+	}
+}
+
+fn test_malformed_positions_degrade_gracefully() {
+	previous := with_unusable_compiler()
+	defer {
+		malformed_restore_compiler(previous)
+	}
+	mut app := malformed_create_app()
+	defer {
+		malformed_cleanup_app(app)
+	}
+	uri := malformed_open_fixture(mut app)
+	line_count := malformed_fixture_source.split_into_lines().len
+	for i, pos in malformed_probe_positions {
+		if _ := app.resolve_indexed_definition(uri, pos) {
+			assert false, 'malformed ${pos} resolved a definition'
+		}
+		if _ := app.hover_at(uri, pos) {
+			assert false, 'malformed ${pos} produced hover'
+		}
+		assert app.get_word_at_position(uri, pos.line, pos.char) == '', 'malformed ${pos} named a word'
+		assert app.word_prefix_at_cursor(uri, pos) == '', 'malformed ${pos} had a prefix'
+		if pos.char < 0 || pos.line < 0 || pos.line >= line_count {
+			assert app.indexed_completions(uri, pos).items.len == 0, 'malformed ${pos} completed'
+		} else {
+			// A huge column clamps to end-of-line and completes like EOL:
+			// graceful, never a panic.
+			_ := app.indexed_completions(uri, pos).items
+		}
+		refs := app.find_references(Request{
+			id:     800 + i
+			method: 'textDocument/references'
+			params: json2.encode(ReferenceParams{
+				text_document: TextDocumentIdentifier{
+					uri: uri
+				}
+				position:      pos
+				context:       ReferenceContext{}
+			}, escape_unicode: true)
+		})
+		assert refs.result == ResponseResult('null'), 'malformed ${pos} listed references'
+		if _ := app.prepare_rename_request(malformed_pos_request(900 + i, 'textDocument/prepareRename',
+			uri, pos))
+		{
+			assert false, 'malformed ${pos} prepared a rename'
+		}
+		for method in [Method.hover, .definition, .completion] {
+			resp := app.operation_at_pos(method, malformed_pos_request(1000 + i * 10 + int(method),
+				method.str(), uri, pos))
+			if method == .completion {
+				if pos.line < 0 || pos.char < 0 {
+					// The negative-position guard answers before completion runs.
+					assert resp.result == ResponseResult('null'), 'malformed ${pos} broke completion'
+				} else {
+					assert resp.result is CompletionList, 'malformed ${pos} broke completion'
+				}
+			} else {
+				assert resp.result == ResponseResult('null'), 'malformed ${pos} answered ${method}'
+			}
+		}
+		sel := app.handle_selection_range(Request{
+			id:     1100 + i
+			method: 'textDocument/selectionRange'
+			params: json2.encode(SelectionRangeParams{
+				text_document: TextDocumentIdentifier{
+					uri: uri
+				}
+				positions:     [pos]
+			}, escape_unicode: true)
+		})
+		assert sel.result is []SelectionRange, 'malformed ${pos} broke selectionRange'
+		ranges := sel.result as []SelectionRange
+		assert ranges.len == 1, 'malformed ${pos} lost its echo range'
+		sem := app.handle_semantic_tokens_range(Request{
+			id:     1200 + i
+			method: 'textDocument/semanticTokens/range'
+			params: json2.encode(SemanticTokensRangeParams{
+				text_document: TextDocumentIdentifier{
+					uri: uri
+				}
+				range:         LSPRange{
+					start: pos
+					end:   pos
+				}
+			}, escape_unicode: true)
+		})
+		assert sem.result is SemanticTokens, 'malformed ${pos} broke semanticTokens/range'
+		tokens := sem.result as SemanticTokens
+		assert tokens.data.len == 0, 'malformed ${pos} tokenized an empty range'
+		hl := app.handle_document_highlight(malformed_pos_request(1300 + i, 'textDocument/documentHighlight',
+			uri, pos))
+		assert hl.result is []DocumentHighlight, 'malformed ${pos} broke documentHighlight'
+	}
+}
+
+fn test_malformed_positions_on_unknown_uri_degrade_gracefully() {
+	previous := with_unusable_compiler()
+	defer {
+		malformed_restore_compiler(previous)
+	}
+	mut app := malformed_create_app()
+	defer {
+		malformed_cleanup_app(app)
+	}
+	uri := 'file:///vls_no_such_dir_${os.getpid()}/main.v'
+	pos := Position{ line: 0, char: 0 }
+	if _ := app.resolve_indexed_definition(uri, pos) {
+		assert false, 'unknown uri resolved a definition'
+	}
+	if _ := app.hover_at(uri, pos) {
+		assert false, 'unknown uri produced hover'
+	}
+	assert app.get_word_at_position(uri, 0, 0) == '', 'unknown uri named a word'
+	refs := app.find_references(Request{
+		id:     1
+		method: 'textDocument/references'
+		params: json2.encode(ReferenceParams{
+			text_document: TextDocumentIdentifier{
+				uri: uri
+			}
+			position:      pos
+			context:       ReferenceContext{}
+		}, escape_unicode: true)
+	})
+	assert refs.result == ResponseResult('null'), 'unknown uri listed references'
+	resp := app.operation_at_pos(.hover, malformed_pos_request(2, 'textDocument/hover', uri,
+		pos))
+	assert resp.id == 2, 'unknown uri lost the request id'
+	assert resp.result == ResponseResult('null'), 'unknown uri answered hover'
+}
+
+fn test_malformed_params_become_invalid_params_errors() {
+	for method in [Method.completion, .hover, .definition, .references, .rename, .code_action,
+		.inlay_hint, .semantic_tokens_range, .selection_range, .formatting, .document_symbols,
+		.folding_range] {
+		if err_msg := validate_request_params(method, 'not json{{{') {
+			assert err_msg.len > 0, '${method} reported an empty error'
+		} else {
+			assert false, '${method} accepted garbage params'
+		}
+		if err_msg := validate_request_params(method, '{}') {
+			assert err_msg.len > 0, '${method} reported an empty error'
+		} else {
+			assert false, '${method} accepted params without a uri'
+		}
+	}
+	// A workspace query carries no uri: garbage still fails, while an empty
+	// object stays valid.
+	if err_msg := validate_request_params(.workspace_symbol, 'not json{{{') {
+		assert err_msg.len > 0, 'workspace_symbol reported an empty error'
+	} else {
+		assert false, 'workspace_symbol accepted garbage params'
+	}
+	if _ := validate_request_params(.workspace_symbol, '{}') {
+		assert false, 'workspace_symbol rejected an empty query'
+	}
+	// Undecodable params never reach a handler: the dispatch answers null.
+	mut app := malformed_create_app()
+	defer {
+		malformed_cleanup_app(app)
+	}
+	for method in [Method.hover, .definition, .completion] {
+		resp := app.operation_at_pos(method, Request{
+			id:     1
+			method: method.str()
+			params: '{{{'
+		})
+		assert resp.id == 1, '${method} lost the request id on garbage params'
+		// Undecodable params never reach the completion branch: the decode
+		// guard answers null first.
+		assert resp.result == ResponseResult('null'), '${method} answered garbage params'
+	}
+}

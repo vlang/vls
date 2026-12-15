@@ -344,6 +344,33 @@ fn (mut app App) program_content_fingerprint(root string) string {
 	return parts.join('\n')
 }
 
+// vls_cache_dir is the OS-appropriate base for VLS persistent caches:
+// `%LOCALAPPDATA%\vls` on Windows, `~/Library/Caches/vls` on macOS, and
+// `$XDG_CACHE_HOME/vls` (or `~/.cache/vls`) elsewhere. `os.cache_dir()` alone
+// is XDG-based on every platform, so without this the Windows and macOS
+// caches land in `~/.cache` instead of their conventional homes.
+fn vls_cache_dir() string {
+	$if windows {
+		local := os.getenv('LOCALAPPDATA').trim_space()
+		if local != '' {
+			return os.join_path(local, 'vls')
+		}
+		home := os.home_dir().trim_space()
+		if home != '' {
+			return os.join_path(home, 'AppData', 'Local', 'vls')
+		}
+		return os.join_path(os.cache_dir(), 'vls')
+	} $else $if macos {
+		home := os.home_dir().trim_space()
+		if home != '' {
+			return os.join_path(home, 'Library', 'Caches', 'vls')
+		}
+		return os.join_path(os.cache_dir(), 'vls')
+	} $else {
+		return os.join_path(os.cache_dir(), 'vls')
+	}
+}
+
 // diag_cache_base_dir holds one cache file per program. Tests point it
 // elsewhere with VLS_DIAG_CACHE_DIR.
 fn diag_cache_base_dir() string {
@@ -351,7 +378,7 @@ fn diag_cache_base_dir() string {
 	if override != '' {
 		return override
 	}
-	return os.join_path(os.cache_dir(), 'vls', 'check-diag')
+	return os.join_path(vls_cache_dir(), 'check-diag')
 }
 
 fn diag_cache_file(program_root string) string {

@@ -39,6 +39,12 @@ mut:
 	diagnostics        ?bool
 	coverage_directory ?string
 	ownership          ?bool
+	presentation       ?PresentationOptionsPatch
+	semantic_tokens    ?string
+	call_hierarchy     ?CallHierarchyFeatureOptionsPatch
+	code_lens          ?CodeLensFeatureOptionsPatch
+	inspections        ?InspectionOptionsPatch
+	code_actions       ?CodeActionFeatureOptionsPatch
 }
 
 // EditorDefinesParams is the shape an editor's configuration payload has: the
@@ -67,6 +73,12 @@ mut:
 	diagnostics        ?bool
 	coverage_directory ?string @[json: 'coverageDirectory']
 	ownership          ?bool
+	presentation       ?PresentationOptionsPatch
+	semantic_tokens    ?string @[json: 'semanticTokens']
+	call_hierarchy     ?CallHierarchyFeatureOptionsPatch @[json: 'callHierarchy']
+	code_lens          ?CodeLensFeatureOptionsPatch      @[json: 'codeLens']
+	inspections        ?InspectionOptionsPatch
+	code_actions       ?CodeActionFeatureOptionsPatch @[json: 'codeActions']
 }
 
 // VlsProjectConfig is the merged result for one project root: the argument pairs
@@ -78,6 +90,12 @@ mut:
 	diagnostics        ?bool
 	coverage_directory ?string
 	ownership          ?bool
+	presentation       PresentationOptions
+	semantic_tokens    string = 'full'
+	call_hierarchy     CallHierarchyFeatureOptions
+	code_lens          CodeLensFeatureOptions
+	inspections        InspectionOptions
+	code_actions       CodeActionFeatureOptions
 }
 
 // VlsConfigCacheEntry is one project root's configuration and when it was read.
@@ -122,16 +140,29 @@ fn (mut app App) apply_editor_configuration(params_json string) {
 	if enabled := resolved.ownership {
 		editor.ownership = enabled
 	}
+	editor.presentation = presentation_settings_patch(params_json)
+	features := feature_settings_patch(params_json)
+	editor.semantic_tokens = features.semantic_tokens
+	editor.call_hierarchy = features.call_hierarchy
+	editor.code_lens = features.code_lens
+	editor.inspections = features.inspections
+	editor.code_actions = features.code_actions
 	// The editor's payload is a complete settings snapshot: a key that is no
 	// longer sent returns to the server default rather than inheriting an old
 	// override from some other project or an earlier configuration change.
 	store.set_editor_settings(editor)
 	app.inlay_hints_enabled = editor.inlay_hints or { true }
 	app.diagnostics_enabled = editor.diagnostics or { true }
+	app.presentation_options = if options := editor.presentation {
+		presentation_options_from_patch(PresentationOptions{}, options)
+	} else {
+		PresentationOptions{}
+	}
 	defines_changed := editor.defines != previous.defines
 	ownership_changed := editor.ownership != previous.ownership
+	inspections_changed := editor.inspections != previous.inspections
 	checks_toggled := app.diagnostics_enabled != old_diagnostics_enabled
-	if defines_changed || ownership_changed || checks_toggled {
+	if defines_changed || ownership_changed || inspections_changed || checks_toggled {
 		app.diag_cache = map[string]DiagCacheEntry{}
 		// A worker still running with the old settings must not publish; its
 		// old cache is invalid even if it happened to find the same source.
@@ -214,6 +245,12 @@ fn (mut app App) inlay_hints_enabled_for_uri(uri string) bool {
 		return enabled
 	}
 	return app.inlay_hints_enabled
+}
+
+// Presentation settings are merged per option and per project. Looking up a
+// second workspace must not overwrite the first workspace's hint/lens switches.
+fn (mut app App) presentation_options_for_uri(uri string) PresentationOptions {
+	return app.project_config_for_path(uri_to_path(uri)).presentation
 }
 
 // coverage_directory_for_path returns the coverage directory the configuration
@@ -436,6 +473,26 @@ fn env_defines() []string {
 // than adding to it, so the tiers cannot build up flags nobody asked for.
 fn merge_config_tiers(editor EditorSettings, file VlsProjectFile, env []string) VlsProjectConfig {
 	mut config := VlsProjectConfig{}
+	apply_feature_config_patch(mut config, FeatureSettingsPatch{
+		semantic_tokens: file.semantic_tokens
+		call_hierarchy:  file.call_hierarchy
+		code_lens:       file.code_lens
+		inspections:     file.inspections
+		code_actions:    file.code_actions
+	})
+	apply_feature_config_patch(mut config, FeatureSettingsPatch{
+		semantic_tokens: editor.semantic_tokens
+		call_hierarchy:  editor.call_hierarchy
+		code_lens:       editor.code_lens
+		inspections:     editor.inspections
+		code_actions:    editor.code_actions
+	})
+	if options := file.presentation {
+		config.presentation = presentation_options_from_patch(config.presentation, options)
+	}
+	if options := editor.presentation {
+		config.presentation = presentation_options_from_patch(config.presentation, options)
+	}
 	if editor.defines.len > 0 {
 		config.defines = define_args(editor.defines)
 	} else if file.defines.len > 0 {
@@ -493,6 +550,12 @@ fn env_ownership() ?bool {
 // whether a project's file actually changed.
 fn config_signature(config VlsProjectConfig) string {
 	mut parts := [config.defines.join(' ')]
+	parts << 'presentation:${json2.encode(config.presentation)}'
+	parts << 'semanticTokens:${config.semantic_tokens}'
+	parts << 'callHierarchy:${json2.encode(config.call_hierarchy)}'
+	parts << 'codeLens:${json2.encode(config.code_lens)}'
+	parts << 'inspections:${json2.encode(config.inspections)}'
+	parts << 'codeActions:${json2.encode(config.code_actions)}'
 	if enabled := config.inlay_hints {
 		parts << 'inlayHints:${enabled}'
 	}

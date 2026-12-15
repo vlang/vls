@@ -15,11 +15,13 @@ import time
 
 
 class Client:
-    def __init__(self, command, root, log):
+    def __init__(self, command, root, log, *, extra_env=None, timeout=30):
         self.messages = queue.Queue()
         self.sequence = 0
+        self.timeout = timeout
         env = {**os.environ, "GOTELEMETRY": "off", "VLS_DIAG_CACHE_DIR": str(root / ".diag-cache")}
         env.pop("VLS_PERF_LOG", None)
+        env.update(extra_env or {})
         self.process = subprocess.Popen(
             command, cwd=root, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
             stderr=log, env=env,
@@ -54,7 +56,7 @@ class Client:
         self.process.stdin.flush()
 
     def wait_for(self, predicate):
-        deadline = time.monotonic() + 30
+        deadline = time.monotonic() + self.timeout
         while time.monotonic() < deadline:
             try:
                 message = self.messages.get(timeout=max(0, deadline - time.monotonic()))
@@ -68,14 +70,15 @@ class Client:
                     if message["method"] == "workspace/configuration" else None
                 )
                 self.write({"jsonrpc": "2.0", "id": message["id"], "result": result})
-            elif predicate(message):
+            if predicate(message):
                 return message
-        raise TimeoutError("language server did not return the expected message within 30s")
+        raise TimeoutError(f"language server did not return the expected message within {self.timeout}s")
 
     def request(self, method, params):
         self.sequence += 1
         self.send(method, params, self.sequence)
-        reply = self.wait_for(lambda message: message.get("id") == self.sequence)
+        reply = self.wait_for(lambda message: "method" not in message
+                              and message.get("id") == self.sequence)
         if "error" in reply:
             raise RuntimeError(f"{method}: {reply['error']}")
         return reply["result"]

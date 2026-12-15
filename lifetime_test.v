@@ -125,7 +125,8 @@ fn test_format_cache_reuses_and_invalidates() {
 	changed := 'module main\n\nfn main() {}\n'
 	_, clean := app.format_content(uri, changed)
 	assert clean == '', 'already-formatted source yields no edits'
-	assert app.format_cache[uri].key == '${changed.hash()}\x00${compiler_fingerprint()}'
+	assert app.format_cache[uri].input == changed
+	assert app.format_cache[uri].compiler == compiler_fingerprint()
 }
 
 // test_multiword_string_is_not_a_lifetime covers the review finding: an

@@ -181,16 +181,19 @@ fn (mut app App) impl_read_struct_members(uri string, content string, dir string
 // impl_program_files returns the text of the file being edited first, then the
 // text of every other indexed file in the same module directory, in a stable
 // order. A V module occupies one directory, so those files are the program the
-// struct belongs to.
+// struct belongs to. Each .vsh script is a separate program, even when it shares
+// a directory with module files or other scripts.
 fn (mut app App) impl_program_files(uri string, content string, dir string) []string {
 	mut files := [content]
-	if dir == '' || dir == '/' {
+	if uri_to_path(uri).ends_with('.vsh') || dir == '' || dir == '/' {
 		return files
 	}
 	mut others := []string{}
 	want_key := impl_dir_key(dir)
 	for other, _ in app.symbol_index {
-		if other == uri || impl_dir_key(os.dir(uri_to_path(other))) != want_key {
+		other_path := uri_to_path(other)
+		if other == uri || other_path.ends_with('.vsh')
+			|| impl_dir_key(os.dir(other_path)) != want_key {
 			continue
 		}
 		others << other

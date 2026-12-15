@@ -120,7 +120,7 @@ fn (mut app App) build_untested_test_actions(uri string, path string, range LSPR
 			command: Command{
 				title:     'Generate test'
 				command:   'vls.generateTest'
-				arguments: [uri]
+				arguments: [json2.Any(uri)]
 			}
 		}
 	}
@@ -133,7 +133,7 @@ fn (mut app App) build_untested_test_actions(uri string, path string, range LSPR
 			command: Command{
 				title:     'Generate tests'
 				command:   'vls.generateTest'
-				arguments: [uri]
+				arguments: [json2.Any(uri)]
 			}
 		}
 	}

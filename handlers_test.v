@@ -3540,6 +3540,43 @@ fn test_definition_indexes_implicit_main_and_breakout_style_calls() {
 	assert unrelated_uri in app.symbol_index
 }
 
+fn test_import_definition_keeps_the_same_native_source_when_it_is_opened() {
+	mut app := create_test_app()
+	defer {
+		cleanup_test_app(app)
+	}
+	module_dir := os.join_path(app.temp_dir, 'drawing')
+	must_mkdir_all(module_dir)
+	for name in ['a_test.v', 'b.js.v', 'helper.v'] {
+		must_write_file(os.join_path(module_dir, name), 'module drawing\n')
+	}
+	target := os.join_path(module_dir, 'drawing.v')
+	must_write_file(target, 'module drawing\n')
+	target_uri := path_to_uri(target)
+	uri := path_to_uri(os.join_path(app.temp_dir, 'main.v'))
+	app.open_files[uri] = 'import drawing\n'
+	request := Request{
+		id:     1
+		params: '{"textDocument":{"uri":"${uri}"},"position":{"line":0,"character":9}}'
+	}
+	for i, expected_line in [0, 2] {
+		expected_col := [7, 10][i]
+		if i == 1 {
+			app.open_files[target_uri] = '/*\nmodule drawing\n*/ module drawing // header\n'
+			// The module location follows changes to the open buffer before reindexing.
+			app.invalidate_index_uri(target_uri)
+		}
+		response := app.operation_at_pos_indexed(.definition, request)
+		assert response.done
+		result := response.resp.result
+		assert result is Location
+		location := result as Location
+		assert location.uri == target_uri
+		assert location.range.start == Position{ line: expected_line, char: expected_col }
+		assert location.range.end == Position{ line: expected_line, char: expected_col + 'drawing'.len }
+	}
+}
+
 fn test_definition_indexes_unqualified_builtin_function() {
 	mut app := create_test_app()
 	defer {
@@ -5992,8 +6029,23 @@ fn test_handle_inlay_hints_error_result_fn() {
 	response := app.handle_inlay_hints(request)
 	if response.result is []InlayHint {
 		hints := response.result
-		assert hints.len == 1
-		assert hints[0].label == ': string'
+		assert hints.len == 2
+		// Unwrapping !string keeps the variable's type hint, and the error
+		// branch receives its own hint for the implicit err binding.
+		data_hints := hints.filter(it.label == ': string')
+		assert data_hints.len == 1
+		assert data_hints[0].kind == inlay_hint_kind_type
+		assert data_hints[0].position == Position{ line: 3, char: 5 }
+		error_hints := hints.filter(it.label == ' err: IError')
+		assert error_hints.len == 1
+		assert error_hints[0].kind == inlay_hint_kind_type
+		assert error_hints[0].position == Position{ line: 3, char: 25 }
+		tooltip := error_hints[0].tooltip or { panic('Expected implicit error tooltip') }
+		assert tooltip.contains('err') && tooltip.contains('IError')
+		resolve_data := error_hints[0].data or { panic('Expected implicit error resolve data') }
+		assert resolve_data.uri == uri
+		assert resolve_data.position == error_hints[0].position
+		assert resolve_data.category == 'implicitErrors'
 	} else {
 		assert false, 'Expected []InlayHint'
 	}
@@ -6639,7 +6691,7 @@ fn source_declaration_is_compile_time_conditional(content string, declaration_li
 }
 
 fn parse_module_fn_completions(content string) []Detail {
-	return parse_module_member_completions(content, false).items.filter(it.kind == 3)
+	return parse_module_member_completions(content, false).items.filter(it.kind == 3).map(it.to_detail())
 }
 
 fn test_parse_module_fn_completions_basic() {
@@ -10581,6 +10633,11 @@ fn test_semantic_tokens_range_filters_by_character() {
 
 // ── code lens ────────────────────────────────────────────────────────────────
 
+fn is_run_code_lens(lens CodeLens) bool {
+	command := lens.command or { return false }
+	return command.command in ['vls.runFile', 'vls.runTests']
+}
+
 fn test_code_lens_returns_run_lens_for_main() {
 	mut app := create_test_app()
 	defer {
@@ -10604,7 +10661,7 @@ fn test_code_lens_returns_run_lens_for_main() {
 
 	assert resp.id == 810
 	assert resp.result is []CodeLens
-	lenses := resp.result as []CodeLens
+	lenses := (resp.result as []CodeLens).filter(is_run_code_lens(it))
 	assert lenses.len == 1
 	command := lenses[0].command or {
 		assert false, 'expected Run Main command'
@@ -10613,7 +10670,7 @@ fn test_code_lens_returns_run_lens_for_main() {
 	command_args := command.arguments or { [] }
 	assert command.title == 'Run Main'
 	assert command.command == 'vls.runFile'
-	assert command_args == [uri]
+	assert command_args == [json2.Any(uri)]
 }
 
 fn test_code_lens_range_uses_negotiated_position_encoding() {
@@ -10639,7 +10696,7 @@ fn test_code_lens_range_uses_negotiated_position_encoding() {
 		app.position_encoding = encoding
 		resp := app.handle_code_lens(request)
 		assert resp.result is []CodeLens
-		lenses := resp.result as []CodeLens
+		lenses := (resp.result as []CodeLens).filter(is_run_code_lens(it))
 		assert lenses.len == 1
 		assert lenses[0].range.start == Position{
 			line: 2
@@ -10680,7 +10737,7 @@ fn test_code_lens_returns_test_lens_for_test_fn() {
 
 	assert resp.id == 811
 	assert resp.result is []CodeLens
-	lenses := resp.result as []CodeLens
+	lenses := (resp.result as []CodeLens).filter(is_run_code_lens(it))
 	assert lenses.len == 2
 	file_command := lenses[0].command or {
 		assert false, 'expected Run File command'
@@ -10694,10 +10751,10 @@ fn test_code_lens_returns_test_lens_for_test_fn() {
 	test_args := test_command.arguments or { [] }
 	assert file_command.title == 'Run File'
 	assert file_command.command == 'vls.runTests'
-	assert file_args == [uri]
+	assert file_args == [json2.Any(uri)]
 	assert test_command.title == 'Run Test'
 	assert test_command.command == 'vls.runTests'
-	assert test_args == [uri, 'test_something']
+	assert test_args == [json2.Any(uri), json2.Any('test_something')]
 }
 
 fn test_code_lens_ignores_declarations_in_comments_and_non_test_files() {
@@ -10721,7 +10778,7 @@ fn test_code_lens_ignores_declarations_in_comments_and_non_test_files() {
 	})
 
 	assert resp.result is []CodeLens
-	assert (resp.result as []CodeLens).len == 0
+	assert (resp.result as []CodeLens).filter(is_run_code_lens(it)).len == 0
 }
 
 fn test_code_lens_resolve_returns_same_lens() {
@@ -10743,7 +10800,7 @@ fn test_code_lens_resolve_returns_same_lens() {
 		command: Command{
 			title:     '▶ Run'
 			command:   'vls.runFile'
-			arguments: ['file:///tmp/a.v']
+			arguments: [json2.Any('file:///tmp/a.v')]
 		}
 	}
 
@@ -13666,6 +13723,7 @@ fn test_document_highlight_returns_reads_and_writes() {
 	assert highlights.len == 3
 	assert highlights.filter(it.kind == doc_highlight_write).len == 2
 	assert highlights.filter(it.kind == doc_highlight_read).len == 1
+	assert !app.line_info_probe_done, 'ordinary local highlighting needs no compiler query'
 }
 
 fn test_workspace_configuration_toggles_feature_behavior() {
@@ -13840,6 +13898,13 @@ fn test_range_formatting_returns_only_contained_changed_hunk() {
 	assert edits[0].range.start.line == 3
 	assert edits[0].range.end.line == 4
 	assert edits[0].new_text == '\tx := 1\n'
+	cached := app.format_cache[uri] or { panic('range formatting did not keep its result') }
+	full, formatted := app.format_content(uri, content)
+	assert full.len == 1
+	assert formatted == cached.formatted
+	edited := content.replace('x:=1', 'x:=22')
+	_, reformatted := app.format_content(uri, edited)
+	assert reformatted.contains('x := 22')
 }
 
 fn test_range_formatting_preserves_crlf_line_endings() {
@@ -16165,7 +16230,7 @@ fn test_cov_is_fn_parameter_highlight() {
 // Coverage for semantic_tokens.v.
 
 fn test_cov_semantic_token_modifiers_legend() {
-	assert semantic_token_modifiers() == ['declaration', 'readonly'], 'modifier legend'
+	assert semantic_token_modifiers() == ['declaration', 'readonly', 'defaultLibrary'], 'modifier legend'
 }
 
 fn test_cov_variable_binding_key_and_mark() {
@@ -17808,14 +17873,14 @@ fn test_inlay_hint_toggles_cover_all_configuration_shapes() {
 	assert !app.inlay_hint_toggles().variable_types, 'the nested shape applies variableTypes'
 	assert app.inlay_hint_toggles().parameter_names, 'the nested shape applies parameterNames'
 	assert app.diagnostics_enabled, 'a sibling diagnostics shape still applies'
-	// The flat boolean master switch keeps working and leaves sub-options alone.
+	// A complete flat snapshot resets omitted sub-options to their defaults.
 	app.on_did_change_configuration(Request{
 		method: 'workspace/didChangeConfiguration'
 		params: '{"settings":{"vls":{"inlayHints":false}}}'
 	})
 	assert !app.inlay_hints_enabled, 'the flat master switch still disables hints'
-	assert !app.inlay_hint_toggles().variable_types, 'the flat master switch leaves variableTypes alone'
-	assert app.inlay_hint_toggles().parameter_names, 'the flat master switch leaves parameterNames alone'
+	assert app.inlay_hint_toggles().variable_types, 'omitted variableTypes returns to its default'
+	assert app.inlay_hint_toggles().parameter_names, 'omitted parameterNames returns to its default'
 }
 
 fn test_filter_inlay_hints_by_toggles_keeps_unknown_kinds() {

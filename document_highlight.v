@@ -227,24 +227,12 @@ fn (mut app App) handle_document_highlight(request Request) Response {
 		line: params.position.line
 		char: start
 	}
-	// Prefer the index for the anchor: a top-level symbol resolves without
-	// spawning the compiler. Locals and unresolvable symbols keep the single
-	// compiler lookup for the anchor; candidates are then decided below.
-	index_anchor := app.resolve_indexed_definition(uri, cursor_pos)
-	mut anchor := index_anchor
-	if anchor == none {
-		anchor = app.resolve_symbol_anchor(uri, params.position.line, start)
-	}
-	had_index_anchor := index_anchor != none
+	mut anchor := app.resolve_indexed_definition(uri, cursor_pos)
+	had_index_anchor := anchor != none
 	cursor_start_byte := encoded_col_to_byte(line_text, start, app.position_encoding)
 	cursor_end_byte := encoded_col_to_byte(line_text, end, app.position_encoding)
 	_, cursor_has_member, _ := member_qualifier_at_cursor(line_text, end, app.position_encoding)
-	mut cursor_keys := map[string]int{}
-	for b in app.local_scope_bindings_in_lines(lines, cursor_pos) {
-		if b.name == symbol {
-			cursor_keys[highlight_binding_key(b.name, b.line, b.column)] = b.line
-		}
-	}
+	cursor_keys := app.visible_binding_keys(lines, cursor_pos, symbol)
 	cursor_is_decl := source_occurrence_precedes_local_declaration(lines, params.position.line, cursor_end_byte)
 		|| is_fn_parameter_highlight(line_text, cursor_start_byte, cursor_end_byte)
 	cursor_scope_unknown := is_loop_binding_occurrence(lines, params.position.line,
@@ -258,11 +246,6 @@ fn (mut app App) handle_document_highlight(request Request) Response {
 		params.position.line, cursor_start_byte, if_occurrences, app.position_encoding)
 	cursor_has_unresolved_type_suffix := source_occurrence_has_unresolved_type_suffix(lines,
 		params.position.line, cursor_start_byte, cursor_end_byte)
-	mut anchor_cache := map[string]?Location{}
-	if a := anchor {
-		// The initial lookup already resolved the selected occurrence.
-		anchor_cache[anchor_cache_key(uri, params.position.line, start)] = a
-	}
 	// Classify first: only the candidates whose scope the lexical fast path
 	// cannot decide are worth a batched V3 query.
 	mut fast_decisions := map[string]?bool{}
@@ -306,8 +289,15 @@ fn (mut app App) handle_document_highlight(request Request) Response {
 			}
 		}
 	}
-	if anchor != none {
-		app.v3_prefetch_anchors(ambiguous, mut anchor_cache)
+	mut anchor_cache := map[string]?Location{}
+	if ambiguous.len > 0 {
+		if anchor == none {
+			anchor = app.resolve_symbol_anchor(uri, params.position.line, start)
+		}
+		if a := anchor {
+			anchor_cache[anchor_cache_key(uri, params.position.line, start)] = a
+			app.v3_prefetch_anchors(ambiguous, mut anchor_cache)
+		}
 	}
 	mut highlights := []DocumentHighlight{cap: candidates.len}
 	for candidate in candidates {

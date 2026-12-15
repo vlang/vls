@@ -130,7 +130,7 @@ fn (mut app App) rename_anchor(word Location, symbol string, scope IndexScope, m
 // `word`, which is then the declaration of a local or a parameter. With
 // `one_shot`, each lookup starts a compiler process of its own.
 fn (mut app App) uses_lead_back(word Location, symbol string, scope IndexScope, one_shot bool, mut cache map[string]?Location) bool {
-	candidates := app.rename_candidates(symbol, scope, word)
+	candidates := app.collect_scoped_symbol_candidates(symbol, scope, word)
 	if one_shot && candidates.len > rename_max_occurrences() {
 		return false
 	}
@@ -182,7 +182,7 @@ fn rename_max_occurrences() int {
 // interface it returns the occurrences of each implementor's method of that
 // name as well: the interface cannot keep its member while they change.
 fn (mut app App) rename_locations(target RenameTarget, scope IndexScope, request_id int, mut cache map[string]?Location) ![]Location {
-	candidates := app.rename_candidates(target.symbol, scope, target.anchor)
+	candidates := app.collect_scoped_symbol_candidates(target.symbol, scope, target.anchor)
 	max_occurrences := rename_max_occurrences()
 	if candidates.len > max_occurrences {
 		return error('`${target.symbol}` appears ${candidates.len} times in this project, more than the ${max_occurrences} a rename checks (VLS_RENAME_MAX_OCCURRENCES sets that number)')
@@ -191,7 +191,8 @@ fn (mut app App) rename_locations(target RenameTarget, scope IndexScope, request
 	mut unresolved := []Location{}
 	mut other_declarations := []Location{}
 	target_is_local := !app.is_indexed_declaration(target.anchor)
-	app.v3_prefetch_anchors(candidates, mut cache)
+	app.v3_prefetch_anchors(candidates.filter(!same_anchor_location(it, target.anchor)),
+		mut cache)
 	for cand in candidates {
 		if request_id in app.cancelled_requests {
 			return error('the rename was cancelled')
@@ -317,17 +318,21 @@ fn (mut app App) declaration_resolved(resolved Location, target RenameTarget, mu
 		target.anchor)
 }
 
-// rename_candidates returns the occurrences of `symbol` that may name the
+// collect_scoped_symbol_candidates returns the occurrences of `symbol` that may name the
 // declaration at `anchor`. A local or a parameter is seen only inside its
 // function, so only that function is searched when `anchor` is one.
-fn (mut app App) rename_candidates(symbol string, scope IndexScope, anchor Location) []Location {
-	candidates := app.collect_semantic_candidates(symbol, scope)
+fn (mut app App) collect_scoped_symbol_candidates(symbol string, scope IndexScope, anchor Location) []Location {
 	if app.is_indexed_declaration(anchor) {
-		return candidates
+		return app.collect_semantic_candidates(symbol, scope)
 	}
-	first, last := app.enclosing_fn_lines(anchor) or { return candidates }
-	return candidates.filter(it.uri == anchor.uri && it.range.start.line >= first
-		&& it.range.start.line <= last)
+	first, last := app.enclosing_fn_lines(anchor) or {
+		return app.collect_semantic_candidates(symbol, scope)
+	}
+	if !uri_is_in_index_scope(anchor.uri, scope) {
+		return []Location{}
+	}
+	positions := app.occurrences_for(anchor.uri)[symbol] or { return []Location{} }
+	return positions.filter(it.line >= first && it.line <= last).map(it.location(anchor.uri))
 }
 
 // enclosing_fn_lines returns the lines where the function whose declaration or
@@ -708,7 +713,7 @@ fn (mut app App) module_type_declaration(word Location, symbol string) ?Location
 		if os.dir(uri_to_path(uri)) != dir {
 			continue
 		}
-		for s in entry.doc_symbols {
+		for s in entry.symbols() {
 			if s.name == symbol && s.kind in type_declaration_kinds {
 				found << Location{
 					uri:   uri
@@ -1262,7 +1267,7 @@ fn (mut app App) line_at(loc Location) string {
 // index_doc_symbols returns the declarations that the index holds for `uri`.
 fn (mut app App) index_doc_symbols(uri string) []DocumentSymbol {
 	if entry := app.symbol_index[uri] {
-		return entry.doc_symbols
+		return entry.symbols()
 	}
 	return []DocumentSymbol{}
 }
@@ -1363,6 +1368,9 @@ fn (app &App) word_location(uri string, line int, ch int) ?Location {
 	content := app.open_files[uri] or { os.read_file(uri_to_path(uri)) or { return none } }
 	lines := content.split_into_lines()
 	if line < 0 || line >= lines.len {
+		return none
+	}
+	if ch < 0 {
 		return none
 	}
 	start, end := find_word_bounds_at_col(lines[line], ch, app.position_encoding)

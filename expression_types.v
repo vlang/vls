@@ -457,7 +457,7 @@ fn (mut app App) type_declaration(uri string, content string, typ string) TypeDe
 		if entry.module_name != expected_module {
 			continue
 		}
-		for symbol in entry.doc_symbols {
+		for symbol in entry.symbols() {
 			if symbol.name != name || symbol.kind !in [sym_kind_struct, sym_kind_enum,
 				sym_kind_interface, sym_kind_class] {
 				continue
@@ -830,7 +830,7 @@ fn (mut app App) declared_static_functions(decl TypeDeclaration) []Detail {
 			continue
 		}
 		source_lines := (app.index_source_for(indexed_uri) or { '' }).split_into_lines()
-		for symbol in entry.doc_symbols {
+		for symbol in entry.symbols() {
 			if symbol.kind != sym_kind_function || !symbol.name.starts_with(prefix) {
 				continue
 			}
