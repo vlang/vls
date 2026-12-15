@@ -139,18 +139,58 @@ fn outline_source_lines(content string) ([]string, bool) {
 fn build_outline_entry(content string, enc PositionEncoding, fingerprint int) IndexEntry {
 	lines, ascii := outline_source_lines(content)
 	masked := mask_source_lines(lines)
-	raw := parse_document_symbols_from_lines(lines, masked)
-	symbols := if ascii || enc == .utf8 { raw } else { encode_document_symbols(raw, lines, enc) }
+	declarations := scan_declarations(masked)
+	guards := if content.contains('\$') || content.contains('@[') {
+		conditional_lines_from_masked(masked)
+	} else {
+		[]CompileTimeCondition{}
+	}
+	mut name_bytes := 0
+	mut narrow := true
+	for decl in declarations {
+		name_bytes += decl.name.len
+		if decl.line > 65535 || lines[decl.line].len > 65535 { narrow = false }
+	}
+	mut names := strings.new_builder(name_bytes)
+	encoding := if ascii { PositionEncoding.utf8 } else { enc }
+	outline := if narrow && name_bytes <= 65535 {
+		rows := declaration_rows[u16](declarations, lines, guards, encoding, mut names)
+		FileOutline{ names: names.str(), rows: rows }
+	} else {
+		rows := declaration_rows[int](declarations, lines, guards, encoding, mut names)
+		FileOutline{ names: names.str(), wide: rows }
+	}
 	return IndexEntry{
 		fingerprint: fingerprint
 		module_name: indexed_module_name(content)
 		compact:     true
-		outline:     file_outline(symbols, if content.contains('\$') || content.contains('@[') {
-			conditional_lines_from_masked(masked)
-		} else {
-			[]CompileTimeCondition{}
-		})
+		outline:     outline
 	}
+}
+
+// Materialize only one declaration at a time. Indexing closed files does
+// not need arrays of children or a second tree for encoded positions.
+fn declaration_rows[T](declarations []SourceDeclaration, lines []string, guards []CompileTimeCondition,
+	enc PositionEncoding, mut names strings.Builder) []OutlineRow[T] {
+	mut rows := []OutlineRow[T]{cap: declarations.len}
+	mut parent := u32(0)
+	for decl in declarations {
+		raw := make_symbol(decl.name, decl.kind, decl.line, lines[decl.line])
+		sym := if enc == .utf8 {
+			raw
+		} else {
+			DocumentSymbol{
+				...raw
+				range:           encode_range_chars(raw.range, lines, enc)
+				selection_range: encode_range_chars(raw.selection_range, lines, enc)
+			}
+		}
+		child := decl.kind in [sym_kind_field, sym_kind_enum_member]
+		row := outline_row[T](sym, guards, if child { parent } else { u32(0) }, mut names)
+		rows << row
+		if !child { parent = row.letters | outline_letters('.') }
+	}
+	return rows
 }
 
 fn (entry &IndexEntry) symbols() []DocumentSymbol {

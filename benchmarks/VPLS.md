@@ -266,3 +266,67 @@ case showed small regressions in workspace search and some sub-millisecond opera
 VPLS remained faster on discovery, edits and moving between different identifiers for
 hover, definition and completion. Sampled peak RSS varied from 58.6 to 91.7 MiB for
 updated VLS and 69.7 to 84.2 MiB for VPLS. The samples cannot rule out shorter peaks.
+
+## Batched cold indexing and single-line hover headers
+
+The default cold walk now sends batches of 16 file paths and sizes to three workers for
+workspaces with at least 512 files. Workers read one file at a time and pack declarations
+directly into outline rows. The coordinator accounts for file and byte limits in walk order.
+Single-line hover signatures reuse the mask of the first line.
+
+These runs compare VLS `04f4520`, the batched implementation and VPLS `72b8708` on the same
+V checkout and compiler as above. Each workload used `--memory` and two fresh processes per
+server, reversing server order for the second run. All 18 processes passed 65/65 checks.
+Times are milliseconds unless marked. Warm rows and edit latency are per-process medians.
+The machine was under varying concurrent load. The full index test found 10,683 files and
+7,235,843 bytes of outline rows and names, unchanged from the previous test.
+
+### Different identifiers and unrelated queries
+
+| Measurement | VLS 04f4520 | Updated VLS | VPLS |
+| --- | ---: | ---: | ---: |
+| Workspace target (s) | 4.574 / 5.273 | 4.018 / 3.307 | 0.617 / 0.615 |
+| Warm hover | 1.330 / 1.000 | 0.915 / 0.994 | 0.186 / 0.241 |
+| Warm definition | 0.462 / 0.380 | 0.499 / 0.668 | 0.162 / 0.332 |
+| First completion | 10.395 / 11.225 | 19.372 / 10.401 | 2.527 / 1.955 |
+| Warm completion | 0.894 / 1.118 | 0.828 / 1.030 | 0.394 / 0.335 |
+| Warm document symbols | 0.129 / 0.174 | 0.071 / 0.113 | 0.250 / 0.267 |
+| Warm workspace search | 5.624 / 6.329 | 5.742 / 6.080 | 7.528 / 7.594 |
+| Edit + hover | 2.000 / 3.499 | 1.308 / 1.293 | 0.442 / 3.842 |
+| Sampled peak RSS (MiB) | 74.5 / 74.4 | 75.3 / 73.2 | 83.1 / 69.4 |
+
+### Movement within one identifier
+
+| Measurement | VLS 04f4520 | Updated VLS | VPLS |
+| --- | ---: | ---: | ---: |
+| Workspace target (s) | 5.067 / 2.920 | 3.905 / 2.246 | 0.824 / 0.394 |
+| Warm hover | 0.058 / 0.051 | 0.085 / 0.061 | 0.220 / 0.142 |
+| Warm definition | 0.058 / 0.050 | 0.091 / 0.062 | 0.214 / 0.166 |
+| First completion | 17.954 / 10.396 | 14.421 / 9.068 | 2.840 / 1.302 |
+| Warm completion | 1.448 / 0.766 | 1.982 / 0.649 | 0.579 / 0.216 |
+| Warm document symbols | 0.117 / 0.065 | 0.268 / 0.117 | 0.260 / 0.186 |
+| Warm workspace search | 1.203 / 0.675 | 0.982 / 0.971 | 6.748 / 6.206 |
+| Edit + hover | 1.978 / 1.847 | 1.584 / 1.448 | 0.505 / 0.393 |
+| Sampled peak RSS (MiB) | 71.3 / 74.3 | 75.1 / 91.3 | 69.3 / 81.4 |
+
+### Identical requests
+
+| Measurement | VLS 04f4520 | Updated VLS | VPLS |
+| --- | ---: | ---: | ---: |
+| Workspace target (s) | 5.606 / 2.694 | 3.930 / 1.855 | 0.754 / 0.505 |
+| Warm hover | 0.238 / 0.067 | 0.064 / 0.073 | 0.834 / 0.230 |
+| Warm definition | 0.084 / 0.047 | 0.042 / 0.055 | 0.584 / 0.350 |
+| First completion | 12.845 / 16.180 | 11.941 / 9.016 | 1.209 / 1.617 |
+| Warm completion | 0.760 / 0.088 | 0.115 / 0.125 | 0.368 / 0.381 |
+| Warm document symbols | 0.126 / 0.112 | 0.096 / 0.085 | 0.308 / 0.332 |
+| Warm workspace search | 0.295 / 0.224 | 0.311 / 0.232 | 18.287 / 10.081 |
+| Edit + hover | 2.482 / 1.863 | 1.454 / 1.917 | 0.746 / 0.407 |
+| Sampled peak RSS (MiB) | 73.8 / 90.9 | 75.2 / 112.7 | 82.8 / 84.0 |
+
+The median time to find the workspace target across six processes fell from 4.82 to
+3.61 seconds. VPLS took 0.62 seconds. The median of the six edit-to-hover medians fell
+from 1.99 to 1.45 ms. VPLS took 0.47 ms. VLS won all six workspace search comparisons
+against VPLS. Definitions across different identifiers regressed in both runs against
+the previous VLS build. VPLS also retained a lead on first completion in all six runs.
+Median sampled peak RSS was 74.35 MiB before, 75.25 MiB after and 82.1 MiB for VPLS.
+The highest sample increased from 90.9 to 112.7 MiB for VLS, versus 84.0 MiB for VPLS.

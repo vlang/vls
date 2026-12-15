@@ -59,16 +59,6 @@ fn (pool SourceIndexParsePool) close() {
 	pool.results.close()
 }
 
-fn parse_workspace_outline(task SourceIndexParseTask) SourceIndexParseResult {
-	entry := build_outline_entry(task.content, task.encoding, task.content.hash())
-	return SourceIndexParseResult{uri: task.uri, record: SourceIndexDiskCache{entry: entry}}
-}
-
-fn receive_workspace_outline(pool SourceIndexParsePool, mut entries map[string]IndexEntry) {
-	parsed := <-pool.results or { return }
-	entries[parsed.uri] = parsed.record.entry
-}
-
 fn source_index_parse(task SourceIndexParseTask) SourceIndexParseResult {
 	fingerprint := task.content.hash()
 	expected := source_index_cache_record(task.root, task.path, task.content, task.encoding,

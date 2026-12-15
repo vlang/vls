@@ -225,6 +225,19 @@ fn source_declaration_at_line(content string, lines []string, start_line int) st
 		}
 		return parts.join('\n')
 	}
+	// Single-line headers already have a lexical mask. A brace inside
+	// a string, comment, parameter or generic argument is not a body.
+	mut nesting := 0
+	for i, c in first_mask {
+		if c == `{` && nesting == 0 {
+			return first_part[..i].trim_space()
+		}
+		if c in [`(`, `[`] {
+			nesting++
+		} else if c in [`)`, `]`] && nesting > 0 {
+			nesting--
+		}
+	}
 	starts := line_start_offsets(content)
 	source_mask := v_source_code_mask(content)
 	end_line := if start_line + 16 < lines.len { start_line + 16 } else { lines.len }
@@ -4644,7 +4657,11 @@ fn source_line_import_code(line string, mut state ImportScanState) string {
 	if state.quote == 0 && state.block_comment_depth == 0 && state.interpolations.len == 0 {
 		mut plain := true
 		mut trailer := -1
-		for c in line {
+		for i, c in line {
+			if c == `/` && i + 1 < line.len && line[i + 1] == `/` {
+				if trailer >= 0 { state.prev_trailer = trailer }
+				return line[..i]
+			}
 			if c == `/` || c == 39 || c == 34 || c == 96 {
 				plain = false
 				break
@@ -6556,6 +6573,10 @@ fn source_occurrence_is_method_declaration(lines []string, target_line int, star
 		|| start_byte > lines[target_line].len {
 		return false
 	}
+	// A receiver must end in a closing parenthesis. Leave comments,
+	// strings and continuation lines to the full lexical scan.
+	prev := previous_nonspace_byte(lines[target_line], start_byte)
+	if prev in [`(`, `,`, `=`, `.`, `[`, `:`] { return false }
 	mut code_lines := []string{cap: target_line + 1}
 	mut scan_state := ImportScanState{}
 	for line_idx in 0 .. target_line + 1 {
@@ -6601,6 +6622,7 @@ fn source_line_is_hash_directive(lines []string, target_line int) bool {
 	if target_line < 0 || target_line >= lines.len {
 		return false
 	}
+	if !lines[target_line].contains('#') { return false }
 	mut scan_state := ImportScanState{}
 	for line_idx in 0 .. target_line + 1 {
 		line := source_line_import_code(lines[line_idx], mut scan_state)
@@ -8885,14 +8907,42 @@ fn parse_document_symbols(content string) []DocumentSymbol {
 // masking allocation per file.
 fn parse_document_symbols_from_lines(lines []string, code_lines []string) []DocumentSymbol {
 	mut symbols := []DocumentSymbol{}
+	for decl in scan_declarations(code_lines) {
+		sym := make_symbol(decl.name, decl.kind, decl.line, lines[decl.line])
+		if decl.kind in [sym_kind_field, sym_kind_enum_member] {
+			symbols[symbols.len - 1].children << sym
+		} else {
+			symbols << sym
+		}
+	}
+	return symbols
+}
+
+// Both the LSP tree and the compact workspace outline consume this same
+// ordered stream. Fields and enum values always follow their owner.
+struct SourceDeclaration {
+	name string
+	kind int
+	line int
+}
+
+fn scan_declarations(code_lines []string) []SourceDeclaration {
+	mut symbols := []SourceDeclaration{}
 	// Track whether we are inside a struct or enum block to collect children.
 	mut in_struct := false
 	mut in_enum := false
 	mut in_struct_attribute := false
-	mut current_parent_idx := -1 // index into `symbols` for the current parent
 
-	for i, raw_line in lines {
-		line := code_lines[i].trim_space()
+	for i, masked in code_lines {
+		// Most lines inside functions cannot start declarations. Avoid
+		// copying their indentation and body into a trimmed string.
+		mut first := 0
+		for first < masked.len && masked[first].is_space() { first++ }
+		if first == masked.len { continue }
+		if !in_struct && !in_enum && masked[first] !in [`p`, `f`, `s`, `e`, `i`, `c`, `t`] {
+			continue
+		}
+		line := masked.trim_space()
 
 		// Skip blank lines and pure comment lines
 		if line == '' || line.starts_with('//') {
@@ -8904,12 +8954,11 @@ fn parse_document_symbols_from_lines(lines []string, code_lines []string) []Docu
 			in_struct = false
 			in_enum = false
 			in_struct_attribute = false
-			current_parent_idx = -1
 			continue
 		}
 
 		// Inside a struct body — collect field names
-		if in_struct && current_parent_idx >= 0 {
+		if in_struct {
 			if in_struct_attribute {
 				if line.contains(']') {
 					in_struct_attribute = false
@@ -8928,18 +8977,16 @@ fn parse_document_symbols_from_lines(lines []string, code_lines []string) []Docu
 			// First token before whitespace is the field name
 			field_name := first_word(line)
 			if field_name != '' && !field_name.starts_with('//') {
-				child := make_symbol(field_name, sym_kind_field, i, raw_line)
-				symbols[current_parent_idx].children << child
+				symbols << SourceDeclaration{field_name, sym_kind_field, i}
 			}
 			continue
 		}
 
 		// Inside an enum body — collect member names
-		if in_enum && current_parent_idx >= 0 {
+		if in_enum {
 			member_name := first_word(line)
 			if member_name != '' && !member_name.starts_with('//') {
-				child := make_symbol(member_name, sym_kind_enum_member, i, raw_line)
-				symbols[current_parent_idx].children << child
+				symbols << SourceDeclaration{member_name, sym_kind_enum_member, i}
 			}
 			continue
 		}
@@ -8958,43 +9005,41 @@ fn parse_document_symbols_from_lines(lines []string, code_lines []string) []Docu
 			} else {
 				sym_kind_function
 			}
-			symbols << make_symbol(name, kind, i, raw_line)
+			symbols << SourceDeclaration{name, kind, i}
 		} else if stripped.starts_with('struct ') {
 			name := first_word(stripped[7..])
 			if name != '' {
-				symbols << make_symbol(name, sym_kind_struct, i, raw_line)
+				symbols << SourceDeclaration{name, sym_kind_struct, i}
 				// Enter struct body if the opening brace is on the same line
 				if line.contains('{') && !line.contains('}') {
 					in_struct = true
 					in_enum = false
 					in_struct_attribute = false
-					current_parent_idx = symbols.len - 1
 				}
 			}
 		} else if stripped.starts_with('enum ') {
 			name := first_word(stripped[5..])
 			if name != '' {
-				symbols << make_symbol(name, sym_kind_enum, i, raw_line)
+				symbols << SourceDeclaration{name, sym_kind_enum, i}
 				if line.contains('{') && !line.contains('}') {
 					in_enum = true
 					in_struct = false
-					current_parent_idx = symbols.len - 1
 				}
 			}
 		} else if stripped.starts_with('interface ') {
 			name := first_word(stripped[10..])
 			if name != '' {
-				symbols << make_symbol(name, sym_kind_interface, i, raw_line)
+				symbols << SourceDeclaration{name, sym_kind_interface, i}
 			}
 		} else if stripped.starts_with('const ') {
 			name := extract_const_name(stripped[6..])
 			if name != '' {
-				symbols << make_symbol(name, sym_kind_constant, i, raw_line)
+				symbols << SourceDeclaration{name, sym_kind_constant, i}
 			}
 		} else if stripped.starts_with('type ') {
 			name := first_word(stripped[5..])
 			if name != '' {
-				symbols << make_symbol(name, sym_kind_class, i, raw_line)
+				symbols << SourceDeclaration{name, sym_kind_class, i}
 			}
 		}
 	}

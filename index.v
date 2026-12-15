@@ -1595,96 +1595,72 @@ fn (mut app App) run_recursive_index_refresh(job IndexRefreshJob) IndexRefreshRe
 		run_source_index_pipeline(job, files, mut result)
 		return result
 	}
-	// Overlap cold parsing with disk reads on large workspaces. The
-	// coordinator owns all budgets and maps. At most one batch of source
-	// buffers can be in flight, and an explicit worker setting wins.
-	mut parsers := ?SourceIndexParsePool(none)
-	if files.len >= 512 && job.fingerprints.len <= job.open_uris.len
+	// Only a cold walk can decide eligibility before reading fingerprints.
+	// Charge files in walk order, then let workers overlap I/O and parsing.
+	mut pool := OutlinePool{}
+	if files.len >= 512 && job.fingerprints.keys().all(it in job.open_uris)
 		&& os.getenv('VLS_INDEX_WORKERS') == '' {
-		parsers = new_source_index_parse_pool(3, parse_workspace_outline)
 		result.parse_workers = 3
+		pool.start(result.parse_workers, job.position_encoding)
 	}
-	mut received := 0
 	mut bytes_seen := u64(0)
-	for f in files {
-		uri := walk.aliases[f] or { path_to_uri(f) }
-		if uri in job.open_uris {
+	mut submitted := 0
+	for path in files {
+		uri := walk.aliases[path] or { path_to_uri(path) }
+		if uri in job.open_uris { continue }
+		if path_is_under_removed_root(path, job.workspace_roots, job.removed_roots) {
+			result.deletions << uri
 			continue
 		}
-		if pool := parsers {
-			if result.reindexed - received >= result.parse_workers {
-				receive_workspace_outline(pool, mut entries)
-				received++
-			}
+		info := os.stat(path) or {
+			result.deletions << uri
+			continue
 		}
-		stopped, new_bytes := index_refresh_file(uri, f, job, mut result, mut entries, bytes_seen, parsers)
-		bytes_seen = new_bytes
-		if stopped {
+		if info.get_filetype() != .regular {
+			result.deletions << uri
+			continue
+		}
+		if info.size > index_max_file_bytes {
+			result.skipped << uri
+			continue
+		}
+		if info.size > job.byte_budget - bytes_seen {
+			result.skipped << uri
+			result.incomplete = true
+			continue
+		}
+		bytes_seen += info.size
+		if uri !in job.fingerprints && job.indexed_count + submitted >= index_max_files {
+			result.incomplete = true
+			result.skipped << uri
 			break
 		}
-	}
-	if pool := parsers {
-		for _ in received .. result.reindexed {
-			receive_workspace_outline(pool, mut entries)
+		if pool.workers.len > 0 {
+			pool.pending << OutlineInput{uri, path, info.size}
+			submitted++
+			if pool.pending.len == outline_batch_size {
+				pool.submit(mut result, mut entries)
+			}
+			continue
 		}
-		pool.close()
+		content := source_index_read_exact(path, info.size) or {
+			result.skipped << uri
+			continue
+		}
+		fingerprint := content.hash()
+		if previous := job.fingerprints[uri] {
+			if previous == fingerprint {
+				result.skipped_files++
+				continue
+			}
+		}
+		entries[uri] = build_outline_entry(content, job.position_encoding, fingerprint)
+		result.reindexed++
+		if uri !in job.fingerprints { submitted++ }
 	}
+	pool.finish(mut result, mut entries)
 	result.entries = entries.move()
 	return result
-}
-
-// index_refresh_file decides what a refresh does with the file at `uri`: build
-// its entry, skip it because its content fingerprint is unchanged or it is out
-// of the index's bounds, or drop it because it is gone. It returns true when the
-// walk must stop, which is only at the total entry cap.
-fn index_refresh_file(uri string, path string, job IndexRefreshJob, mut result IndexRefreshResult, mut entries map[string]IndexEntry, bytes_seen u64, parsers ?SourceIndexParsePool) (bool, u64) {
-	mut bs := bytes_seen
-	if path_is_under_removed_root(path, job.workspace_roots, job.removed_roots) {
-		result.deletions << uri
-		return false, bs
-	}
-	if !os.is_file(path) {
-		result.deletions << uri
-		return false, bs
-	}
-	size := os.file_size(path)
-	if size > index_max_file_bytes {
-		result.skipped << uri
-		return false, bs
-	}
-	if size > job.byte_budget - bs {
-		result.skipped << uri
-		result.incomplete = true
-		return false, bs
-	}
-	bs += size
-	content := os.read_file(path) or {
-		result.skipped << uri
-		return false, bs
-	}
-	fingerprint := if parsers == none || uri in job.fingerprints { content.hash() } else { 0 }
-	if previous := job.fingerprints[uri] {
-		if previous == fingerprint {
-			result.skipped_files++
-			return false, bs
-		}
-	}
-	if uri !in job.fingerprints && job.indexed_count + result.reindexed >= index_max_files {
-		result.incomplete = true
-		result.skipped << uri
-		return true, bs
-	}
-	if pool := parsers {
-		pool.tasks <- SourceIndexParseTask{
-			uri: uri
-			content: content
-			encoding: job.position_encoding
-		}
-	} else {
-		entries[uri] = build_outline_entry(content, job.position_encoding, fingerprint)
-	}
-	result.reindexed++
-	return false, bs
 }
 
 // apply_index_refresh_results merges the refreshes the background worker

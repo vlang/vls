@@ -124,11 +124,17 @@ fn source_index_cache_name(name string) bool {
 fn source_index_read_bounded(path string, limit u64) ?string {
 	info := os.stat(path) or { return none }
 	if info.get_filetype() != .regular || info.size < 0 || u64(info.size) > limit { return none }
+	return source_index_read_exact(path, info.size)
+}
+
+// The coordinator has already checked this size against its byte budget.
+// Reject files that grew or shrank between the size check and the read.
+fn source_index_read_exact(path string, size u64) ?string {
 	mut file := os.open(path) or { return none }
 	defer { file.close() }
-	content := file.read_bytes(int(info.size) + 1).bytestr()
-	if content.len != int(info.size) { return none }
-	return content
+	bytes := file.read_bytes(int(size) + 1)
+	if bytes.len != int(size) { return none }
+	return bytes.bytestr()
 }
 
 fn source_index_cache_envelope_valid(record SourceIndexDiskCache) bool {
