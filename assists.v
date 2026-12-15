@@ -398,7 +398,7 @@ fn (mut app App) struct_declared_fields(uri string, content string, type_name st
 		}
 		source := app.index_source_for(indexed_uri) or { continue }
 		code_lines := source_code_lines(source)
-		for symbol in entry.doc_symbols {
+		for symbol in entry.symbols() {
 			if symbol.kind != sym_kind_struct || normalize_receiver_type(symbol.name) != short_name {
 				continue
 			}

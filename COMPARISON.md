@@ -1,6 +1,7 @@
 # Language-server comparison: gopls, rust-analyzer, zls vs vls
 
 See the [Velvet comparison](benchmarks/VELVET.md) for the V-to-V production benchmark.
+See the [VPLS comparison](benchmarks/VPLS.md) for validated queries on the V checkout.
 
 Why these three: Go is V's syntactic parent, Rust is the
 aspirational maturity target, Zig is the closest lifecycle

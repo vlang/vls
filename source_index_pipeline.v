@@ -85,7 +85,7 @@ fn source_index_finish_batch(pool SourceIndexParsePool, tasks []SourceIndexParse
 	for task in tasks { pool.tasks <- task }
 	for _ in 0 .. tasks.len {
 		parsed := <-pool.results or { return }
-		result.entries[parsed.uri] = parsed.record.entry
+		result.entries[parsed.uri] = parsed.record.entry.as_outline()
 		result.source_states[parsed.uri] = source_index_state(parsed.record)
 		if parsed.cache_hit {
 			result.cache_hits++

@@ -40,6 +40,7 @@ const module_completions_cache_max_entries = 512
 const definition_cache_max_entries = 512
 
 struct IndexedCompletionResult {
+	conditional_labels []GuardedCompletion
 	imports_pending bool
 	items           []Detail
 	use_compiler    bool
@@ -58,13 +59,38 @@ struct IndexedMethodSymbolResult {
 }
 
 struct IndexedModuleCompletionResult {
+	conditional_labels []GuardedCompletion
 	items        []Detail
 	use_compiler bool
 }
 
+// Keep only declaration data in the index. Expand optional LSP fields on demand.
+struct IndexedCompletion {
+	kind      int
+	label     string
+	detail    string
+	insert    string
+	is_public bool
+}
+
+fn (item IndexedCompletion) to_detail() Detail {
+	if item.kind != 3 {
+		return Detail{ kind: item.kind, label: item.label, detail: item.detail }
+	}
+	return Detail{
+		kind:               item.kind
+		label:              item.label
+		detail:             item.detail
+		insert_text:        item.insert
+		insert_text_format: if item.insert.contains('\$') { 2 } else { 1 }
+	}
+}
+
 struct ParsedModuleCompletionIndex {
-	items           []Detail
-	has_conditional bool
+	conditional_labels []GuardedCompletion
+	items                  []IndexedCompletion
+	has_conditional        bool
+	has_conditional_public bool
 }
 
 struct SourceCallTarget {
@@ -198,6 +224,19 @@ fn source_declaration_at_line(content string, lines []string, start_line int) st
 			parts << part
 		}
 		return parts.join('\n')
+	}
+	// Single-line headers already have a lexical mask. A brace inside
+	// a string, comment, parameter or generic argument is not a body.
+	mut nesting := 0
+	for i, c in first_mask {
+		if c == `{` && nesting == 0 {
+			return first_part[..i].trim_space()
+		}
+		if c in [`(`, `[`] {
+			nesting++
+		} else if c in [`)`, `]`] && nesting > 0 {
+			nesting--
+		}
 	}
 	starts := line_start_offsets(content)
 	source_mask := v_source_code_mask(content)
@@ -1213,7 +1252,7 @@ fn (mut app App) module_const_hover(uri string, content string, module_name stri
 		indexed_entry := app.symbol_index[indexed_uri] or { continue }
 		source := app.index_source_for(indexed_uri) or { continue }
 		source_lines := source.split_into_lines()
-		for symbol in indexed_entry.doc_symbols {
+		for symbol in indexed_entry.symbols() {
 			if symbol.kind != sym_kind_constant || symbol.name != name {
 				continue
 			}
@@ -1245,18 +1284,14 @@ fn (mut app App) indexed_enum_member_declaration(uri string, content string, typ
 		return ''
 	}
 	app.ensure_dir_shallow_indexed(dir)
-	normalized_dir := normalized_index_path(dir)
-	mut indexed_uris := app.symbol_index.keys()
-	indexed_uris.sort()
-	for indexed_uri in indexed_uris {
+	for indexed_uri in app.indexed_uris_in_dir(dir) {
 		entry := app.symbol_index[indexed_uri] or { continue }
-		if normalized_index_path(os.dir(uri_to_path(indexed_uri))) != normalized_dir
-			|| entry.module_name != expected_module {
+		if entry.module_name != expected_module {
 			continue
 		}
 		source := app.index_source_for(indexed_uri) or { continue }
 		source_lines := source.split_into_lines()
-		for symbol in entry.doc_symbols {
+		for symbol in entry.symbols() {
 			if symbol.kind != sym_kind_enum || symbol.name != type_name {
 				continue
 			}
@@ -1731,27 +1766,22 @@ fn (mut app App) operation_at_pos_native(method Method, request Request) Respons
 	if method == .completion {
 		prefix := app.word_prefix_at_cursor(path, params.position)
 		indexed := app.indexed_completions(path, params.position, prefix.to_lower())
-		if indexed.use_compiler {
-			compiler_result := app.run_v_line_info(.completion, path, '${line_nr}:${byte_col}')
-			compiler_items := if compiler_result is []Detail {
-				compiler_result as []Detail
+		line_key := '${line_nr}:${byte_col}'
+		items := if indexed.use_compiler {
+			if cached := app.cached_compiler_completion(path, line_key) {
+				merge_completion_items(indexed.items, cached)
+			} else if app.received_initialize && !indexed.needs_compiler_for_prefix(prefix.to_lower(), app.default_host_build(path)) {
+				indexed.items
 			} else {
-				[]Detail{}
+				merge_completion_items(indexed.items, app.compiler_completion(path, line_key))
 			}
-			items := merge_completion_items(indexed.items, compiler_items)
-			budgeted, truncated := apply_completion_budget(items)
-			return Response{
-				id:     request.id
-				result: CompletionList{
-					is_incomplete: truncated || indexed.imports_pending
-					items:         completion_items_with_resolve_data(path, params.position, budgeted)
-				}
-			}
+		} else {
+			indexed.items
 		}
-		if prefix != '' && indexed.items.len > 0 {
+		if prefix != '' && items.len > 0 && (!indexed.use_compiler || app.received_initialize) {
 			lowered_prefix := prefix.to_lower()
 			mut filtered_items := []Detail{}
-			for item in indexed.items {
+			for item in items {
 				if fuzzy_subsequence_matches(lowered_prefix, item.label) {
 					filtered_items << item
 					if filtered_items.len > completion_item_budget {
@@ -1768,7 +1798,7 @@ fn (mut app App) operation_at_pos_native(method Method, request Request) Respons
 				}
 			}
 		}
-		budgeted_indexed, truncated_indexed := apply_completion_budget(indexed.items)
+		budgeted_indexed, truncated_indexed := apply_completion_budget(items)
 		return Response{
 			id:     request.id
 			result: CompletionList{
@@ -1888,30 +1918,30 @@ fn apply_completion_budget(items []Detail) ([]Detail, bool) {
 	return items[..completion_item_budget], true
 }
 
-fn (app App) word_prefix_at_cursor(uri string, position Position) string {
-	content := app.open_files[uri] or { os.read_file(uri_to_path(uri)) or { '' } }
-	// Find the requested line without splitting the whole document.
-	mut line_start := 0
-	mut line_idx := 0
-	for line_idx < position.line && line_start < content.len {
-		if nl := content.index_after('\n', line_start) {
-			line_start = nl + 1
-			line_idx++
-		} else {
-			line_start = content.len
-			break
+// Read just the cursor line, including in CR-only documents.
+fn source_line_at_index(content string, target int) ?string {
+	if target < 0 { return none }
+	mut start := 0
+	mut line := 0
+	mut i := 0
+	for i < content.len {
+		if content[i] == `\n` || content[i] == `\r` {
+			if line == target { return content[start..i] }
+			if content[i] == `\r` && i + 1 < content.len && content[i + 1] == `\n` { i++ }
+			line++
+			start = i + 1
 		}
+		i++
 	}
-	if line_idx != position.line {
-		return ''
-	}
-	mut line_end := content.len
-	if nl := content.index_after('\n', line_start) {
-		line_end = nl
-	}
-	line := content[line_start..line_end]
-	col := position.char
-	if col <= 0 || col > line.len {
+	if line == target { return content[start..] }
+	return none
+}
+
+fn (app &App) word_prefix_at_cursor(uri string, position Position) string {
+	content := app.open_files[uri] or { os.read_file(uri_to_path(uri)) or { '' } }
+	line := source_line_at_index(content, position.line) or { return '' }
+	col := encoded_col_to_byte(line, position.char, app.position_encoding)
+	if col <= 0 || byte_to_encoded_col(line, col, app.position_encoding) != position.char {
 		return ''
 	}
 	mut start := col
@@ -1919,6 +1949,50 @@ fn (app App) word_prefix_at_cursor(uri string, position Position) string {
 		start--
 	}
 	return line[start..col]
+}
+
+// Reuse only the last compiler supplement, after refreshing the source index.
+// Buffer and watcher changes invalidate it immediately. Without watchers the
+// same refresh interval as disk indexing bounds reuse of external changes.
+struct CompilerCompletion {
+	uri              string
+	line_info        string
+	files_generation int
+	index_generation u64
+	at_ms            i64
+	items            []Detail
+}
+
+fn (app &App) cached_compiler_completion(uri string, line_info string) ?[]Detail {
+	cached := app.last_compiler_completion or { return none }
+	if cached.uri != uri || cached.line_info != line_info || uri !in app.open_files
+		|| cached.files_generation != app.open_files_generation
+		|| cached.index_generation != app.index_generation
+		|| time.now().unix_milli() - cached.at_ms >= index_refresh_interval_ms {
+		return none
+	}
+	return cached.items
+}
+
+fn (mut app App) compiler_completion(uri string, line_info string) []Detail {
+	if items := app.cached_compiler_completion(uri, line_info) {
+		return items
+	}
+	result := app.run_v_line_info(.completion, uri, line_info)
+	if result is []Detail {
+		if uri in app.open_files && result.len <= 10 * completion_item_budget {
+			app.last_compiler_completion = CompilerCompletion{
+				uri:              uri
+				line_info:        line_info
+				files_generation: app.open_files_generation
+				index_generation: app.index_generation
+				at_ms:            time.now().unix_milli()
+				items:            result
+			}
+		}
+		return result
+	}
+	return []
 }
 
 fn merge_completion_items(indexed_items []Detail, compiler_items []Detail) []Detail {
@@ -2009,7 +2083,7 @@ fn (mut app App) indexed_completions(uri string, position Position, queries ...s
 	} else {
 		IndexedModuleCompletionResult{}
 	}
-	query := if module_result.use_compiler { '' } else { queries[0] or { '' } }
+	query := queries[0] or { '' }
 	mut details := app.callback_argument_completions(uri, content, lines, position)
 	keywords := make_keyword_completions()
 	details << if query == '' || v_builtins.any(fuzzy_subsequence_matches(query, it))
@@ -2039,7 +2113,12 @@ fn (mut app App) indexed_completions(uri string, position Position, queries ...s
 			seen_labels[binding.alias] = true
 		}
 	}
+	// Reject nonmatching module entries before expanding the merged list.
+	// The same label in any other source fails the same final filter.
 	for detail in module_result.items {
+		if app.received_initialize && query != '' && !fuzzy_subsequence_matches(query, detail.label) {
+			continue
+		}
 		if detail.label !in seen_labels {
 			details << detail
 			seen_labels[detail.label] = true
@@ -2051,7 +2130,7 @@ fn (mut app App) indexed_completions(uri string, position Position, queries ...s
 	mut imports_pending := false
 	if queries.len == 0 || matching <= completion_item_budget {
 		mut imports := []Detail{}
-		if app.received_initialize && matching > 0 && !module_result.use_compiler && queries.len > 0 {
+		if app.received_initialize && matching > 0 && queries.len > 0 {
 			if !position_in_string_or_comment(content, position, app.position_encoding) {
 				modules, pending := app.completion_imports(uri_to_path(uri), query)
 				imports = module_import_items(content, query, modules)
@@ -2068,6 +2147,7 @@ fn (mut app App) indexed_completions(uri string, position Position, queries ...s
 	}
 	return IndexedCompletionResult{
 		items:           details
+		conditional_labels: module_result.conditional_labels
 		use_compiler:    module_result.use_compiler
 		imports_pending: imports_pending
 	}
@@ -3249,12 +3329,12 @@ fn (mut app App) function_return_type_raw(uri string, content string, candidate 
 	}
 	expected_module := module_path.all_after_last('.')
 	mut return_types := map[string]bool{}
-	for indexed_uri, entry in app.symbol_index {
-		if normalized_index_path(os.dir(uri_to_path(indexed_uri))) != normalized_dir
-			|| entry.module_name != expected_module {
+	for indexed_uri in app.indexed_uris_in_dir(dir) {
+		entry := app.symbol_index[indexed_uri] or { continue }
+		if entry.module_name != expected_module {
 			continue
 		}
-		for symbol in entry.doc_symbols {
+		for symbol in entry.symbols() {
 			if symbol.kind != sym_kind_function || extract_simple_fn_name(symbol.name) != fn_name
 				|| !source_declaration_is_public(indexed_uri, symbol, app) {
 				continue
@@ -3285,15 +3365,11 @@ fn (mut app App) module_function_return_type_raw(uri string, content string, fn_
 		return ''
 	}
 	app.ensure_dir_shallow_indexed(dir)
-	normalized_dir := normalized_index_path(dir)
 	module_name := indexed_module_name(content)
-	mut indexed_uris := app.symbol_index.keys()
-	indexed_uris.sort()
-	for indexed_uri in indexed_uris {
+	for indexed_uri in app.indexed_uris_in_dir(dir) {
 		entry := app.symbol_index[indexed_uri] or { continue }
-		if normalized_index_path(os.dir(uri_to_path(indexed_uri))) != normalized_dir
-			|| entry.module_name != module_name
-			|| !entry.doc_symbols.any(it.kind == sym_kind_function && it.name == fn_name) {
+		if entry.module_name != module_name
+			|| !entry.symbols().any(it.kind == sym_kind_function && it.name == fn_name) {
 			continue
 		}
 		source := app.index_source_for(indexed_uri) or { continue }
@@ -3651,18 +3727,15 @@ fn (mut app App) indexed_method_symbols(uri string, content string, receiver_typ
 	mut matches := []Location{}
 	mut items := []Detail{}
 	mut has_conditional := false
-	mut indexed_uris := app.symbol_index.keys()
-	indexed_uris.sort()
-	for indexed_uri in indexed_uris {
+	for indexed_uri in app.indexed_uris_in_dir(dir) {
 		entry := app.symbol_index[indexed_uri] or { continue }
-		if entry.module_name != expected_module || os.file_name(uri_to_path(indexed_uri)) !in active_names
-			|| !same_index_dir(os.dir(uri_to_path(indexed_uri)), lex_dir, normalized_dir) {
+		if entry.module_name != expected_module || os.file_name(uri_to_path(indexed_uri)) !in active_names {
 			continue
 		}
 		mut source_lines := []string{}
 		mut file_occurrences := map[string][]TokenOccurrence{}
 		mut source_loaded := false
-		for symbol in entry.doc_symbols {
+		for symbol in entry.symbols() {
 			if symbol.kind != sym_kind_method || method_receiver_type(symbol.name) != type_name {
 				continue
 			}
@@ -3869,20 +3942,17 @@ fn (mut app App) indexed_struct_field_completions_visited(uri string, content st
 	mut has_conditional := false
 	mut has_unresolved_embedded := false
 	mut resolved_type := false
-	mut indexed_uris := app.symbol_index.keys()
-	indexed_uris.sort()
-	for indexed_uri in indexed_uris {
+	for indexed_uri in app.indexed_uris_in_dir(dir) {
 		entry := app.symbol_index[indexed_uri] or { continue }
 		if entry.module_name != expected_module || os.file_name(uri_to_path(indexed_uri)) !in active_names
-			|| !entry.doc_symbols.any(it.kind == sym_kind_struct && normalize_receiver_type(it.name) == type_name)
-			|| !same_index_dir(os.dir(uri_to_path(indexed_uri)), lex_dir, normalized_dir) {
+			|| !entry.symbols().any(it.kind == sym_kind_struct && normalize_receiver_type(it.name) == type_name) {
 			continue
 		}
 		source := app.index_source_for(indexed_uri) or { continue }
 		source_lines := source.split_into_lines()
 		code_lines := source_code_lines(source)
 		declaration_imports := parse_import_aliases(source)
-		for symbol in entry.doc_symbols {
+		for symbol in entry.symbols() {
 			if symbol.kind != sym_kind_struct || normalize_receiver_type(symbol.name) != type_name {
 				continue
 			}
@@ -4154,15 +4224,12 @@ fn (mut app App) indexed_enum_members(uri string, content string, type_name stri
 			app.reindex_uri(open_uri)
 		}
 	}
-	mut indexed_uris := app.symbol_index.keys()
-	indexed_uris.sort()
-	for indexed_uri in indexed_uris {
+	for indexed_uri in app.indexed_uris_in_dir(dir) {
 		entry := app.symbol_index[indexed_uri] or { continue }
-		if normalized_index_path(os.dir(uri_to_path(indexed_uri))) != normalized_dir
-			|| entry.module_name != expected_module {
+		if entry.module_name != expected_module {
 			continue
 		}
-		for symbol in entry.doc_symbols {
+		for symbol in entry.symbols() {
 			if symbol.kind == sym_kind_enum && symbol.name == name {
 				return symbol.children.filter(it.kind == sym_kind_enum_member).map(Detail{
 					kind:   20 // CompletionItemKind.EnumMember
@@ -4585,6 +4652,27 @@ mut:
 }
 
 fn source_line_import_code(line string, mut state ImportScanState) string {
+	// Ordinary lines need no masking. Keep the preceding delimiter for lifetime
+	// recognition on the next line, including across blank lines.
+	if state.quote == 0 && state.block_comment_depth == 0 && state.interpolations.len == 0 {
+		mut plain := true
+		mut trailer := -1
+		for i, c in line {
+			if c == `/` && i + 1 < line.len && line[i + 1] == `/` {
+				if trailer >= 0 { state.prev_trailer = trailer }
+				return line[..i]
+			}
+			if c == `/` || c == 39 || c == 34 || c == 96 {
+				plain = false
+				break
+			}
+			if !c.is_space() { trailer = int(c) }
+		}
+		if plain {
+			if trailer >= 0 { state.prev_trailer = trailer }
+			return line
+		}
+	}
 	mut code := []u8{cap: line.len}
 	mut col := 0
 	for col < line.len {
@@ -4699,7 +4787,10 @@ fn source_line_import_code(line string, mut state ImportScanState) string {
 }
 
 fn source_code_lines(content string) []string {
-	raw_lines := content.split_into_lines()
+	return mask_source_lines(content.split_into_lines())
+}
+
+fn mask_source_lines(raw_lines []string) []string {
 	// Reserve once: repeated array growth fragmented the Windows GC heap
 	// while indexing the compiler's many large source files.
 	mut lines := []string{cap: raw_lines.len}
@@ -4788,23 +4879,20 @@ fn (mut app App) get_imported_module_member_completions(module_path string, work
 	expected_module := module_path.all_after_last('.')
 	mut seen_labels := map[string]bool{}
 	mut has_conditional := false
-	mut indexed_uris := app.symbol_index.keys()
-	indexed_uris.sort()
-	for indexed_uri in indexed_uris {
+	for indexed_uri in app.indexed_uris_in_dir(module_dir) {
 		entry := app.symbol_index[indexed_uri] or { continue }
-		if normalized_index_path(os.dir(uri_to_path(indexed_uri))) != normalized_dir
-			|| os.file_name(uri_to_path(indexed_uri)) !in active_names || entry.module_name != expected_module {
+		if os.file_name(uri_to_path(indexed_uri)) !in active_names || entry.module_name != expected_module {
 			continue
 		}
 		if entry.has_conditional_public_completions {
 			has_conditional = true
 		}
-		for item in entry.public_module_completions {
-			if item.label in seen_labels {
+		for item in entry.module_completions {
+			if !item.is_public || item.label in seen_labels {
 				continue
 			}
 			seen_labels[item.label] = true
-			items << item
+			items << item.to_detail()
 		}
 	}
 	return IndexedModuleCompletionResult{
@@ -4933,7 +5021,7 @@ fn update_expression_delimiter_depth(line string, initial_depth int) int {
 	return depth
 }
 
-enum CompileTimeCondition {
+enum CompileTimeCondition as u8 {
 	none
 	attribute
 	block
@@ -4950,9 +5038,7 @@ fn conditional_lines_from_masked(lines []string) []CompileTimeCondition {
 	mut pending_conditional_attribute := false
 	mut attribute_depth := 0
 	mut attribute_content := []u8{}
-	mut scan_state := ImportScanState{}
-	for line_idx, raw_line in lines {
-		line := source_line_import_code(raw_line, mut scan_state)
+	for line_idx, line in lines {
 		result[line_idx] = if conditional_depths.len > 0 {
 			.block
 		} else if pending_conditional_attribute {
@@ -5033,8 +5119,11 @@ fn conditional_lines_from_masked(lines []string) []CompileTimeCondition {
 }
 
 fn parse_module_member_completions_from_lines(lines []string, conditional_lines []CompileTimeCondition, public_only bool) ParsedModuleCompletionIndex {
-	mut items := []Detail{}
+	mut items := []IndexedCompletion{}
 	mut has_conditional := false
+	mut has_conditional_public := false
+	mut conditional_labels := []GuardedCompletion{}
+	mut disabled_depth := 0
 	mut in_const_block := false
 	mut const_block_public := false
 	mut const_expression_depth := 0
@@ -5045,9 +5134,28 @@ fn parse_module_member_completions_from_lines(lines []string, conditional_lines 
 		if trimmed == '' || trimmed.starts_with('//') {
 			continue
 		}
+		if disabled_depth > 0 {
+			for c in trimmed {
+				if c == `{` { disabled_depth++ }
+				if c == `}` {
+					disabled_depth--
+					if disabled_depth == 0 { break }
+				}
+			}
+		} else if conditional_lines[line_idx] == .block && disabled_host_branch(trimmed) {
+			disabled_depth = 1
+		}
 		if conditional_lines[line_idx] != .none {
 			if module_completion_declaration(trimmed, public_only) {
+				// A group or an incomplete header can introduce unknown names.
+				// An empty label conservatively requires compiler assistance.
+				header := trimmed.trim_string_left('pub ').all_after(' ').trim_space()
+				label := first_word(header).all_before('(').all_before('[').all_before('=')
+				conditional_labels << GuardedCompletion{label, disabled_depth > 0}
 				has_conditional = true
+				if trimmed.starts_with('pub ') {
+					has_conditional_public = true
+				}
 			}
 			continue
 		}
@@ -5064,10 +5172,10 @@ fn parse_module_member_completions_from_lines(lines []string, conditional_lines 
 			if global_expression_depth == 0 && !public_only {
 				name := first_word(trimmed)
 				if is_valid_v_identifier_name(name) {
-					items << Detail{
-						kind:   6 // CompletionItemKind.Variable
-						label:  name
-						detail: '__global'
+					items << IndexedCompletion{
+						kind:      6 // CompletionItemKind.Variable
+						label:     name
+						detail:    '__global'
 					}
 				}
 			}
@@ -5089,10 +5197,11 @@ fn parse_module_member_completions_from_lines(lines []string, conditional_lines 
 			if const_expression_depth == 0 {
 				name := const_block_assignment_name(trimmed)
 				if name != '' && (!public_only || const_block_public) {
-					items << Detail{
-						kind:   21 // CompletionItemKind.Constant
-						label:  name
-						detail: if const_block_public { 'pub const' } else { 'const' }
+					items << IndexedCompletion{
+						is_public: const_block_public
+						kind:      21 // CompletionItemKind.Constant
+						label:     name
+						detail:    if const_block_public { 'pub const' } else { 'const' }
 					}
 				}
 			}
@@ -5118,22 +5227,23 @@ fn parse_module_member_completions_from_lines(lines []string, conditional_lines 
 			}
 			detail_str := '${if is_public { 'pub ' } else { '' }}${complete_declaration}'.all_before('{').trim_space()
 			insert := build_fn_snippet(fn_name, after_fn[paren_idx..])
-			items << Detail{
-				kind:               3 // CompletionItemKind.Function
-				label:              fn_name
-				detail:             detail_str
-				insert_text:        insert
-				insert_text_format: if insert.contains('\$') { 2 } else { 1 }
+			items << IndexedCompletion{
+				is_public: is_public
+				kind:      3 // CompletionItemKind.Function
+				label:     fn_name
+				detail:    detail_str
+				insert:    insert
 			}
 			continue
 		}
 		if declaration.starts_with('const ') {
 			name := extract_const_name(declaration[6..])
 			if name != '' {
-				items << Detail{
-					kind:   21
-					label:  name
-					detail: trimmed.all_before('=').trim_space()
+				items << IndexedCompletion{
+					is_public: is_public
+					kind:      21
+					label:     name
+					detail:    trimmed.all_before('=').trim_space()
 				}
 			}
 			continue
@@ -5141,10 +5251,11 @@ fn parse_module_member_completions_from_lines(lines []string, conditional_lines 
 		if declaration.starts_with('struct ') {
 			name := module_type_completion_name(declaration[7..])
 			if name != '' {
-				items << Detail{
-					kind:   22 // CompletionItemKind.Struct
-					label:  name
-					detail: trimmed.all_before('{').trim_space()
+				items << IndexedCompletion{
+					is_public: is_public
+					kind:      22 // CompletionItemKind.Struct
+					label:     name
+					detail:    trimmed.all_before('{').trim_space()
 				}
 			}
 			continue
@@ -5152,10 +5263,11 @@ fn parse_module_member_completions_from_lines(lines []string, conditional_lines 
 		if declaration.starts_with('union ') {
 			name := module_type_completion_name(declaration[6..])
 			if name != '' {
-				items << Detail{
-					kind:   22 // CompletionItemKind.Struct
-					label:  name
-					detail: trimmed.all_before('{').trim_space()
+				items << IndexedCompletion{
+					is_public: is_public
+					kind:      22 // CompletionItemKind.Struct
+					label:     name
+					detail:    trimmed.all_before('{').trim_space()
 				}
 			}
 			continue
@@ -5163,10 +5275,11 @@ fn parse_module_member_completions_from_lines(lines []string, conditional_lines 
 		if declaration.starts_with('enum ') {
 			name := module_type_completion_name(declaration[5..])
 			if name != '' {
-				items << Detail{
-					kind:   13 // CompletionItemKind.Enum
-					label:  name
-					detail: trimmed.all_before('{').trim_space()
+				items << IndexedCompletion{
+					is_public: is_public
+					kind:      13 // CompletionItemKind.Enum
+					label:     name
+					detail:    trimmed.all_before('{').trim_space()
 				}
 			}
 			continue
@@ -5174,10 +5287,11 @@ fn parse_module_member_completions_from_lines(lines []string, conditional_lines 
 		if declaration.starts_with('interface ') {
 			name := module_type_completion_name(declaration[10..])
 			if name != '' {
-				items << Detail{
-					kind:   8 // CompletionItemKind.Interface
-					label:  name
-					detail: trimmed.all_before('{').trim_space()
+				items << IndexedCompletion{
+					is_public: is_public
+					kind:      8 // CompletionItemKind.Interface
+					label:     name
+					detail:    trimmed.all_before('{').trim_space()
 				}
 			}
 			continue
@@ -5185,17 +5299,20 @@ fn parse_module_member_completions_from_lines(lines []string, conditional_lines 
 		if declaration.starts_with('type ') {
 			name := module_type_completion_name(declaration[5..])
 			if name != '' {
-				items << Detail{
-					kind:   7 // CompletionItemKind.Class
-					label:  name
-					detail: trimmed.all_before('=').trim_space()
+				items << IndexedCompletion{
+					is_public: is_public
+					kind:      7 // CompletionItemKind.Class
+					label:     name
+					detail:    trimmed.all_before('=').trim_space()
 				}
 			}
 		}
 	}
 	return ParsedModuleCompletionIndex{
-		items:           items
-		has_conditional: has_conditional
+		conditional_labels: conditional_labels
+		items:                  items
+		has_conditional:        has_conditional
+		has_conditional_public: has_conditional_public
 	}
 }
 
@@ -5724,7 +5841,19 @@ fn (mut app App) handle_workspace_symbol(request Request) Response {
 	// queries reuse the index instead of re-reading and re-parsing the workspace.
 	app.ensure_indexed_for_request(app.index_query_dirs())
 	app.ensure_loose_file_dirs_shallow_indexed()
+	// Refresh first so completed walks and edits invalidate even cached misses.
+	if cached := app.last_workspace_matches {
+		if cached.generation == app.index_generation {
+			if matches := cached.refine(query) {
+				app.end_progress(token, '')
+				return Response{id: request.id, result: matches}
+			}
+		}
+	}
 	results := app.query_workspace_symbols(query)
+	if query.len <= 1024 {
+		app.last_workspace_matches = WorkspaceMatches{query, app.index_generation, results}
+	}
 	app.end_progress(token, '')
 	return Response{
 		id:     request.id
@@ -6015,11 +6144,8 @@ fn (mut app App) rename_request(request Request) !Response {
 // the document/line is unavailable.
 fn (app &App) client_col_to_byte_col(uri string, line int, col int) int {
 	content := app.open_files[uri] or { os.read_file(uri_to_path(uri)) or { return col } }
-	lines := content.split_into_lines()
-	if line < 0 || line >= lines.len {
-		return col
-	}
-	return encoded_col_to_byte(lines[line], col, app.position_encoding)
+	text := source_line_at_index(content, line) or { return col }
+	return encoded_col_to_byte(text, col, app.position_encoding)
 }
 
 // byte_col_to_client_col converts a byte column reported by the compiler (for
@@ -6027,24 +6153,14 @@ fn (app &App) client_col_to_byte_col(uri string, line int, col int) int {
 // encoding. Falls back to the raw column when the document/line is unavailable.
 fn (app &App) byte_col_to_client_col(uri string, line int, byte_col int) int {
 	content := app.open_files[uri] or { os.read_file(uri_to_path(uri)) or { return byte_col } }
-	lines := content.split_into_lines()
-	if line < 0 || line >= lines.len {
-		return byte_col
-	}
-	return byte_to_encoded_col(lines[line], byte_col, app.position_encoding)
+	text := source_line_at_index(content, line) or { return byte_col }
+	return byte_to_encoded_col(text, byte_col, app.position_encoding)
 }
 
 fn (app &App) get_word_at_position(uri string, line int, col int) string {
 	content := app.open_files[uri] or { os.read_file(uri_to_path(uri)) or { return '' } }
-	lines := content.split_into_lines()
-	if line < 0 || line >= lines.len {
-		return ''
-	}
-	if col < 0 {
-		return ''
-	}
-
-	text := lines[line]
+	if col < 0 { return '' }
+	text := source_line_at_index(content, line) or { return '' }
 	byte_col := encoded_col_to_byte(text, col, app.position_encoding)
 	if byte_col >= text.len {
 		return ''
@@ -6457,6 +6573,10 @@ fn source_occurrence_is_method_declaration(lines []string, target_line int, star
 		|| start_byte > lines[target_line].len {
 		return false
 	}
+	// A receiver must end in a closing parenthesis. Leave comments,
+	// strings and continuation lines to the full lexical scan.
+	prev := previous_nonspace_byte(lines[target_line], start_byte)
+	if prev in [`(`, `,`, `=`, `.`, `[`, `:`] { return false }
 	mut code_lines := []string{cap: target_line + 1}
 	mut scan_state := ImportScanState{}
 	for line_idx in 0 .. target_line + 1 {
@@ -6502,6 +6622,7 @@ fn source_line_is_hash_directive(lines []string, target_line int) bool {
 	if target_line < 0 || target_line >= lines.len {
 		return false
 	}
+	if !lines[target_line].contains('#') { return false }
 	mut scan_state := ImportScanState{}
 	for line_idx in 0 .. target_line + 1 {
 		line := source_line_import_code(lines[line_idx], mut scan_state)
@@ -6977,6 +7098,10 @@ fn name_needs_other_defines(name string) bool {
 // separate targets, so it is judged on its own.
 fn (mut app App) active_indexed_source_file_names(dir string, active_test_file_name string) map[string]bool {
 	entries := os.ls(dir) or { return map[string]bool{} }
+	return app.active_names_from_entries(dir, active_test_file_name, entries)
+}
+
+fn (mut app App) active_names_from_entries(dir string, active_test_file_name string, entries []string) map[string]bool {
 	mut file_names := entries.filter(it.ends_with('.v'))
 	file_names.sort()
 	host := pref.host_target()
@@ -7058,19 +7183,28 @@ fn (mut app App) find_indexed_source_definition(dir string, symbol string, activ
 			app.reindex_uri(open_uri)
 		}
 	}
-	active_file_names := app.active_indexed_source_file_names(dir, active_test_file_name)
-	app.ensure_dir_shallow_indexed(dir, ShallowIndexFilter{
-		symbol:       symbol
-		active_files: active_file_names
-	})
+	active_file_names, generation := app.scan_module(dir, active_test_file_name, symbol)
 	simple_name := symbol.all_after_last('.')
 	mut found := ?Location(none)
 	mut found_kind := 0
-	// Building the symbol lookup walks every declaration in the scope. Keep it
-	// keyed by the index generation so repeated definition and hover requests
-	// pay for that walk only after a source actually changes.
-	key := '${normalized_index_path(dir)}\x00${expected_module}\x00${active_test_file_name}\x00${require_public}'
-	for candidate in app.cached_definition_symbols(key, dir, expected_module, active_file_names)[symbol] or { []DefinitionCandidate{} } {
+	// Disk declarations stay reusable during typing. Read open declarations
+	// from the current buffer index so additions and removals apply immediately.
+	key := '${normalized_dir}\x00${expected_module}\x00${active_test_file_name}\x00${require_public}'
+	closed := app.cached_definition_symbols(key, dir, expected_module, active_file_names, generation)
+	mut candidates := (closed[symbol] or { []DefinitionCandidate{} }).clone()
+	for open_uri, _ in app.open_files {
+		path := uri_to_path(open_uri)
+		if os.file_name(path) !in active_file_names
+			|| !same_index_dir(os.dir(path), lexical_index_path(dir), normalized_dir) { continue }
+		entry := app.symbol_index[open_uri] or { continue }
+		if entry.module_name != expected_module { continue }
+		for sym in entry.symbols() {
+			if source_definition_kind_is_supported(sym.kind) && extract_simple_fn_name(sym.name) == symbol {
+				candidates << DefinitionCandidate{open_uri, sym}
+			}
+		}
+	}
+	for candidate in candidates {
 		entry := app.symbol_index[candidate.uri] or { continue }
 		sym := candidate.sym
 		if !source_definition_kind_is_supported(sym.kind)
@@ -7173,24 +7307,24 @@ fn (mut app App) evict_module_completions_cache() {
 }
 
 // cached_definition_symbols returns the symbol -> declarations lookup for one
-// scope, rebuilding it when the index generation changes.
+// scope of closed files, rebuilding it after a new module scan.
 fn (mut app App) cached_definition_symbols(key string, dir string, expected_module string,
-	active_file_names map[string]bool) map[string][]DefinitionCandidate {
+	active_file_names map[string]bool, generation u64) map[string][]DefinitionCandidate {
 	if cached := app.definition_cache[key] {
-		if cached.generation == app.index_generation {
+		if cached.generation == generation && cached.open_uris == app.open_files.keys() {
 			return cached.by_symbol
 		}
 	}
 	mut by_symbol := map[string][]DefinitionCandidate{}
 	for uri in app.indexed_uris_in_dir(dir) {
-		if os.file_name(uri_to_path(uri)) !in active_file_names {
+		if uri in app.open_files || os.file_name(uri_to_path(uri)) !in active_file_names {
 			continue
 		}
 		entry := app.symbol_index[uri] or { continue }
 		if entry.module_name != expected_module {
 			continue
 		}
-		for sym in entry.doc_symbols {
+		for sym in entry.symbols() {
 			if !source_definition_kind_is_supported(sym.kind) {
 				continue
 			}
@@ -7206,7 +7340,8 @@ fn (mut app App) cached_definition_symbols(key string, dir string, expected_modu
 	}
 	app.evict_definition_cache()
 	app.definition_cache[key] = DefinitionCache{
-		generation: app.index_generation
+		open_uris: app.open_files.keys()
+		generation: generation
 		by_symbol:  by_symbol
 	}
 	return by_symbol
@@ -8048,7 +8183,7 @@ fn (mut app App) handle_document_symbols(request Request) Response {
 	if entry := app.symbol_index[uri] {
 		return Response{
 			id:     request.id
-			result: entry.doc_symbols
+			result: entry.symbols()
 		}
 	}
 	content := app.open_files[uri] or { '' }
@@ -8793,14 +8928,42 @@ fn parse_document_symbols(content string) []DocumentSymbol {
 // masking allocation per file.
 fn parse_document_symbols_from_lines(lines []string, code_lines []string) []DocumentSymbol {
 	mut symbols := []DocumentSymbol{}
+	for decl in scan_declarations(code_lines) {
+		sym := make_symbol(decl.name, decl.kind, decl.line, lines[decl.line])
+		if decl.kind in [sym_kind_field, sym_kind_enum_member] {
+			symbols[symbols.len - 1].children << sym
+		} else {
+			symbols << sym
+		}
+	}
+	return symbols
+}
+
+// Both the LSP tree and the compact workspace outline consume this same
+// ordered stream. Fields and enum values always follow their owner.
+struct SourceDeclaration {
+	name string
+	kind int
+	line int
+}
+
+fn scan_declarations(code_lines []string) []SourceDeclaration {
+	mut symbols := []SourceDeclaration{}
 	// Track whether we are inside a struct or enum block to collect children.
 	mut in_struct := false
 	mut in_enum := false
 	mut in_struct_attribute := false
-	mut current_parent_idx := -1 // index into `symbols` for the current parent
 
-	for i, raw_line in lines {
-		line := code_lines[i].trim_space()
+	for i, masked in code_lines {
+		// Most lines inside functions cannot start declarations. Avoid
+		// copying their indentation and body into a trimmed string.
+		mut first := 0
+		for first < masked.len && masked[first].is_space() { first++ }
+		if first == masked.len { continue }
+		if !in_struct && !in_enum && masked[first] !in [`p`, `f`, `s`, `e`, `i`, `c`, `t`] {
+			continue
+		}
+		line := masked.trim_space()
 
 		// Skip blank lines and pure comment lines
 		if line == '' || line.starts_with('//') {
@@ -8812,12 +8975,11 @@ fn parse_document_symbols_from_lines(lines []string, code_lines []string) []Docu
 			in_struct = false
 			in_enum = false
 			in_struct_attribute = false
-			current_parent_idx = -1
 			continue
 		}
 
 		// Inside a struct body — collect field names
-		if in_struct && current_parent_idx >= 0 {
+		if in_struct {
 			if in_struct_attribute {
 				if line.contains(']') {
 					in_struct_attribute = false
@@ -8836,18 +8998,16 @@ fn parse_document_symbols_from_lines(lines []string, code_lines []string) []Docu
 			// First token before whitespace is the field name
 			field_name := first_word(line)
 			if field_name != '' && !field_name.starts_with('//') {
-				child := make_symbol(field_name, sym_kind_field, i, raw_line)
-				symbols[current_parent_idx].children << child
+				symbols << SourceDeclaration{field_name, sym_kind_field, i}
 			}
 			continue
 		}
 
 		// Inside an enum body — collect member names
-		if in_enum && current_parent_idx >= 0 {
+		if in_enum {
 			member_name := first_word(line)
 			if member_name != '' && !member_name.starts_with('//') {
-				child := make_symbol(member_name, sym_kind_enum_member, i, raw_line)
-				symbols[current_parent_idx].children << child
+				symbols << SourceDeclaration{member_name, sym_kind_enum_member, i}
 			}
 			continue
 		}
@@ -8866,43 +9026,41 @@ fn parse_document_symbols_from_lines(lines []string, code_lines []string) []Docu
 			} else {
 				sym_kind_function
 			}
-			symbols << make_symbol(name, kind, i, raw_line)
+			symbols << SourceDeclaration{name, kind, i}
 		} else if stripped.starts_with('struct ') {
 			name := first_word(stripped[7..])
 			if name != '' {
-				symbols << make_symbol(name, sym_kind_struct, i, raw_line)
+				symbols << SourceDeclaration{name, sym_kind_struct, i}
 				// Enter struct body if the opening brace is on the same line
 				if line.contains('{') && !line.contains('}') {
 					in_struct = true
 					in_enum = false
 					in_struct_attribute = false
-					current_parent_idx = symbols.len - 1
 				}
 			}
 		} else if stripped.starts_with('enum ') {
 			name := first_word(stripped[5..])
 			if name != '' {
-				symbols << make_symbol(name, sym_kind_enum, i, raw_line)
+				symbols << SourceDeclaration{name, sym_kind_enum, i}
 				if line.contains('{') && !line.contains('}') {
 					in_enum = true
 					in_struct = false
-					current_parent_idx = symbols.len - 1
 				}
 			}
 		} else if stripped.starts_with('interface ') {
 			name := first_word(stripped[10..])
 			if name != '' {
-				symbols << make_symbol(name, sym_kind_interface, i, raw_line)
+				symbols << SourceDeclaration{name, sym_kind_interface, i}
 			}
 		} else if stripped.starts_with('const ') {
 			name := extract_const_name(stripped[6..])
 			if name != '' {
-				symbols << make_symbol(name, sym_kind_constant, i, raw_line)
+				symbols << SourceDeclaration{name, sym_kind_constant, i}
 			}
 		} else if stripped.starts_with('type ') {
 			name := first_word(stripped[5..])
 			if name != '' {
-				symbols << make_symbol(name, sym_kind_class, i, raw_line)
+				symbols << SourceDeclaration{name, sym_kind_class, i}
 			}
 		}
 	}
@@ -9814,17 +9972,6 @@ fn (mut app App) collect_module_completions(current_file_uri string, working_dir
 	}
 	normalized_working_dir := normalized_index_path(working_dir)
 	cache_key := '${normalized_working_dir}\x00${current_module}\x00${active_test_name}'
-	// Refresh the directory before consulting the cache. The shallow walk
-	// discovers files created since the last walk even when the generation is
-	// unchanged (new files do not bump it until walked) and even within the
-	// watcherless throttle: unknown URIs are always indexed, and without file
-	// watchers deletions are reconciled on every walk, so only re-reads of
-	// unchanged files wait for the throttle. Directory membership is refreshed
-	// here too, before the generation check: a new sibling cannot bump the
-	// generation until it is indexed, so checking the cache first would keep
-	// serving a stale merged list until some other request happened to walk.
-	// The walk itself is one `ls` plus fingerprint checks; only the
-	// merged-list rebuild is cached.
 	working_prefix := if normalized_working_dir.ends_with('/') {
 		normalized_working_dir
 	} else {
@@ -9841,38 +9988,34 @@ fn (mut app App) collect_module_completions(current_file_uri string, working_dir
 		}
 		app.reindex_uri(open_uri)
 	}
-	app.ensure_dir_shallow_indexed(working_dir)
-	active_names := app.active_indexed_source_file_names(working_dir, active_test_name)
+	active_names, _ := app.scan_module(working_dir, active_test_name, '')
 	if cached := app.module_completions_cache[cache_key] {
 		if cached.generation == app.index_generation {
 			return cached.result
 		}
 	}
-	normalized_dir := normalized_index_path(working_dir)
-	lex_dir := lexical_index_path(working_dir)
 	mut items := []Detail{}
+	mut conditional_labels := []GuardedCompletion{}
 	mut has_conditional := false
 	for indexed_uri in app.indexed_uris_in_dir(working_dir) {
 		entry := app.symbol_index[indexed_uri] or { continue }
-		// Cheapest filters first: module match is pure memory, filename is
-		// one map lookup. The directory check only canonicalizes when the
-		// lexical comparison disagrees (symlink/case aliases).
-		if entry.module_name != current_module {
-			continue
-		}
-		indexed_path := uri_to_path(indexed_uri)
-		if os.file_name(indexed_path) !in active_names {
-			continue
-		}
-		if !same_index_dir(os.dir(indexed_path), lex_dir, normalized_dir) {
+		if entry.module_name != current_module || os.file_name(uri_to_path(indexed_uri)) !in active_names {
 			continue
 		}
 		if entry.has_conditional_module_completions {
 			has_conditional = true
+			if entry.conditional_labels.len == 0 {
+				conditional_labels << GuardedCompletion{}
+			} else {
+				conditional_labels << entry.conditional_labels
+			}
 		}
-		items << entry.module_completions
+		for item in entry.module_completions {
+			items << item.to_detail()
+		}
 	}
 	result := IndexedModuleCompletionResult{
+		conditional_labels: conditional_labels
 		items:        items
 		use_compiler: has_conditional
 	}
@@ -10036,7 +10179,7 @@ fn (mut app App) builtin_call_items() map[string]Detail {
 			parsed := parse_module_member_completions_from_lines(lines, unconditional, true)
 			for item in parsed.items {
 				if item.kind == 3 && item.label in v_builtins && item.label !in items {
-					items[item.label] = item
+					items[item.label] = item.to_detail()
 				}
 			}
 		}

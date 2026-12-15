@@ -131,6 +131,8 @@ mut:
 	v_dir_cached                                bool
 	ownership_support_probed                    bool                         // Whether the `-ownership` probe has run this session
 	ownership_supported                         bool                         // Whether the compiler accepts `-ownership`
+	index_dir_uris                              map[string][]string
+	index_dir_generation                        u64
 	symbol_index                                map[string]IndexEntry        // Persistent per-URI symbol index (see index.v)
 	active_source_files                         map[string]ActiveSourceFiles // Saved build-file selection per directory
 	indexed_dirs                                map[string]bool              // Project dirs already walked into the index
@@ -191,6 +193,10 @@ mut:
 	module_imports_cache                map[string]ModuleImports          // The modules each module imports (see module_imports.v)
 	builtin_calls_cache                 map[string]map[string]Detail      // V's builtin functions as completion items, per vlib/builtin folder
 	index_generation                    u64 // bumps when any indexed file changes
+	last_compiler_completion            ?CompilerCompletion
+	last_workspace_matches              ?WorkspaceMatches
+	last_module_scan                    ?ModuleScan
+	buffer_index_updates                u64 // index changes confined to open buffers
 	module_completions_cache            map[string]ModuleCompletionsCache // merged per-directory module completions
 	definition_cache                    map[string]DefinitionCache        // symbol -> declarations, per scope
 	format_cache                        map[string]FormatCacheEntry       // formatter answer by source and compiler
@@ -209,29 +215,16 @@ mut:
 	vdoc_index                          &VDocIndexCache = &VDocIndexCache{}
 }
 
-// FuzzyUriSymbols are one indexed file's prepared search keys, reused while
-// its content fingerprint is unchanged.
+// Active files with full entries also need a searchable outline.
 struct FuzzyUriSymbols {
 	fingerprint int
-	candidates  []WorkspaceSymbolCandidate
-	all         []WorkspaceSymbol
+	outline     FileOutline
 }
 
-// WorkspaceSymbolCandidate is one declaration prepared for fuzzy search.
-struct WorkspaceSymbolCandidate {
-	name       string
-	normalized string
-	trigrams   []string
-	uri        string
-	kind       int
-	sel        LSPRange
-}
-
-// FuzzySymbolsCache holds prepared search keys computed from the index once.
+// Keep only the stable traversal order across workspace queries.
 struct FuzzySymbolsCache {
-	generation  u64
-	candidates  []WorkspaceSymbolCandidate
-	all_symbols []WorkspaceSymbol
+	generation u64
+	uris       []string
 }
 
 // FormatCacheEntry is a formatter answer for one source/compiler pair.
@@ -249,6 +242,7 @@ struct DefinitionCandidate {
 
 // DefinitionCache is a per-scope symbol lookup, rebuilt when the index changes.
 struct DefinitionCache {
+	open_uris []string
 	generation u64
 	by_symbol  map[string][]DefinitionCandidate
 }
@@ -640,7 +634,7 @@ fn main() {
 		app.open_files[uri] = content
 		app.reindex_uri(uri)
 		if entry := app.symbol_index[uri] {
-			println(json2.encode(entry.doc_symbols))
+			println(json2.encode(entry.symbols()))
 		} else {
 			println('[]')
 		}
@@ -1184,6 +1178,7 @@ fn parse_content_length_header(s string) !int {
 
 // handle_requests is the main request handler loop for both stdio and TCP modes.
 fn (mut app App) handle_requests[T](mut reader T) {
+	mut previous := ?PositionReply(none)
 	// The messages are read on a thread of their own, so that the ones that
 	// already arrived can be told apart: see next_incoming_index.
 	incoming := chan IncomingMessage{cap: incoming_message_queue}
@@ -1398,11 +1393,19 @@ fn (mut app App) handle_requests[T](mut reader T) {
 				continue
 			}
 		}
+		if prior := previous {
+			if answer := prior.reuse(app, method, lsp_request) {
+				app.write_response_or_cancelled(lsp_request.id, answer)
+				continue
+			}
+			previous = none
+		}
 		match method {
 			.completion {
 				// Phase 0 baseline: opt-in per-request timing.
 				started_ms := time.now().unix_milli()
 				resp := app.operation_at_pos(method, lsp_request)
+				previous = app.position_reply(method, lsp_request, resp)
 				if os.getenv('VLS_PERF_LOG') != '' {
 					elapsed_ms := time.now().unix_milli() - started_ms
 					app.send_log_message('request method=${method.str()} elapsed_ms=${elapsed_ms}',
@@ -1413,6 +1416,7 @@ fn (mut app App) handle_requests[T](mut reader T) {
 			.signature_help, .definition, .hover, .declaration {
 				phased := app.operation_at_pos_indexed(method, lsp_request)
 				if phased.done {
+					previous = app.position_reply(method, lsp_request, phased.resp)
 					app.write_response_or_cancelled(lsp_request.id, phased.resp)
 				} else if app.should_dispatch_async_line_info() {
 					// A completed line-info request taught the session what this
@@ -1611,6 +1615,9 @@ fn (mut app App) handle_requests[T](mut reader T) {
 					if doc_content := app.open_files[uri] {
 						app.write_notification(app.build_diagnostics_notification(uri, doc_content))
 					}
+				}
+				if app.open_files.len == 1 {
+					app.ensure_indexed_for_request(app.index_query_dirs())
 				}
 			}
 			.did_close {
@@ -2905,7 +2912,11 @@ fn (mut app App) on_initialized(_ Request) {
 	if !app.did_request_workspace_configuration {
 		app.request_workspace_configuration()
 	}
-	app.ensure_indexed_for_request(app.index_query_dirs())
+	// Starting the walk before didOpen would discard the entire first
+	// snapshot as soon as the client sends its first buffer.
+	if app.open_files.len > 0 {
+		app.ensure_indexed_for_request(app.index_query_dirs())
+	}
 	if !app.supports_dynamic_watched_files_registration {
 		log('VLS: client does not support dynamic watched-files registration; skipping watcher registration')
 		return
