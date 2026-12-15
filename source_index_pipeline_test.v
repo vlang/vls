@@ -13,7 +13,9 @@ fn source_index_test_project(files map[string]string) string {
 		os.mkdir_all(os.dir(path)) or { panic(err) }
 		os.write_file(path, content) or { panic(err) }
 	}
-	return root
+	// Some writer tests name files before creating them. Resolve the existing
+	// parent first so those paths share its canonical prefix on macOS.
+	return os.real_path(root)
 }
 
 fn source_index_test_job(app &App, root string, cache string, workers int) IndexRefreshJob {

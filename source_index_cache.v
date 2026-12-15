@@ -14,7 +14,7 @@ $if !windows {
 
 fn C.flock(int, int) int
 
-const source_index_cache_version = 1
+const source_index_cache_version = 2
 const source_index_cache_max_record_bytes = 4 * 1024 * 1024
 const source_index_cache_max_files = 4096
 const source_index_cache_max_bytes = u64(128 * 1024 * 1024)

@@ -131,6 +131,8 @@ mut:
 	v_dir_cached                                bool
 	ownership_support_probed                    bool                         // Whether the `-ownership` probe has run this session
 	ownership_supported                         bool                         // Whether the compiler accepts `-ownership`
+	index_dir_uris                              map[string][]string
+	index_dir_generation                        u64
 	symbol_index                                map[string]IndexEntry        // Persistent per-URI symbol index (see index.v)
 	active_source_files                         map[string]ActiveSourceFiles // Saved build-file selection per directory
 	indexed_dirs                                map[string]bool              // Project dirs already walked into the index
@@ -191,6 +193,7 @@ mut:
 	module_imports_cache                map[string]ModuleImports          // The modules each module imports (see module_imports.v)
 	builtin_calls_cache                 map[string]map[string]Detail      // V's builtin functions as completion items, per vlib/builtin folder
 	index_generation                    u64 // bumps when any indexed file changes
+	last_compiler_completion            ?CompilerCompletion
 	module_completions_cache            map[string]ModuleCompletionsCache // merged per-directory module completions
 	definition_cache                    map[string]DefinitionCache        // symbol -> declarations, per scope
 	format_cache                        map[string]FormatCacheEntry       // formatter answer by source and compiler
@@ -214,14 +217,12 @@ mut:
 struct FuzzyUriSymbols {
 	fingerprint int
 	candidates  []WorkspaceSymbolCandidate
-	all         []WorkspaceSymbol
 }
 
 // WorkspaceSymbolCandidate is one declaration prepared for fuzzy search.
 struct WorkspaceSymbolCandidate {
 	name       string
 	normalized string
-	trigrams   []string
 	uri        string
 	kind       int
 	sel        LSPRange
@@ -231,7 +232,6 @@ struct WorkspaceSymbolCandidate {
 struct FuzzySymbolsCache {
 	generation  u64
 	candidates  []WorkspaceSymbolCandidate
-	all_symbols []WorkspaceSymbol
 }
 
 // FormatCacheEntry is a formatter answer for one source/compiler pair.

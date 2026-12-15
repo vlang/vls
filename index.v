@@ -23,8 +23,7 @@ struct IndexEntry {
 	module_name                        string
 	doc_symbols                        []DocumentSymbol  // hierarchical symbols (as parse_document_symbols returns)
 	docs                               map[string]string // simple symbol name -> leading vdoc comment
-	module_completions                 []Detail          // all same-module top-level completion items
-	public_module_completions          []Detail          // exported completion items for imported modules
+	module_completions                 []IndexedCompletion
 	has_conditional_module_completions bool
 	has_conditional_public_completions bool
 	conditional_lines                  []CompileTimeCondition // declarations guarded by $if/$else or @[if]
@@ -41,12 +40,11 @@ fn build_index_entry(content string, enc PositionEncoding, fingerprint int) Inde
 	lines := content.split_into_lines()
 	// Reuse one masked line scan for symbols and completions, instead of
 	// allocating two large arrays for every indexed source file.
-	code_lines := source_code_lines(content)
+	code_lines := mask_source_lines(lines)
 	doc_syms := encode_document_symbols(parse_document_symbols_from_lines(lines, code_lines),
 		lines, enc)
 	conditional_lines := conditional_lines_from_masked(code_lines)
 	module_completion_index := parse_module_member_completions_from_lines(code_lines, conditional_lines, false)
-	public_module_completion_index := parse_module_member_completions_from_lines(code_lines, conditional_lines, true)
 	mut docs := map[string]string{}
 	for sym in doc_syms {
 		// A method is documented where its value's type is known, never by its
@@ -69,9 +67,8 @@ fn build_index_entry(content string, enc PositionEncoding, fingerprint int) Inde
 		doc_symbols:                        doc_syms
 		docs:                               docs
 		module_completions:                 module_completion_index.items
-		public_module_completions:          public_module_completion_index.items
 		has_conditional_module_completions: module_completion_index.has_conditional
-		has_conditional_public_completions: public_module_completion_index.has_conditional
+		has_conditional_public_completions: module_completion_index.has_conditional_public
 		conditional_lines:                  conditional_lines
 	}
 }
@@ -128,21 +125,55 @@ fn encode_range_chars(r LSPRange, lines []string, enc PositionEncoding) LSPRange
 	}
 }
 
-// indexed_uris_in_dir returns the URIs in the symbol index whose file lives in
-// `dir`, sorted. The directory check compares lexically first (no real_path
-// per file); the canonical fallback only runs for symlink/case aliases.
-fn (app &App) indexed_uris_in_dir(dir string) []string {
-	lex_dir := lexical_index_path(dir)
-	normalized_dir := normalized_index_path(dir)
-	mut out := []string{}
-	for uri in app.symbol_index.keys() {
-		if !same_index_dir(os.dir(uri_to_path(uri)), lex_dir, normalized_dir) {
-			continue
+// Group after bulk changes. Resolve aliases once per distinct directory,
+// and sort before grouping so each bucket retains deterministic URI order.
+// Callers treat the returned slice as read-only.
+fn (mut app App) indexed_uris_in_dir(dir string) []string {
+	if app.index_dir_generation != app.index_generation
+		|| (app.index_dir_uris.len == 0 && app.symbol_index.len > 0) {
+		app.index_dir_uris.clear()
+		mut canonical := map[string]string{}
+		mut uris := app.symbol_index.keys()
+		uris.sort()
+		for uri in uris {
+			parent := os.dir(uri_to_path(uri))
+			if parent !in canonical {
+				canonical[parent] = normalized_index_path(parent)
+			}
+			app.index_dir_uris[canonical[parent]] << uri
 		}
-		out << uri
+		app.index_dir_generation = app.index_generation
 	}
-	out.sort()
-	return out
+	return app.index_dir_uris[normalized_index_path(dir)] or { []string{} }
+}
+
+// Update the directory map incrementally on a single buffer change. Copy
+// just its bucket so a caller already iterating the previous slice can finish.
+// Bulk updates and changes to a directory alias still trigger a full rebuild.
+fn (mut app App) update_buffer_directory(uri string, was_indexed bool) {
+	if app.index_dir_generation + 1 != app.index_generation || app.index_dir_uris.len == 0
+		|| uri !in app.open_files {
+		return
+	}
+	dir := normalized_index_path(os.dir(uri_to_path(uri)))
+	uris := app.index_dir_uris[dir] or { []string{} }
+	if (uri in uris) != was_indexed {
+		return
+	}
+	if uri !in app.symbol_index {
+		if was_indexed {
+			app.index_dir_uris[dir] = uris.filter(it != uri)
+			if app.index_dir_uris[dir].len == 0 {
+				app.index_dir_uris.delete(dir)
+			}
+		}
+	} else if !was_indexed {
+		mut updated := uris.clone()
+		updated << uri
+		updated.sort()
+		app.index_dir_uris[dir] = updated
+	}
+	app.index_dir_generation = app.index_generation
 }
 
 // index_source_for returns the authoritative content for `uri`: the open buffer
@@ -643,6 +674,7 @@ fn (mut app App) reindex_uri(uri string, symbol_filter ...string) {
 			return
 		}
 	}
+	was_indexed := uri in app.symbol_index
 	if uri !in app.open_files && source_index_cache_enabled() {
 		entry := source_index_cached_disk_entry(uri_to_path(uri), content, app.position_encoding) or {
 			app.drop_index_uri(uri)
@@ -654,12 +686,15 @@ fn (mut app App) reindex_uri(uri string, symbol_filter ...string) {
 		app.symbol_index[uri] = build_index_entry(content, app.position_encoding, fp)
 	}
 	app.index_generation++
+	app.update_buffer_directory(uri, was_indexed)
 }
 
 // invalidate_index_uri drops a URI's entry so it is re-parsed on next access.
 fn (mut app App) invalidate_index_uri(uri string) {
+	was_indexed := uri in app.symbol_index
 	app.symbol_index.delete(uri)
 	app.index_generation++
+	app.update_buffer_directory(uri, was_indexed)
 }
 
 // drop_index_under removes indexed symbols and occurrence caches for every file
@@ -1096,7 +1131,7 @@ fn (mut app App) ensure_dir_shallow_indexed(dir string, filters ...ShallowIndexF
 		// deletion. Creation needs no such help: unknown URIs are indexed on
 		// every walk regardless of the throttle.
 		dir_norm := dir.replace('\\', '/').trim_right('/')
-		for uri in app.symbol_index.keys() {
+		for uri in app.indexed_uris_in_dir(dir) {
 			if uri in app.open_files || uri in present {
 				continue
 			}
@@ -1367,7 +1402,7 @@ fn (mut scheduler IndexRefreshScheduler) stop_and_wait() {
 	done := scheduler.worker_done
 	scheduler.mutex.unlock()
 	if started {
-		_ := <-done or {}
+		_ := <-done or { false }
 	}
 }
 
@@ -1684,7 +1719,7 @@ fn (mut app App) merge_index_refresh(mut result IndexRefreshResult) {
 // so the session releases them after their file reads finish.
 fn (mut app App) stop_index_refresh() {
 	if scan := app.completion_imports_scan {
-		_ := <-scan.result or {}
+		_ := <-scan.result or { []ImportableModule{} }
 		app.completion_imports_scan = none
 	}
 	if mut scheduler := app.index_refresh {
@@ -1811,7 +1846,7 @@ fn (app &App) query_module_fn_completions(module_name string, exclude_uri string
 		// per file in the index.
 		for item in entry.module_completions {
 			if item.kind == 3 {
-				items << item
+				items << item.to_detail()
 			}
 		}
 	}
@@ -1891,32 +1926,27 @@ fn (mut app App) ensure_loose_file_dirs_shallow_indexed() {
 // symbol, including struct fields and enum members as `Parent.child`. The
 // index must already be populated.
 fn (mut app App) query_workspace_symbols(query string) []WorkspaceSymbol {
-	q := query.to_lower()
 	prepared := app.prepared_workspace_symbols()
-	if q == '' {
-		if prepared.all_symbols.len <= workspace_symbol_budget {
-			return prepared.all_symbols
+	mut results := []WorkspaceSymbol{cap: workspace_symbol_budget}
+	mut seen := map[string]bool{}
+	seen.reserve(u32(workspace_symbol_budget * 2))
+	if query == '' {
+		for c in prepared.candidates {
+			add_workspace_symbol(mut results, mut seen, c.name, c.kind, c.uri, c.sel)
+			if results.len >= workspace_symbol_budget { break }
 		}
-		return prepared.all_symbols[..workspace_symbol_budget]
+		return results
 	}
 	nq := fuzzy_normalize(query)
 	use_fuzzy_recall := nq.len >= 3
 	query_tris := fuzzy_trigrams(nq)
-	// Pre-size the ranking buffer: a broad query over a large workspace scores
-	// every candidate, and growing by doubling fragments the Windows GC heap.
-	mut ranked := []FuzzyRankedSymbol{cap: if prepared.candidates.len > 0 {
-		prepared.candidates.len
-	} else {
-		16
-	}}
+	// Most names do not match. Avoid reserving the entire workspace per keystroke.
+	mut ranked := []FuzzyRankedSymbol{cap: workspace_symbol_budget}
 	for c in prepared.candidates {
-		fuzzy_rank_prepared(mut ranked, c.name, c.normalized, c.trigrams, c.uri, c.kind, c.sel, q, nq,
+		fuzzy_rank_prepared(mut ranked, c.name, c.normalized, c.uri, c.kind, c.sel, nq,
 			query_tris, use_fuzzy_recall)
 	}
 	ranked.sort_with_compare(fuzzy_rank_compare)
-	mut results := []WorkspaceSymbol{cap: workspace_symbol_budget}
-	mut seen := map[string]bool{}
-	seen.reserve(u32(workspace_symbol_budget * 2))
 	for r in ranked {
 		if results.len >= workspace_symbol_budget {
 			break
@@ -1926,12 +1956,8 @@ fn (mut app App) query_workspace_symbols(query string) []WorkspaceSymbol {
 	return results
 }
 
-// prepared_workspace_symbols flattens the index and computes each name's
-// normalized spelling and trigrams. Each URI's keys are cached by its content
-// fingerprint, so an edit rebuilds only the files it changed instead of
-// re-normalizing and re-trigramming the whole workspace — and unchanged trigram
-// slices are reused rather than reallocated every generation, which also cuts
-// GC pressure on large projects. The flat lists keep URI-sorted order.
+// Cache normalized names by file fingerprint. Flatten in URI order for
+// deterministic results, including empty queries.
 fn (mut app App) prepared_workspace_symbols() FuzzySymbolsCache {
 	cached := app.fuzzy_symbols_cache
 	if cached.generation == app.index_generation && cached.candidates.len > 0 {
@@ -1951,9 +1977,7 @@ fn (mut app App) prepared_workspace_symbols() FuzzySymbolsCache {
 		}
 	}
 	mut candidates := []WorkspaceSymbolCandidate{cap: if total_syms > 0 { total_syms } else { 16 }}
-	mut all := []WorkspaceSymbol{cap: if total_syms > 0 { total_syms } else { 16 }}
-	// Drop prepared keys of files the index no longer holds, so a deleted
-	// file cannot keep its trigram slices alive.
+	// Drop prepared keys of files the index no longer holds.
 	for key in app.fuzzy_uri_cache.keys() {
 		if key !in app.symbol_index {
 			app.fuzzy_uri_cache.delete(key)
@@ -1969,55 +1993,41 @@ fn (mut app App) prepared_workspace_symbols() FuzzySymbolsCache {
 	if app.fuzzy_uri_cache.len < uris.len {
 		app.fuzzy_uri_cache.reserve(u32(uris.len))
 	}
-	// Each URI's `all` list is already deduped when built, and a dedup key
-	// carries its URI, so two files can never produce the same key: merging
-	// is a plain append with no global re-check. The dedup map is therefore
-	// per-file and freed after each file, instead of one global map that
-	// retains a long `${name}|${uri}|...` key per symbol for the whole
-	// workspace (tens of megabytes on large trees, Windows GC pressure).
 	for uri in uris {
 		entry := app.symbol_index[uri] or { continue }
 		if per_uri := app.fuzzy_uri_cache[uri] {
 			if per_uri.fingerprint == entry.fingerprint {
 				candidates << per_uri.candidates
-				all << per_uri.all
 				continue
 			}
 		}
 		mut uri_candidates := []WorkspaceSymbolCandidate{}
-		mut uri_all := []WorkspaceSymbol{}
-		mut uri_seen := map[string]bool{}
 		for sym in entry.doc_symbols {
-			add_prepared_symbol(mut uri_candidates, mut uri_all, mut uri_seen, sym.name, sym.kind, uri, sym.selection_range)
+			add_prepared_symbol(mut uri_candidates, sym.name, sym.kind, uri, sym.selection_range)
 			for child in sym.children {
-				add_prepared_symbol(mut uri_candidates, mut uri_all, mut uri_seen, '${sym.name}.${child.name}',
+				add_prepared_symbol(mut uri_candidates, '${sym.name}.${child.name}',
 					child.kind, uri, child.selection_range)
 			}
 		}
 		app.fuzzy_uri_cache[uri] = FuzzyUriSymbols{
 			fingerprint: entry.fingerprint
 			candidates:  uri_candidates
-			all:         uri_all
 		}
 		candidates << uri_candidates
-		all << uri_all
 	}
 	app.fuzzy_symbols_cache = FuzzySymbolsCache{
 		generation:  app.index_generation
 		candidates:  candidates
-		all_symbols: all
 	}
 	return app.fuzzy_symbols_cache
 }
 
-fn add_prepared_symbol(mut candidates []WorkspaceSymbolCandidate, mut all []WorkspaceSymbol,
-	mut seen map[string]bool, name string, kind int, uri string, sel LSPRange) {
-	add_workspace_symbol(mut all, mut seen, name, kind, uri, sel)
+fn add_prepared_symbol(mut candidates []WorkspaceSymbolCandidate,
+	name string, kind int, uri string, sel LSPRange) {
 	normalized := fuzzy_normalize(name)
 	candidates << WorkspaceSymbolCandidate{
 		name:       name
 		normalized: normalized
-		trigrams:   fuzzy_trigrams(normalized)
 		uri:        uri
 		kind:       kind
 		sel:        sel
