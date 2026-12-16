@@ -1969,6 +1969,9 @@ fn test_an_interactive_request_goes_before_a_queued_background_check() {
 	assert next_incoming_index(mut [incoming(.inlay_hint, true), incoming(.references, true),
 		incoming(.hover, true)]) == 2
 	assert next_incoming_index(mut [incoming(.references, true), incoming(.definition, true)]) == 1
+	// A save-time format runs `v fmt`, so it is interactive too.
+	assert next_incoming_index(mut [incoming(.inlay_hint, true), incoming(.will_save_wait_until,
+		true)]) == 1
 	// Two background checks, or an interactive one first, keep their order.
 	assert next_incoming_index(mut [incoming(.inlay_hint, true), incoming(.references, true)]) == 0
 	assert next_incoming_index(mut [incoming(.completion, true), incoming(.inlay_hint, true)]) == 0

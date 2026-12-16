@@ -154,6 +154,7 @@ fn test_main_method_may_ask_compiler_splits_compiler_backed_methods() {
 	assert method_may_ask_compiler(.hover), 'hover may wait for the compiler'
 	assert method_may_ask_compiler(.rename), 'rename may wait for the compiler'
 	assert method_may_ask_compiler(.formatting), 'formatting may wait for v fmt'
+	assert method_may_ask_compiler(.will_save_wait_until), 'will_save_wait_until may wait for v fmt'
 	assert method_may_ask_compiler(.inlay_hint), 'inlay_hint may wait for the compiler'
 	assert !method_may_ask_compiler(.initialize), 'initialize never waits for the compiler'
 	assert !method_may_ask_compiler(.semantic_tokens), 'semantic_tokens never waits for the compiler'

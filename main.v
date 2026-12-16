@@ -979,7 +979,8 @@ const max_background_bypasses = 8
 // answers the user's current action: typing, pointing, or navigating.
 fn method_is_interactive_check(method Method) bool {
 	return method in [.completion, .hover, .signature_help, .definition, .declaration,
-		.type_definition, .implementation, .prepare_rename, .rename, .formatting, .range_formatting]
+		.type_definition, .implementation, .prepare_rename, .rename, .formatting, .range_formatting,
+		.will_save_wait_until]
 }
 
 // method_is_background_check reports whether a compiler-backed request can be
@@ -995,8 +996,8 @@ fn method_is_background_check(method Method) bool {
 fn method_may_ask_compiler(method Method) bool {
 	return method in [.definition, .declaration, .type_definition, .implementation, .completion,
 		.signature_help, .hover, .references, .rename, .prepare_rename, .formatting, .range_formatting,
-		.inlay_hint, .document_highlight, .callhierarchy_prepare, .callhierarchy_incoming,
-		.callhierarchy_outgoing]
+		.will_save_wait_until, .inlay_hint, .document_highlight, .callhierarchy_prepare,
+		.callhierarchy_incoming, .callhierarchy_outgoing]
 }
 
 // method_never_asks_compiler reports whether a request of `method` is answered
