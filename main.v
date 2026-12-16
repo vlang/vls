@@ -883,6 +883,10 @@ struct IncomingMessage {
 	method     Method
 	raw_id     string
 	body       ?RequestBody
+mut:
+	// bypasses counts the requests that went ahead of this one while it
+	// waited, so fairness can bound them: see next_incoming_index.
+	bypasses int
 }
 
 // IncomingReader borrows the session reader until its reading thread joins.
@@ -932,8 +936,10 @@ fn read_incoming_messages[T](mut reader T, incoming chan IncomingMessage) {
 // once for the semantic tokens and for the hover or the highlights at the
 // cursor: the tokens take no time, and a question to the compiler can take a
 // whole check. A notification, the end of the stream and any other request keep
-// their place, so no request moves past a change it came after.
-fn next_incoming_index(pending []IncomingMessage) int {
+// their place, so no request moves past a change it came after. An interactive
+// request goes before a background one only max_background_bypasses times, so a
+// steady stream of them cannot starve it.
+fn next_incoming_index(mut pending []IncomingMessage) int {
 	if pending.len < 2 || !pending[0].is_request || !method_may_ask_compiler(pending[0].method) {
 		return 0
 	}
@@ -948,8 +954,42 @@ fn next_incoming_index(pending []IncomingMessage) int {
 		if !method_may_ask_compiler(message.method) {
 			break
 		}
+		// A whole-file answer (hints, reference counts, hierarchies) can keep
+		// the compiler busy for seconds; what the user is doing right now
+		// goes first when both are already queued.
+		if method_is_background_check(pending[0].method)
+			&& method_is_interactive_check(message.method) {
+			// A steady stream of interactive requests must not starve the
+			// background one: after a bounded number of bypasses it goes.
+			if pending[0].bypasses >= max_background_bypasses {
+				return 0
+			}
+			pending[0].bypasses++
+			return i
+		}
 	}
 	return 0
+}
+
+// max_background_bypasses bounds how many interactive requests may go ahead
+// of one queued background check, so a references or inlay-hint request is
+// served even while hover, completion, or navigation requests keep arriving.
+const max_background_bypasses = 8
+
+// method_is_interactive_check reports whether a compiler-backed request
+// answers the user's current action: typing, pointing, or navigating.
+fn method_is_interactive_check(method Method) bool {
+	return method in [.completion, .hover, .signature_help, .definition, .declaration,
+		.type_definition, .implementation, .prepare_rename, .rename, .formatting, .range_formatting,
+		.will_save_wait_until]
+}
+
+// method_is_background_check reports whether a compiler-backed request can be
+// recomputed later without the user waiting on it: whole-file hints, reference
+// lists and hierarchy levels.
+fn method_is_background_check(method Method) bool {
+	return method in [.inlay_hint, .references, .document_highlight, .callhierarchy_prepare,
+		.callhierarchy_incoming, .callhierarchy_outgoing]
 }
 
 // method_may_ask_compiler reports whether a request of `method` may wait for the
@@ -957,8 +997,8 @@ fn next_incoming_index(pending []IncomingMessage) int {
 fn method_may_ask_compiler(method Method) bool {
 	return method in [.definition, .declaration, .type_definition, .implementation, .completion,
 		.signature_help, .hover, .references, .rename, .prepare_rename, .formatting, .range_formatting,
-		.inlay_hint, .document_highlight, .callhierarchy_prepare, .callhierarchy_incoming,
-		.callhierarchy_outgoing]
+		.will_save_wait_until, .inlay_hint, .document_highlight, .callhierarchy_prepare,
+		.callhierarchy_incoming, .callhierarchy_outgoing]
 }
 
 // method_never_asks_compiler reports whether a request of `method` is answered
@@ -1226,7 +1266,7 @@ fn (mut app App) handle_requests[T](mut reader T) {
 				}
 			}
 		}
-		index := next_incoming_index(pending)
+		index := next_incoming_index(mut pending)
 		message := pending[index]
 		pending.delete(index)
 		if message.failure != '' || message.eof {
