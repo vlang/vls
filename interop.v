@@ -878,6 +878,7 @@ mut:
 	// into the session by purge_finished_line_info before the flag is dropped.
 	line_info_missing       bool
 	v3_one_shot_unsupported bool
+	completion              ?CompilerCompletion
 }
 
 fn (mut flag CancelFlag) cancel() {
@@ -3546,14 +3547,14 @@ mut:
 	method   Method
 	request  Request
 	cancel   &CancelFlag
+	completion ?PendingCompletion
 }
 
 // line_info_snapshot clones the request-loop state an async line-info worker
 // needs: open buffers, workspace roots, the fingerprint-checked index (values
 // are shared read-only; the maps themselves are private copies), the vlib
-// cache, and the transport write path. Generation counters and diagnostics
-// state are intentionally left behind: the worker answers one request from a
-// frozen snapshot and never publishes diagnostics.
+// cache, and the transport write path. Keep the revision for completion
+// cache validation. A worker never publishes diagnostics.
 fn (mut app App) line_info_snapshot(cancel &CancelFlag) &App {
 	// clone() copies the map's key/value and metadata arrays in bulk. Filling
 	// a new map entry by entry hashes every key again, which was the dominant
@@ -3568,6 +3569,14 @@ fn (mut app App) line_info_snapshot(cancel &CancelFlag) &App {
 	return &App{
 		text:                    app.text
 		open_files:              app.open_files.clone()
+		open_files_generation:   app.open_files_generation
+		index_generation:        app.index_generation
+		received_initialize:     app.received_initialize
+		config_store:            app.config_store
+		v_compiler_exe:          app.v_compiler_exe
+		v_compiler_exe_cached:   app.v_compiler_exe_cached
+		v_dir:                   app.v_dir
+		v_dir_cached:            app.v_dir_cached
 		open_files_versions:     map[string]i64{}
 		workspace_roots:         app.workspace_roots.clone()
 		removed_workspace_roots: app.removed_workspace_roots.clone()
@@ -3600,15 +3609,28 @@ fn (mut app App) line_info_snapshot(cancel &CancelFlag) &App {
 	}
 }
 
+fn (mut app App) finish_position_request(method Method, request Request, completion ?PendingCompletion) Response {
+	if plan := completion {
+		response := app.finish_completion(request, plan)
+		return app.enrich_position_response(method, request, response)
+	}
+	return app.operation_at_pos(method, request)
+}
+
 fn run_async_line_info_job(job LineInfoJob) {
 	defer {
 		job.snapshot.line_info_workers.done()
 	}
 	mut snap := job.snapshot
-	resp := snap.operation_at_pos(job.method, job.request)
+	resp := snap.finish_position_request(job.method, job.request, job.completion)
 	mut flag := job.cancel
-	was_cancelled := flag.is_cancelled()
-	flag.finish()
+	flag.mutex.lock()
+	was_cancelled := flag.cancelled
+	if !was_cancelled {
+		flag.completion = snap.last_compiler_completion
+	}
+	flag.finished = true
+	flag.mutex.unlock()
 	if was_cancelled {
 		snap.write_error_response(make_cancelled_error_response(job.request.id))
 		return
@@ -3650,6 +3672,14 @@ fn (mut app App) purge_finished_line_info() {
 		if f.v3_one_shot_unsupported_reported() {
 			app.v3_one_shot_unsupported = true
 		}
+		// Once finished, the worker never writes the result again. Discard
+		// completions that arrived after a newer edit or index refresh.
+		if cached := f.completion {
+			if cached.files_generation == app.open_files_generation
+				&& cached.index_generation == app.index_generation {
+				app.last_compiler_completion = cached
+			}
+		}
 		app.line_info_cancels.delete(raw_id)
 		// The worker answered its request (cancelled or not): consume any
 		// $/cancelRequest entry for it. The worker answers through its
@@ -3664,11 +3694,12 @@ fn (mut app App) purge_finished_line_info() {
 	}
 }
 
-// should_dispatch_async_line_info gates the request loop on a completed probe,
-// not on `line_info_mode`: a successful V3 or pooled answer leaves that mode
-// at `.unknown`, and keying off it would keep every later miss on the loop.
+// The first query in a live session can probe the compiler on a worker too.
+// The worker reports missing capabilities through its cancellation flag.
+// A test capturing output in a private array needs the original writer.
 fn (app &App) should_dispatch_async_line_info() bool {
-	return app.line_info_probe_done && app.line_info_mode != .missing
+	return app.line_info_mode != .missing && !app.capture_output
+		&& (app.received_initialize || app.line_info_probe_done)
 }
 
 // max_async_line_info caps concurrent line-info workers. Past the cap the
@@ -3676,7 +3707,7 @@ fn (app &App) should_dispatch_async_line_info() bool {
 // pileup when many compiler runs hang at once.
 const max_async_line_info_workers = 8
 
-fn (mut app App) dispatch_async_line_info(method Method, request Request) {
+fn (mut app App) dispatch_async_line_info(method Method, request Request, completion ?PendingCompletion) {
 	app.purge_finished_line_info()
 	mut in_flight := 0
 	for raw_id in app.line_info_cancels.keys() {
@@ -3686,7 +3717,7 @@ fn (mut app App) dispatch_async_line_info(method Method, request Request) {
 		}
 	}
 	if in_flight >= max_async_line_info_workers {
-		resp := app.operation_at_pos(method, request)
+		resp := app.finish_position_request(method, request, completion)
 		app.write_response_or_cancelled(request.id, resp)
 		return
 	}
@@ -3703,6 +3734,7 @@ fn (mut app App) dispatch_async_line_info(method Method, request Request) {
 		method:   method
 		request:  request
 		cancel:   flag
+		completion: completion
 	})
 }
 

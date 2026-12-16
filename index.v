@@ -44,6 +44,15 @@ fn (entry IndexEntry) condition_at(line int) CompileTimeCondition {
 	return entry.conditional_lines[line] or { CompileTimeCondition.none }
 }
 
+// V's string.is_ascii() rejects tabs and line breaks. These still use one
+// unit in every LSP encoding, as do all other seven-bit bytes.
+fn source_has_single_unit_bytes(content string) bool {
+	for c in content {
+		if c >= 128 { return false }
+	}
+	return true
+}
+
 // build_index_entry parses `content` into an IndexEntry. Symbol ranges are
 // re-encoded into `enc` so document/workspace symbol positions match the
 // negotiated encoding for non-ASCII lines (P0-01).
@@ -52,9 +61,17 @@ fn build_index_entry(content string, enc PositionEncoding, fingerprint int) Inde
 	// Reuse one masked line scan for symbols and completions, instead of
 	// allocating two large arrays for every indexed source file.
 	code_lines := mask_source_lines(lines)
-	doc_syms := encode_document_symbols(parse_document_symbols_from_lines(lines, code_lines),
-		lines, enc)
-	conditional_lines := conditional_lines_from_masked(code_lines)
+	symbols := parse_document_symbols_from_lines(lines, code_lines)
+	doc_syms := if enc == .utf8 || source_has_single_unit_bytes(content) {
+		symbols
+	} else {
+		encode_document_symbols(symbols, lines, enc)
+	}
+	conditional_lines := if content.contains('$') || content.contains('@[') {
+		conditional_lines_from_masked(code_lines)
+	} else {
+		[]CompileTimeCondition{len: lines.len}
+	}
 	module_completion_index := parse_module_member_completions_from_lines(code_lines, conditional_lines, false)
 	mut docs := map[string]string{}
 	for sym in doc_syms {
@@ -237,6 +254,7 @@ mut:
 
 struct OccurrenceScanState {
 mut:
+	skip_identifiers    bool
 	block_comment_depth int
 	quote               u8
 	raw_string          bool
@@ -341,7 +359,9 @@ fn scan_code_identifier_occurrences(line_text string, line_idx int, start int, e
 			}
 			_, life_end := lifetime_at(line_text, col, prev_nonspace)
 			if life_end > col {
-				add_identifier_occurrence(line_text, line_idx, col + 1, life_end, enc, mut occ)
+				if !state.skip_identifiers {
+					add_identifier_occurrence(line_text, line_idx, col + 1, life_end, enc, mut occ)
+				}
 				col = life_end
 				continue
 			}
@@ -376,12 +396,33 @@ fn scan_code_identifier_occurrences(line_text string, line_idx int, start int, e
 			for col < line_text.len && is_ident_char(line_text[col]) {
 				col++
 			}
-			add_identifier_occurrence(line_text, line_idx, ident_start, col, enc, mut occ)
+			if !state.skip_identifiers {
+				add_identifier_occurrence(line_text, line_idx, ident_start, col, enc, mut occ)
+			}
 			continue
 		}
 		col++
 	}
 	return col
+}
+
+// Declarations arrive in source order. Carry lexical state through intervening
+// lines, but only allocate occurrences and convert columns on candidate lines.
+fn extract_declaration_occurrences(lines []string, candidates []DocumentSymbol, enc PositionEncoding) map[string][]TokenOccurrence {
+	mut occ := map[string][]TokenOccurrence{}
+	mut state := OccurrenceScanState{}
+	mut next := 0
+	for i, line in lines {
+		if next == candidates.len { break }
+		state.skip_identifiers = i != candidates[next].selection_range.start.line
+		scan_code_identifier_occurrences(line, i, 0, enc, mut state, mut occ)
+		trailer := line_trailer_byte(line)
+		if trailer >= 0 { state.prev_trailer = trailer }
+		for next < candidates.len && candidates[next].selection_range.start.line <= i {
+			next++
+		}
+	}
+	return occ
 }
 
 // extract_identifier_occurrences returns every identifier occurrence in `content`

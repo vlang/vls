@@ -659,9 +659,18 @@ struct WorkspaceClientCapabilities {
 
 // ClientCapabilities is a minimal subset of the client capabilities object from InitializeParams.
 struct ClientCapabilities {
-	general   ?GeneralClientCapabilities
-	window    ?WindowClientCapabilities
-	workspace ?WorkspaceClientCapabilities
+	general       ?GeneralClientCapabilities
+	window        ?WindowClientCapabilities
+	workspace     ?WorkspaceClientCapabilities
+	text_document ?TextDocumentClientCapabilities @[json: 'textDocument']
+}
+
+struct TextDocumentClientCapabilities {
+	completion ?CompletionClientCapabilities
+}
+
+struct CompletionClientCapabilities {
+	completion_item ?CompletionItemCapability @[json: 'completionItem']
 }
 
 // CompletionList is the preferred completion response shape (LSP §3.17).

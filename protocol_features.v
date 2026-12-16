@@ -69,14 +69,14 @@ fn (mut app App) remember_semantic_tokens(uri string, data []int) SemanticTokens
 	result_id := app.semantic_token_sequence.str()
 	if data.len <= semantic_snapshot_max_items {
 		if uri !in app.semantic_token_snapshots && app.semantic_token_snapshots.len >= semantic_snapshot_limit {
-			app.semantic_token_snapshots.delete(app.semantic_token_snapshots.keys()[0])
+			app.forget_semantic_tokens(app.semantic_token_snapshots.keys()[0])
 		}
 		app.semantic_token_snapshots[uri] = SemanticTokenSnapshot{
 			result_id: result_id
 			data:      data.clone()
 		}
 	} else {
-		app.semantic_token_snapshots.delete(uri)
+		app.forget_semantic_tokens(uri)
 	}
 	return SemanticTokens{ result_id: result_id, data: data }
 }

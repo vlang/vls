@@ -9290,7 +9290,8 @@ fn test_struct_literal_value_completion_keeps_expression_symbols() {
 	assert struct_literal_type_at_cursor(content, position, app.position_encoding) == ''
 	indexed := app.indexed_completions(uri, position)
 	assert indexed.items.any(it.label == 'local_name')
-	assert !indexed.items.any(it.label == 'age')
+	// The vlib module x.crypto.age may also be offered as an auto-import.
+	assert !indexed.items.any(it.label == 'age' && it.kind == 5)
 }
 
 fn test_struct_literal_value_completion_survives_continuation_lines() {
@@ -9320,7 +9321,7 @@ fn test_struct_literal_value_completion_survives_continuation_lines() {
 		assert struct_literal_type_at_cursor(content, position, app.position_encoding) == '', literal
 		indexed := app.indexed_completions(uri, position)
 		assert indexed.items.any(it.label == 'local_name'), literal
-		assert !indexed.items.any(it.label == 'age'), literal
+		assert !indexed.items.any(it.label == 'age' && it.kind == 5), literal
 	}
 }
 
@@ -9345,7 +9346,7 @@ fn test_struct_literal_completion_resumes_on_next_field_line() {
 	}
 	assert struct_literal_type_at_cursor(content, position, app.position_encoding) == 'User'
 	indexed := app.indexed_completions(uri, position)
-	assert indexed.items.any(it.label == 'age')
+	assert indexed.items.any(it.label == 'age' && it.kind == 5)
 	assert !indexed.items.any(it.label == 'user')
 }
 

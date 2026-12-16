@@ -108,6 +108,7 @@ mut:
 	suppress_lsp_output                         bool
 	supports_dynamic_watched_files_registration bool   // Client supports dynamic workspace watcher registration
 	supports_work_done_progress                 bool   // Client supports window/workDoneProgress + $/progress
+	supports_completion_snippets                bool
 	sent_watched_files_registration             bool   // client/registerCapability watcher registration was sent
 	watched_files_registration_id               string // Raw id of the watcher registration request, to match its response
 	watched_files_active                        bool   // True once the client acknowledged watcher registration (not rejected)
@@ -197,6 +198,8 @@ mut:
 	last_compiler_completion            ?CompilerCompletion
 	last_workspace_matches              ?WorkspaceMatches
 	last_module_scan                    ?ModuleScan
+	last_targeted_scan                  ?TargetedScan
+	receiver_scans                      []&ReceiverScan
 	buffer_index_updates                u64 // index changes confined to open buffers
 	module_completions_cache            map[string]ModuleCompletionsCache // merged per-directory module completions
 	definition_cache                    map[string]DefinitionCache        // symbol -> declarations, per scope
@@ -204,6 +207,7 @@ mut:
 	fuzzy_symbols_cache                 FuzzySymbolsCache                 // prepared fuzzy keys per index generation
 	fuzzy_uri_cache                     map[string]FuzzyUriSymbols        // per-file prepared keys by content fingerprint
 	semantic_token_snapshots            map[string]SemanticTokenSnapshot
+	last_token_source                   ?SemanticTokenSource
 	semantic_token_sequence             u64
 	presentation_options                PresentationOptions
 	client_name                         string
@@ -912,10 +916,13 @@ fn read_incoming_messages[T](mut reader T, incoming chan IncomingMessage) {
 			} or {}
 			return
 		}
+		// A full-buffer change can be large. Determining that its id is
+		// absent already requires scanning the entire frame.
+		raw_id := extract_raw_id(content)
 		mut message := IncomingMessage{
 			content:    content
-			is_request: request_content_has_id(content)
-			raw_id:     extract_raw_id(content) or { '' }
+			is_request: raw_id != none
+			raw_id:     raw_id or { '' }
 		}
 		if body := json2.decode[RequestBody](content) {
 			message.body = body
@@ -1005,8 +1012,8 @@ fn method_may_ask_compiler(method Method) bool {
 // method_never_asks_compiler reports whether a request of `method` is answered
 // from the text and the index alone.
 fn method_never_asks_compiler(method Method) bool {
-	return method in [.semantic_tokens, .semantic_tokens_range, .document_symbols, .folding_range,
-		.selection_range, .code_action]
+	return method in [.semantic_tokens, .semantic_tokens_range, .semantic_tokens_delta,
+		.document_symbols, .folding_range, .selection_range, .code_action]
 }
 
 fn read_request[T](mut reader T) !string {
@@ -1352,7 +1359,7 @@ fn (mut app App) handle_requests[T](mut reader T) {
 		// Classify and record it only after the typed decode above validated the
 		// complete JSON payload, so malformed acknowledgements cannot activate
 		// capabilities or disappear without a parse error (P0-02).
-		if is_client_response_message(content) {
+		if body.method == '' && is_client_response_message(content) {
 			app.note_server_request_response(content)
 			if logging_is_enabled() {
 				log('Consumed client response to a server-initiated request: ${content}')
@@ -1421,7 +1428,9 @@ fn (mut app App) handle_requests[T](mut reader T) {
 				app.write_error_response(make_invalid_params_error_response(lsp_request.id, err_msg))
 				continue
 			}
-		} else {
+		} else if method != .did_change {
+			// The didChange branch validates while decoding changes, which may
+			// contain the complete document on every keystroke.
 			if err_msg := validate_notification_params(method, lsp_request.params) {
 				log('Invalid notification params for ${lsp_request.method}: ${err_msg}')
 				continue
@@ -1435,32 +1444,23 @@ fn (mut app App) handle_requests[T](mut reader T) {
 			previous = none
 		}
 		match method {
-			.completion {
-				// Phase 0 baseline: opt-in per-request timing.
+			.completion, .signature_help, .definition, .hover, .declaration {
 				started_ms := time.now().unix_milli()
-				resp := app.operation_at_pos(method, lsp_request)
-				previous = app.position_reply(method, lsp_request, resp)
-				if os.getenv('VLS_PERF_LOG') != '' {
-					elapsed_ms := time.now().unix_milli() - started_ms
-					app.send_log_message('request method=${method.str()} elapsed_ms=${elapsed_ms}',
-						4)
-				}
-				app.write_response_or_cancelled(lsp_request.id, resp)
-			}
-			.signature_help, .definition, .hover, .declaration {
 				phased := app.operation_at_pos_indexed(method, lsp_request)
 				if phased.done {
 					previous = app.position_reply(method, lsp_request, phased.resp)
 					app.write_response_or_cancelled(lsp_request.id, phased.resp)
 				} else if app.should_dispatch_async_line_info() {
-					// A completed line-info request taught the session what this
-					// compiler can answer, so later misses run on a worker while
-					// the loop stays responsive. V3 and pooled answers leave
-					// `line_info_mode` at `.unknown`, so they cannot gate this.
-					app.dispatch_async_line_info(method, lsp_request)
+					// A cold probe can take longer than all the following
+					// buffer updates. Keep it off the editor's request loop.
+					app.dispatch_async_line_info(method, lsp_request, phased.completion)
 				} else {
-					resp := app.operation_at_pos(method, lsp_request)
+					resp := app.finish_position_request(method, lsp_request, phased.completion)
 					app.write_response_or_cancelled(lsp_request.id, resp)
+				}
+				if os.getenv('VLS_PERF_LOG') != '' {
+					elapsed_ms := time.now().unix_milli() - started_ms
+					app.send_log_message('request loop method=${method.str()} elapsed_ms=${elapsed_ms}', 4)
 				}
 			}
 			.references {
@@ -1530,7 +1530,11 @@ fn (mut app App) handle_requests[T](mut reader T) {
 				app.write_response_or_cancelled(lsp_request.id, resp)
 			}
 			.did_change {
-				notification := app.on_did_change(lsp_request) or { continue }
+				params := decode_document_change(lsp_request.params) or {
+					log('Invalid notification params for ${lsp_request.method}: ${err.msg()}')
+					continue
+				}
+				notification := app.apply_document_changes(params) or { continue }
 				app.write_notification(notification)
 			}
 			.initialize {
@@ -1650,7 +1654,9 @@ fn (mut app App) handle_requests[T](mut reader T) {
 						app.write_notification(app.build_diagnostics_notification(uri, doc_content))
 					}
 				}
-				if app.open_files.len == 1 {
+				// Prewarming is optional. Without a worker this would walk the
+				// workspace synchronously before answering the first request.
+				if app.open_files.len == 1 && app.index_refresh != none {
 					app.ensure_indexed_for_request(app.index_query_dirs())
 				}
 			}
@@ -2786,6 +2792,16 @@ fn validate_request_params(method Method, params_json string) ?string {
 	return none
 }
 
+fn decode_document_change(params_json string) !DidChangeTextDocumentParams {
+	params := json2.decode[DidChangeTextDocumentParams](params_json) or {
+		return error('Invalid didChange params: ${err.msg()}')
+	}
+	if params.text_document.uri == '' {
+		return error('Missing textDocument.uri')
+	}
+	return params
+}
+
 fn validate_notification_params(method Method, params_json string) ?string {
 	if error := validate_file_operation_params(method, params_json) {
 		return error
@@ -2800,12 +2816,7 @@ fn validate_notification_params(method Method, params_json string) ?string {
 			}
 		}
 		.did_change {
-			params := json2.decode[DidChangeTextDocumentParams](params_json) or {
-				return 'Invalid didChange params: ${err.msg()}'
-			}
-			if params.text_document.uri == '' {
-				return 'Missing textDocument.uri'
-			}
+			decode_document_change(params_json) or { return err.msg() }
 		}
 		.did_close {
 			params := json2.decode[DidCloseTextDocumentParams](params_json) or {
@@ -2966,7 +2977,7 @@ fn (mut app App) on_initialized(_ Request) {
 	}
 	// Starting the walk before didOpen would discard the entire first
 	// snapshot as soon as the client sends its first buffer.
-	if app.open_files.len > 0 {
+	if app.open_files.len > 0 && app.index_refresh != none {
 		app.ensure_indexed_for_request(app.index_query_dirs())
 	}
 	if !app.supports_dynamic_watched_files_registration {

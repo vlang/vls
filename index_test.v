@@ -1374,6 +1374,20 @@ fn test_index_encode_range_chars_converts_byte_cols_to_encoding() {
 	assert oob_got.end.char == 0, 'out-of-range end col measures against empty text'
 }
 
+fn test_index_ascii_fast_path_includes_source_whitespace() {
+	ascii := 'module probe\r\nstruct Alpha {\r\n\tvalue int\r\n}\r\n'
+	assert source_has_single_unit_bytes(ascii)
+	assert !source_has_single_unit_bytes(ascii + '// café')
+	for text in [ascii, ascii.replace('value int', 'value string = "🚀"')] {
+		for encoding in [PositionEncoding.utf8, .utf16, .utf32] {
+			expected := encode_document_symbols(parse_document_symbols(text), text.split_into_lines(),
+				encoding)
+			entry := build_index_entry(text, encoding, text.hash())
+			assert entry.doc_symbols == expected
+		}
+	}
+}
+
 fn test_index_encode_range_chars_counts_multibyte_units_in_utf16() {
 	r := LSPRange{
 		start: Position{
