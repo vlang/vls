@@ -200,4 +200,7 @@ fn (mut app App) evict_sem_cache() {
 // drop_sem_cache removes one document's cache entry, called on didClose.
 fn (mut app App) drop_sem_cache(uri string) {
 	app.sem_doc_cache.delete(uri)
+	// The resolve context is self-invalidating, but a closed document will not
+	// ask again, so release its copy with the rest of the entry.
+	app.app_resolve_ctx_cache.delete(uri)
 }

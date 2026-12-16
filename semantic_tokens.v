@@ -44,7 +44,7 @@ struct ByteSpan {
 // classify (stage 2).
 fn tokenize_v_source(content string) []SemToken {
 	lines := content.split_into_lines()
-	lexed, _ := lex_v_source(content)
+	lexed, _ := lex_v_lines(lines)
 	mut import_aliases := map[string]bool{}
 	for alias, _ in parse_import_aliases(content) {
 		import_aliases[alias] = true
@@ -88,8 +88,11 @@ fn (mut app App) handle_semantic_tokens(request Request) Response {
 	// resolver folds cross-module member facts from the in-memory index, so the
 	// module being imported must be indexed before we answer. The shallow
 	// per-module ensure in `build_app_resolve_ctx` covers that even when this
-	// scope ensure is a no-op on the cache-fast path.
-	app.ensure_index_scope_for_request(app.index_scope_for_uri(uri))
+	// scope ensure is a no-op on the cache-fast path. The requesting buffer is
+	// excluded: this request parses that text itself, and every fact it folds
+	// for that buffer comes from the parse, not from the edit's dropped index
+	// entry, so reindexing it here would only parse the same bytes twice.
+	app.ensure_index_scope_for_request_skipping(app.index_scope_for_uri(uri), uri)
 	mode := app.semantic_tokens_mode_for_uri(uri)
 	if mode == 'none' {
 		return Response{ id: request.id, result: app.remember_semantic_tokens(uri, []) }
@@ -125,7 +128,9 @@ fn (mut app App) handle_semantic_tokens_range(request Request) Response {
 		}
 	}
 	uri := params.text_document.uri
-	app.ensure_index_scope_for_request(app.index_scope_for_uri(uri))
+	// Same scope ensure as the full request, with the requesting buffer excluded
+	// for the same reason: this request parses that text itself.
+	app.ensure_index_scope_for_request_skipping(app.index_scope_for_uri(uri), uri)
 	mode := app.semantic_tokens_mode_for_uri(uri)
 	if mode == 'none' {
 		return Response{ id: request.id, result: SemanticTokens{ data: [] } }

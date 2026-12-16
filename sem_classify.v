@@ -43,23 +43,24 @@ struct ClassifyState {
 	// struct-literal field key.
 	goto_label_names map[string]bool
 	facts            FileFacts
-	// member_at maps a member declaration position `"line:col"` to its facts, so
-	// the classifier can recognise a struct field / enum member declaration and
-	// its mutability without re-scanning type bodies.
-	member_at map[string]MemberFacts
+	// member_at maps a member declaration position (see `position_key`) to its
+	// facts, so the classifier can recognise a struct field / enum member
+	// declaration and its mutability without re-scanning type bodies. The packed
+	// integer key keeps the per-identifier lookup allocation free.
+	member_at map[i64]MemberFacts
 }
 
 // build_classify_state assembles a ClassifyState from a FileFacts plus the
 // still-text facts the classifier needs (import aliases and goto labels).
 fn build_classify_state(facts FileFacts, import_aliases map[string]bool, goto_labels map[string]bool) ClassifyState {
-	mut member_at := map[string]MemberFacts{}
+	mut member_at := map[i64]MemberFacts{}
 	for t in facts.types {
 		for mb in t.members {
-			member_at['${mb.line}:${mb.col}'] = mb
+			member_at[position_key(mb.line, mb.col)] = mb
 		}
 	}
 	for mb in facts.anon_members {
-		member_at['${mb.line}:${mb.col}'] = mb
+		member_at[position_key(mb.line, mb.col)] = mb
 	}
 	return ClassifyState{
 		import_aliases:   import_aliases
@@ -73,7 +74,7 @@ fn build_classify_state(facts FileFacts, import_aliases map[string]bool, goto_la
 // only this file's facts. It never re-lexes text — spans come from the LexTokens
 // — and never asks the compiler or the index anything.
 fn classify_v_tokens(lines []string, lexed []LexToken, mut state ClassifyState) []SemToken {
-	mut tokens := []SemToken{}
+	mut tokens := []SemToken{cap: lexed.len}
 	// Attribute bookkeeping re-derived from the stream: `@[`/`[`/`]` delimiters
 	// mark the attribute depth, punct parens inside it (and outside any
 	// interpolation body) mark the argument list, exactly as the old scanner
@@ -121,7 +122,7 @@ fn classify_v_tokens(lines []string, lexed []LexToken, mut state ClassifyState) 
 				bound_ok := bound != none
 				// A struct/enum member declaration at this position (fields, enum
 				// values, and method signatures declared inside a type body).
-				member := state.member_at['${t.line}:${t.start}'] or { MemberFacts{} }
+				member := state.member_at[position_key(t.line, t.start)] or { MemberFacts{} }
 				is_member_decl := member.name != ''
 				// A token is provisional when the classifier answered it by heuristic
 				// rather than by a binding, member declaration or field/goto label. Only
@@ -784,7 +785,7 @@ fn classify_v_identifier(word string) int {
 		return sem_tok_type
 	}
 	// V naming convention: types start with an uppercase letter.
-	if word != '' && word[0] in up_alpha_chars {
+	if word != '' && is_up_alpha_byte(word[0]) {
 		return sem_tok_type
 	}
 	return -1

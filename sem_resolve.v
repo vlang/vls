@@ -3,6 +3,7 @@
 module main
 
 import os
+import strings
 
 // The resolver: the step that turns the classifier's guesses into definite
 // answers. It upgrades only the tokens the classifier marked provisional, using
@@ -400,6 +401,111 @@ mut:
 	targeted_alias map[string]string
 }
 
+// AppResolveCtxCacheEntry memoizes one requesting document's resolve context
+// together with the dependency signature it was built from. A context is a pure
+// function of the indexed entries it folds, so the signature — their content
+// fingerprints plus the requesting document's module name and import bindings —
+// decides whether a stored context is still valid.
+struct AppResolveCtxCacheEntry {
+mut:
+	signature string
+	ctx       AppResolveCtx
+}
+
+// app_resolve_ctx_cache_max bounds the memoized contexts. Only the documents
+// being queried need one, so a small window covers a normal session, and
+// clearing the whole map keeps a long one bounded.
+const app_resolve_ctx_cache_max = 16
+
+// merged_import_paths merges the two import sources the context folds: the
+// line-based `alias -> module path` map, and the lexer-accurate facts, whose
+// aliases (inline group imports, targeted names) the line scanner misses.
+fn merged_import_paths(import_paths map[string]string, import_facts map[string]ImportFact) map[string]string {
+	mut iter_paths := map[string]string{}
+	for k, v in import_paths {
+		iter_paths[k] = v
+	}
+	for alias, fact in import_facts {
+		if alias !in iter_paths {
+			iter_paths[alias] = fact.module_path
+		}
+	}
+	return iter_paths
+}
+
+// dir_fingerprint_signature renders one indexed directory's (uri, fingerprint)
+// pairs in URI order, leaving `skip_uri` out. Two equal strings prove that every
+// entry the fold can read from that directory still holds the same content. The
+// entry's compactness is part of the key: a config change can rebuild an entry
+// with identical content but a reduced (compact) symbol set, and the fold reads
+// more than the compact form carries.
+fn (mut app App) dir_fingerprint_signature(dir string, skip_uri string) string {
+	uris := app.indexed_uris_in_dir(dir)
+	mut sig := strings.new_builder(uris.len * 24)
+	for u in uris {
+		if u == skip_uri {
+			continue
+		}
+		entry := app.symbol_index[u] or { continue }
+		sig.write_string(u)
+		sig.write_u8(`@`)
+		sig.write_decimal(i64(entry.fingerprint))
+		sig.write_u8(if entry.compact { `c` } else { `f` })
+		sig.write_u8(`;`)
+	}
+	return sig.str()
+}
+
+// app_resolve_ctx_signature renders everything build_app_resolve_ctx depends on:
+// the requesting document's module name, its import bindings (alias -> module
+// path, resolved module directory, targeted names) and the content fingerprint
+// of every indexed entry the fold reads. `dirs` holds the module directories
+// already resolved for the caller, so the resolution is not repeated here.
+fn (mut app App) app_resolve_ctx_signature(uri string, work_dir string, iter_paths map[string]string, dirs map[string]string, import_facts map[string]ImportFact, module_name string) string {
+	mut sig := strings.new_builder(512)
+	sig.write_string(module_name)
+	sig.write_u8(`|`)
+	mut aliases := iter_paths.keys()
+	aliases.sort()
+	for alias in aliases {
+		sig.write_string(alias)
+		sig.write_u8(`=`)
+		sig.write_string(iter_paths[alias])
+		sig.write_u8(`=`)
+		sig.write_string(dirs[alias])
+		if fact := import_facts[alias] {
+			sig.write_u8(`[`)
+			for name in fact.names {
+				sig.write_string(name)
+				sig.write_u8(`,`)
+			}
+			mut renamed := fact.renamed.keys()
+			renamed.sort()
+			for from in renamed {
+				sig.write_string(from)
+				sig.write_u8(`:`)
+				sig.write_string(fact.renamed[from])
+				sig.write_u8(`,`)
+			}
+			sig.write_u8(`]`)
+		}
+		sig.write_u8(`;`)
+	}
+	if module_name != '' {
+		sig.write_string(app.dir_fingerprint_signature(work_dir, uri))
+	}
+	for alias in aliases {
+		dir := dirs[alias]
+		if dir == '' {
+			continue
+		}
+		sig.write_string(dir)
+		sig.write_u8(`:`)
+		sig.write_string(app.dir_fingerprint_signature(dir, ''))
+	}
+	return sig.str()
+}
+
 // module_completion_symbol maps an indexed public-completion item's kind to a
 // resolver symbol class. V top-level declarations are types, functions, consts
 // or (`__global`) globals; kind 6 is therefore a global.
@@ -442,16 +548,36 @@ fn module_completion_symbol(item Detail) SemSymbol {
 // interface field read cross-file resolves to `field` + `mutable` exactly
 // like a struct's would.
 fn build_app_resolve_ctx(mut app App, uri string, import_paths map[string]string, import_facts map[string]ImportFact, module_name string) AppResolveCtx {
-	mut ctx := AppResolveCtx{}
 	work_dir := os.dir(uri_to_path(uri))
+	iter_paths := merged_import_paths(import_paths, import_facts)
+	mut dirs := map[string]string{}
+	for alias, module_path in iter_paths {
+		dirs[alias] = app.resolve_indexed_import_module_dir(module_path, work_dir)
+	}
+	// The context is memoized per requesting document and validated by a
+	// dependency signature, so repeated requests against the same indexed
+	// content never re-fold the same sibling and imported-module facts. The
+	// requesting document's own entry is left out of both the fold and the
+	// signature: the file-local module table already answers its own members,
+	// so including it would only make every keystroke in the edited buffer
+	// invalidate the context for that buffer.
+	signature := app.app_resolve_ctx_signature(uri, work_dir, iter_paths, dirs, import_facts,
+		module_name)
+	if cached := app.app_resolve_ctx_cache[uri] {
+		if cached.signature == signature {
+			return cached.ctx
+		}
+	}
+	mut ctx := AppResolveCtx{}
 	// Same-module siblings: this file lives in its module's directory, so the
 	// module's other files are the indexed entries of that directory that belong
 	// to the same module and are active build sources. `indexed_uris_in_dir`
 	// reads only the in-memory index and `active_indexed_source_file_names` is
 	// the existing, cached active-source set the request path already uses
-	// elsewhere, so no new disk walk or compile happens here. Folding the current
-	// document's own file is harmless: its members are already answered by the
-	// file-local module table.
+	// elsewhere, so no new disk walk or compile happens here. The current
+	// document is skipped: its members are answered by the file-local module
+	// table, and skipping it keeps the context independent of the buffer being
+	// edited.
 	if module_name != '' {
 		sibling_uris := app.indexed_uris_in_dir(work_dir)
 		if sibling_uris.len > 0 {
@@ -459,6 +585,9 @@ fn build_app_resolve_ctx(mut app App, uri string, import_paths map[string]string
 			active_test_name := if cur_name.ends_with('_test.v') { cur_name } else { '' }
 			active_names := app.active_indexed_source_file_names(work_dir, active_test_name)
 			for indexed_uri in sibling_uris {
+				if indexed_uri == uri {
+					continue
+				}
 				entry := app.symbol_index[indexed_uri] or { continue }
 				if entry.module_name != module_name {
 					continue
@@ -470,25 +599,11 @@ fn build_app_resolve_ctx(mut app App, uri string, import_paths map[string]string
 			}
 		}
 	}
-	// Merge the import iteration sources. `import_paths` (parse_import_aliases)
-	// drives qualified `alias.name` and member-mutability resolution; it is
-	// preserved verbatim so that behavior never regresses. `import_facts`
-	// (the lexer-accurate facts) additionally captures every targeted `{ ... }`
-	// name AND the inline group form `import ( a { X } b { Y } )`, which the
-	// line-based `parse_import_bindings` mis-parses. Aliases that only appear in
-	// facts are added here so a targeted import still resolves even when the
-	// alias map is incomplete.
-	mut iter_paths := map[string]string{}
-	for k, v in import_paths {
-		iter_paths[k] = v
-	}
-	for alias, fact in import_facts {
-		if alias !in iter_paths {
-			iter_paths[alias] = fact.module_path
-		}
-	}
+	// Imports: `iter_paths` merges both import sources (see
+	// `merged_import_paths`) and `dirs` holds each alias's module directory,
+	// resolved once above for the dependency signature.
 	for alias, module_path in iter_paths {
-		dir := app.resolve_indexed_import_module_dir(module_path, work_dir)
+		dir := dirs[alias]
 		// This alias's module exports by label, collected so a bare targeted name
 		// is confirmed against a real export (V rejects a targeted import that
 		// names a non-export at compile time) and typed from that export's class.
@@ -586,6 +701,13 @@ fn build_app_resolve_ctx(mut app App, uri string, import_paths map[string]string
 				}
 			}
 		}
+	}
+	if app.app_resolve_ctx_cache.len >= app_resolve_ctx_cache_max {
+		app.app_resolve_ctx_cache.clear()
+	}
+	app.app_resolve_ctx_cache[uri] = AppResolveCtxCacheEntry{
+		signature: signature
+		ctx:       ctx
 	}
 	return ctx
 }
@@ -852,7 +974,7 @@ mut:
 // knows, so the cache can hold it across index-generation changes.
 fn build_stage_local(content string) StageLocal {
 	lines := content.split_into_lines()
-	lexed, _ := lex_v_source(content)
+	lexed, _ := lex_v_lines(lines)
 	mut import_aliases := map[string]bool{}
 	import_items := parse_import_aliases(content)
 	for alias, _ in import_items {
@@ -860,11 +982,12 @@ fn build_stage_local(content string) StageLocal {
 	}
 	facts := build_file_facts(lines, lexed)
 	mut state := build_classify_state(facts, import_aliases, facts.labels)
+	local := classify_v_tokens(lines, lexed, mut state)
 	return StageLocal{
 		lines:          lines
 		facts:          facts
 		import_aliases: import_items
-		local:          classify_v_tokens(lines, lexed, mut state)
+		local:          local
 	}
 }
 
@@ -877,7 +1000,8 @@ fn resolve_local(mut app App, uri string, content string, mode string, s &StageL
 	}
 	mut ctx := build_app_resolve_ctx(mut app, uri, s.import_aliases, s.facts.imports,
 		indexed_module_name(content))
-	mut r := new_resolver(build_module_table(&s.facts), s.lines)
+	mod_table := build_module_table(&s.facts)
+	mut r := new_resolver(mod_table, s.lines)
 	// Fold the bare targeted-import names from the resolve context into the
 	// resolver so both the local `correct_bare` and the app-aware `correct_app`
 	// bare paths type them. Bare keys never contain a dot; qualified `alias.`

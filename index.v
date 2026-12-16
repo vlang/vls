@@ -1446,10 +1446,26 @@ fn (mut scheduler IndexRefreshScheduler) stop_and_wait() {
 // is listed on the request thread, and the refresh of whatever is stale is left
 // to the background worker, whose result a later request merges.
 fn (mut app App) ensure_indexed_for_request(dirs []string) {
+	app.ensure_indexed_for_request_skipping(dirs, '')
+}
+
+// ensure_indexed_for_request_skipping is ensure_indexed_for_request with one
+// open buffer left alone: `skip_uri` keeps its entry as the edit left it.
+//
+// A request that reads the edited text itself — semantic tokens lexes and
+// parses the buffer it is about to classify — does not need the edit's index
+// entry: neither the sibling facts nor the imported-module facts it folds read
+// the requesting file, and the entry the edit dropped would only be rebuilt from
+// the same bytes a second time on the request thread. The entry stays dropped,
+// so the next request that does read it (a cross-file lookup) builds it then.
+fn (mut app App) ensure_indexed_for_request_skipping(dirs []string, skip_uri string) {
 	// Open buffers are authoritative, and didOpen/didChange invalidate their
 	// entry, so refresh them here. That is one fingerprint comparison per open
 	// file: no directory walk, and no parse of unchanged content.
 	for uri, _ in app.open_files {
+		if uri == skip_uri {
+			continue
+		}
 		app.reindex_uri(uri)
 	}
 	// A refresh that already finished is merged before this request answers, so
@@ -1812,7 +1828,16 @@ fn (mut app App) ensure_index_scope(scope IndexScope) {
 // directory itself, shallowly: a V module occupies one directory, so this is
 // all a same-module lookup needs and it costs one listing.
 fn (mut app App) ensure_shallow_scope_indexed(scope IndexScope) {
+	app.ensure_shallow_scope_indexed_skipping(scope, '')
+}
+
+// ensure_shallow_scope_indexed_skipping is ensure_shallow_scope_indexed without
+// refreshing `skip_uri`, for a request that reads that buffer itself.
+fn (mut app App) ensure_shallow_scope_indexed_skipping(scope IndexScope, skip_uri string) {
 	for uri, _ in app.open_files {
+		if uri == skip_uri {
+			continue
+		}
 		if uri_is_in_index_scope(uri, scope) {
 			app.reindex_uri(uri)
 		}
@@ -1826,14 +1851,22 @@ fn (mut app App) ensure_shallow_scope_indexed(scope IndexScope) {
 // A shallow scope stays on the request thread, because it has always been the
 // cost of one directory listing.
 fn (mut app App) ensure_index_scope_for_request(scope IndexScope) {
+	app.ensure_index_scope_for_request_skipping(scope, '')
+}
+
+// ensure_index_scope_for_request_skipping is ensure_index_scope_for_request
+// that leaves `skip_uri`'s own entry as the edit left it. See
+// `ensure_indexed_for_request_skipping` for why a request that reads the buffer
+// itself does not need the edit's index entry.
+fn (mut app App) ensure_index_scope_for_request_skipping(scope IndexScope, skip_uri string) {
 	if scope.dir == '' || scope.dir == '/' {
 		return
 	}
 	if scope.recursive {
-		app.ensure_indexed_for_request([scope.dir])
+		app.ensure_indexed_for_request_skipping([scope.dir], skip_uri)
 		return
 	}
-	app.ensure_shallow_scope_indexed(scope)
+	app.ensure_shallow_scope_indexed_skipping(scope, skip_uri)
 }
 
 // index_is_complete_for_scope reports whether every source relevant to a

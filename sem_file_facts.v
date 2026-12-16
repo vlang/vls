@@ -134,23 +134,31 @@ mut:
 	// (rather than on a TypeFacts.members) ensures they are never swallowed as
 	// fields of the enclosing NAMED struct.
 	anon_members []MemberFacts
-	// decl_positions holds the `"line:col"` of every declaration site the
-	// classifier should annotate with the `declaration` modifier: function and
-	// method names, receivers, parameters, struct/enum members, const/global
-	// names and type names. Local variable declarations are intentionally not
-	// included.
-	decl_positions map[string]bool
+	// decl_positions holds the position key (see `position_key`) of every
+	// declaration site the classifier should annotate with the `declaration`
+	// modifier: function and method names, receivers, parameters, struct/enum
+	// members, const/global names and type names. Local variable declarations are
+	// intentionally not included. A packed integer key avoids building a
+	// `"line:col"` string for every identifier the classifier visits.
+	decl_positions map[i64]bool
+}
+
+// position_key packs a (line, byte column) pair into one integer, so the
+// classifier's per-identifier lookups hash an integer instead of allocating and
+// hashing a `"line:col"` string.
+fn position_key(line int, col int) i64 {
+	return (i64(line) << 32) | i64(u32(col))
 }
 
 // is_decl_position reports whether the token at byte `col` on `line` is a
 // declaration site that the classifier should annotate with `declaration`.
 fn (facts &FileFacts) is_decl_position(line int, col int) bool {
-	return '${line}:${col}' in facts.decl_positions
+	return position_key(line, col) in facts.decl_positions
 }
 
 // mark_decl is the single place the builder records a declaration position.
 fn (mut facts FileFacts) mark_decl(line int, col int) {
-	facts.decl_positions['${line}:${col}'] = true
+	facts.decl_positions[position_key(line, col)] = true
 }
 
 // scope_interval_contains reports whether scope `idx` covers the byte position
@@ -1496,7 +1504,7 @@ fn (b &FactBuilder) is_struct_field_name(i int) bool {
 // A capitalized name followed by a type (`struct S { Base int }`) is an ordinary
 // value field named `Base`, so it is not embedded.
 fn (b &FactBuilder) is_embedded_type_member(i int, text string) bool {
-	if text == '' || text[0] !in up_alpha_chars {
+	if text == '' || !is_up_alpha_byte(text[0]) {
 		return false
 	}
 	if next := b.next_non_comment(i) {
@@ -1523,7 +1531,7 @@ fn (b &FactBuilder) is_embedded_type_member(i int, text string) bool {
 // whole `mod.Base` is the member with no separate value name — an embedded type.
 // It still must have no following type token (the member ends immediately).
 fn (b &FactBuilder) is_qualified_embedded_type_member(i int, text string) bool {
-	if text == '' || text[0] !in up_alpha_chars {
+	if text == '' || !is_up_alpha_byte(text[0]) {
 		return false
 	}
 	dot_idx := b.prev_non_comment_idx(i)

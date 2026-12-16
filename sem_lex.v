@@ -83,9 +83,15 @@ mut:
 // previous line's trailing byte for continuation-line lifetimes. It is pure:
 // no index, no compiler, no file IO.
 fn lex_v_source(content string) ([]LexToken, LexState) {
-	lines := content.split_into_lines()
+	return lex_v_lines(content.split_into_lines())
+}
+
+// lex_v_lines is lex_v_source over already-split lines, so a caller that needs
+// the lines anyway (the resolver and the tokenizer both do) does not split the
+// text twice.
+fn lex_v_lines(lines []string) ([]LexToken, LexState) {
 	mut state := LexState{}
-	mut tokens := []LexToken{}
+	mut tokens := []LexToken{cap: lines.len * 5}
 	for line_idx, line in lines {
 		lex_v_line(line, line_idx, mut state, mut tokens)
 		// A `'` opening a continuation line is a lifetime when the previous
@@ -107,30 +113,28 @@ const semantic_comptime_variables = ['VROOT', 'VMODROOT', 'VEXEROOT', 'FN', 'MET
 	'BACKEND', 'PLATFORM']
 
 // vfmt off
-const digit_chars = [`0`, `1`, `2`, `3`, `4`, `5`, `6`, `7`, `8`, `9`]!
-
-const up_alpha_chars = [
-	`A`, `B`, `C`, `D`, `E`, `F`, `G`, `H`, `I`, `J`, `K`, `L`, `M`,
-	`N`, `O`, `P`, `Q`, `R`, `S`, `T`, `U`, `V`, `W`, `X`, `Y`, `Z`
-]!
-
-const identifier_start_chars = [
-	`a`, `b`, `c`, `d`, `e`, `f`, `g`, `h`, `i`, `j`, `k`, `l`, `m`,
-	`n`, `o`, `p`, `q`, `r`, `s`, `t`, `u`, `v`, `w`, `x`, `y`, `z`,
-	`A`, `B`, `C`, `D`, `E`, `F`, `G`, `H`, `I`, `J`, `K`, `L`, `M`,
-	`N`, `O`, `P`, `Q`, `R`, `S`, `T`, `U`, `V`, `W`, `X`, `Y`, `Z`,
-	`_`
-]!
-
-const identifier_chars = [
-	`a`, `b`, `c`, `d`, `e`, `f`, `g`, `h`, `i`, `j`, `k`, `l`, `m`,
-	`n`, `o`, `p`, `q`, `r`, `s`, `t`, `u`, `v`, `w`, `x`, `y`, `z`,
-	`A`, `B`, `C`, `D`, `E`, `F`, `G`, `H`, `I`, `J`, `K`, `L`, `M`,
-	`N`, `O`, `P`, `Q`, `R`, `S`, `T`, `U`, `V`, `W`, `X`, `Y`, `Z`,
-	`0`, `1`, `2`, `3`, `4`, `5`, `6`, `7`, `8`, `9`,
-	`_`,
-]!
 // vfmt on
+
+// is_identifier_start_byte reports whether `c` can start a V identifier.
+fn is_identifier_start_byte(c u8) bool {
+	return (c >= `a` && c <= `z`) || (c >= `A` && c <= `Z`) || c == `_`
+}
+
+// is_identifier_byte reports whether `c` can continue a V identifier.
+fn is_identifier_byte(c u8) bool {
+	return (c >= `a` && c <= `z`) || (c >= `A` && c <= `Z`) || (c >= `0` && c <= `9`)
+		|| c == `_`
+}
+
+// is_digit_byte reports whether `c` is an ASCII decimal digit.
+fn is_digit_byte(c u8) bool {
+	return c >= `0` && c <= `9`
+}
+
+// is_up_alpha_byte reports whether `c` is an ASCII upper-case letter.
+fn is_up_alpha_byte(c u8) bool {
+	return c >= `A` && c <= `Z`
+}
 
 // lex_v_line scans one source line and appends recognised tokens to `tokens`.
 fn lex_v_line(line string, line_idx int, mut state LexState, mut tokens []LexToken) {
@@ -616,7 +620,7 @@ fn lex_v_code(line string, from int, to int, line_idx int, mut state LexState, m
 		}
 
 		// Number literal (integer, float, or `0x`/`0o`/`0b` base literal).
-		if c in digit_chars {
+		if is_digit_byte(c) {
 			start := col
 			col = lex_number_end(line, col, n)
 			tokens << LexToken{
@@ -630,9 +634,9 @@ fn lex_v_code(line string, from int, to int, line_idx int, mut state LexState, m
 
 		// Compile-time constructs include their sigil. Escaped identifiers such
 		// as @type are not compile-time variables and retain normal tokenization.
-		if c in [`$`, `@`] && col + 1 < n && line[col + 1] in identifier_start_chars {
+		if c in [`$`, `@`] && col + 1 < n && is_identifier_start_byte(line[col + 1]) {
 			mut end := col + 1
-			for end < n && line[end] in identifier_chars { end++ }
+			for end < n && is_identifier_byte(line[end]) { end++ }
 			name := line[col + 1..end]
 			if c == `$` || name in semantic_comptime_variables {
 				tokens << LexToken{
@@ -658,11 +662,11 @@ fn lex_v_code(line string, from int, to int, line_idx int, mut state LexState, m
 		// Identifier or keyword. The lexer marks the word as a keyword when it
 		// is one — that is a lexical fact — but never decides what the
 		// identifier means; that is the classifier's job.
-		if c in identifier_start_chars {
+		if is_identifier_start_byte(c) {
 			start := col
 			for col < n {
 				ch := line[col]
-				if ch in identifier_chars {
+				if is_identifier_byte(ch) {
 					col++
 				} else {
 					break
@@ -840,7 +844,7 @@ fn lex_attribute_content(line string, col int, n int, line_idx int, mut state Le
 			continue
 		}
 		// Number argument values.
-		if c in digit_chars {
+		if is_digit_byte(c) {
 			start := i
 			i = lex_number_end(line, i, n)
 			tokens << LexToken{
