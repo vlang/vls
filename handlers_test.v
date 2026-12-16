@@ -12227,18 +12227,20 @@ fn test_document_highlight_candidates_include_braced_string_interpolations() {
 	content := "fn greet(name string) {\n\tprintln('hello \${name} \$name literal_name')\n}\n"
 	lines := content.split_into_lines()
 
-	candidates := collect_document_highlight_candidates(content, lines, 'name', .utf16)
+	occurrences := extract_identifier_occurrences(content, .utf16)
+	candidates := collect_document_highlight_candidates(occurrences, lines, 'name', .utf16)
 	assert candidates.len == 2
 	assert candidates[0].line_idx == 0
 	assert candidates[1].line_idx == 1
-	assert collect_document_highlight_candidates(content, lines, 'literal_name', .utf16).len == 0
+	assert collect_document_highlight_candidates(occurrences, lines, 'literal_name', .utf16).len == 0
 }
 
 fn test_document_highlight_candidates_include_multiline_string_interpolations() {
 	content := "fn greet(name string) {\n\tprintln('hello \${\n\t\tname\n\t}')\n}\n"
 	lines := content.split_into_lines()
 
-	candidates := collect_document_highlight_candidates(content, lines, 'name', .utf16)
+	occurrences := extract_identifier_occurrences(content, .utf16)
+	candidates := collect_document_highlight_candidates(occurrences, lines, 'name', .utf16)
 	assert candidates.len == 2
 	assert candidates[0].line_idx == 0
 	assert candidates[1].line_idx == 2

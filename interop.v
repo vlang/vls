@@ -879,6 +879,7 @@ mut:
 	line_info_missing       bool
 	v3_one_shot_unsupported bool
 	completion              ?CompilerCompletion
+	inlay_update            ?InlayHintUpdate
 }
 
 fn (mut flag CancelFlag) cancel() {
@@ -3609,7 +3610,52 @@ fn (mut app App) line_info_snapshot(cancel &CancelFlag) &App {
 	}
 }
 
-fn (mut app App) finish_position_request(method Method, request Request, completion ?PendingCompletion) Response {
+// A hint worker needs the document revisions used by inlay_hint_stamp and
+// the client's per-kind switches, which are stored alongside the raw hints.
+fn (mut app App) inlay_hint_snapshot(cancel &CancelFlag) &App {
+	mut snap := app.line_info_snapshot(cancel)
+	snap.open_files_versions = app.open_files_versions.clone()
+	snap.project_generations = app.project_generations.clone()
+	snap.watched_files_active = app.watched_files_active
+	snap.inlay_hints_enabled = app.inlay_hints_enabled
+	snap.inlay_hint_cache = app.inlay_hint_cache.clone()
+	snap.disk_fingerprint_memo = app.disk_fingerprint_memo.clone()
+	snap.content_memo = app.content_memo.clone()
+	snap.struct_field_cache = app.struct_field_cache.clone()
+	return snap
+}
+
+// Return only the requested document's raw hints. Replacing the whole
+// snapshot would undo newer settings and other documents' cache updates.
+struct InlayHintUpdate {
+	uri              string
+	files_generation int
+	cached           CachedInlayHints
+	root             string
+	memo             ?DiskFingerprintMemo
+}
+
+fn (app &App) inlay_hint_update(request Request) ?InlayHintUpdate {
+	params := json2.decode[InlayHintParams](request.params) or { return none }
+	uri := params.text_document.uri
+	cached := app.inlay_hint_cache[uri] or { return none }
+	root := app.generation_key(uri)
+	return InlayHintUpdate{
+		uri:              uri
+		files_generation: app.open_files_generation
+		cached:           cached
+		root:             root
+		memo:             app.disk_fingerprint_memo[root] or { none }
+	}
+}
+
+fn (mut app App) finish_line_info_request(method Method, request Request, completion ?PendingCompletion) Response {
+	if method == .inlay_hint {
+		return app.handle_inlay_hints(request)
+	}
+	if method == .document_highlight {
+		return app.handle_document_highlight(request)
+	}
 	if plan := completion {
 		response := app.finish_completion(request, plan)
 		return app.enrich_position_response(method, request, response)
@@ -3622,12 +3668,19 @@ fn run_async_line_info_job(job LineInfoJob) {
 		job.snapshot.line_info_workers.done()
 	}
 	mut snap := job.snapshot
-	resp := snap.finish_position_request(job.method, job.request, job.completion)
+	trace := os.getenv('VLS_PERF_LOG') != ''
+	started_ms := if trace { time.now().unix_milli() } else { i64(0) }
+	resp := snap.finish_line_info_request(job.method, job.request, job.completion)
+	mut update := ?InlayHintUpdate(none)
+	if job.method == .inlay_hint {
+		update = snap.inlay_hint_update(job.request)
+	}
 	mut flag := job.cancel
 	flag.mutex.lock()
 	was_cancelled := flag.cancelled
 	if !was_cancelled {
 		flag.completion = snap.last_compiler_completion
+		flag.inlay_update = update
 	}
 	flag.finished = true
 	flag.mutex.unlock()
@@ -3636,6 +3689,11 @@ fn run_async_line_info_job(job LineInfoJob) {
 		return
 	}
 	snap.write_response(resp)
+	if trace {
+		elapsed_ms := time.now().unix_milli() - started_ms
+		snap.send_log_message('worker method=${job.method.str()} elapsed_ms=${elapsed_ms} '
+			+ 'id=${snap.current_request_raw_id}', 4)
+	}
 }
 
 // cancel_and_join_line_info_workers cancels the in-flight async line-info
@@ -3680,6 +3738,18 @@ fn (mut app App) purge_finished_line_info() {
 				app.last_compiler_completion = cached
 			}
 		}
+		if update := f.inlay_update {
+			if update.files_generation == app.open_files_generation && update.uri in app.open_files {
+				app.inlay_hint_cache[update.uri] = update.cached
+				if memo := update.memo {
+					// An index refresh can finish during the check. Keep the
+					// original generation and TTL, and prefer a newer scan.
+					if memo.at_ms > app.disk_fingerprint_memo[update.root].at_ms {
+						app.disk_fingerprint_memo[update.root] = memo
+					}
+				}
+			}
+		}
 		app.line_info_cancels.delete(raw_id)
 		// The worker answered its request (cancelled or not): consume any
 		// $/cancelRequest entry for it. The worker answers through its
@@ -3717,7 +3787,7 @@ fn (mut app App) dispatch_async_line_info(method Method, request Request, comple
 		}
 	}
 	if in_flight >= max_async_line_info_workers {
-		resp := app.finish_position_request(method, request, completion)
+		resp := app.finish_line_info_request(method, request, completion)
 		app.write_response_or_cancelled(request.id, resp)
 		return
 	}
@@ -3727,13 +3797,20 @@ fn (mut app App) dispatch_async_line_info(method Method, request Request, comple
 	// loop thread, so the snapshot carries the session's pool instead of
 	// making one the session shutdown would never stop.
 	app.v3_query_pool()
-	snapshot := app.line_info_snapshot(flag)
+	mut snapshot := if method == .inlay_hint {
+		app.inlay_hint_snapshot(flag)
+	} else {
+		app.line_info_snapshot(flag)
+	}
+	if method == .document_highlight {
+		snapshot.ref_occurrences = app.ref_occurrences.clone()
+	}
 	app.line_info_workers.add(1)
 	spawn run_async_line_info_job(LineInfoJob{
-		snapshot: snapshot
-		method:   method
-		request:  request
-		cancel:   flag
+		snapshot:   snapshot
+		method:     method
+		request:    request
+		cancel:     flag
 		completion: completion
 	})
 }

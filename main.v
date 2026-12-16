@@ -884,10 +884,11 @@ struct IncomingMessage {
 	// raw_id, the has_id flag and the decoded body are computed on the reader
 	// thread so the request loop can reuse those results instead of repeating
 	// those three operations on every payload.
-	is_request bool
-	method     Method
-	raw_id     string
-	body       ?RequestBody
+	is_request  bool
+	method      Method
+	raw_id      string
+	body        ?RequestBody
+	received_ms i64 // after reading the frame, when VLS_PERF_LOG is enabled
 mut:
 	// bypasses counts the requests that went ahead of this one while it
 	// waited, so fairness can bound them: see next_incoming_index.
@@ -908,6 +909,7 @@ fn run_incoming_reader[T](mut borrowed IncomingReader[T], incoming chan Incoming
 // read_incoming_messages reads the messages of the client into `incoming`, up to
 // the end of the stream or the first failure, which it sends too.
 fn read_incoming_messages[T](mut reader T, incoming chan IncomingMessage) {
+	trace := os.getenv('VLS_PERF_LOG') != ''
 	for {
 		content := read_request(mut reader) or {
 			incoming <- IncomingMessage{
@@ -920,9 +922,10 @@ fn read_incoming_messages[T](mut reader T, incoming chan IncomingMessage) {
 		// absent already requires scanning the entire frame.
 		raw_id := extract_raw_id(content)
 		mut message := IncomingMessage{
-			content:    content
-			is_request: raw_id != none
-			raw_id:     raw_id or { '' }
+			content:     content
+			is_request:  raw_id != none
+			raw_id:      raw_id or { '' }
+			received_ms: if trace { time.now().unix_milli() } else { i64(0) }
 		}
 		if body := json2.decode[RequestBody](content) {
 			message.body = body
@@ -1445,7 +1448,7 @@ fn (mut app App) handle_requests[T](mut reader T) {
 		}
 		match method {
 			.completion, .signature_help, .definition, .hover, .declaration {
-				started_ms := time.now().unix_milli()
+				started_ms := if message.received_ms > 0 { time.now().unix_milli() } else { i64(0) }
 				phased := app.operation_at_pos_indexed(method, lsp_request)
 				if phased.done {
 					previous = app.position_reply(method, lsp_request, phased.resp)
@@ -1455,12 +1458,15 @@ fn (mut app App) handle_requests[T](mut reader T) {
 					// buffer updates. Keep it off the editor's request loop.
 					app.dispatch_async_line_info(method, lsp_request, phased.completion)
 				} else {
-					resp := app.finish_position_request(method, lsp_request, phased.completion)
+					resp := app.finish_line_info_request(method, lsp_request, phased.completion)
 					app.write_response_or_cancelled(lsp_request.id, resp)
 				}
-				if os.getenv('VLS_PERF_LOG') != '' {
+				if message.received_ms > 0 {
 					elapsed_ms := time.now().unix_milli() - started_ms
-					app.send_log_message('request loop method=${method.str()} elapsed_ms=${elapsed_ms}', 4)
+					queue_ms := started_ms - message.received_ms
+					path := if phased.done { 'index' } else { 'fallback' }
+					app.send_log_message('request loop method=${method.str()} elapsed_ms=${elapsed_ms} '
+						+ 'queue_ms=${queue_ms} path=${path} id=${message.raw_id}', 4)
 				}
 			}
 			.references {
@@ -1525,9 +1531,15 @@ fn (mut app App) handle_requests[T](mut reader T) {
 				resp := app.handle_document_symbols(lsp_request)
 				app.write_response_or_cancelled(lsp_request.id, resp)
 			}
-			.inlay_hint {
-				resp := app.handle_inlay_hints(lsp_request)
-				app.write_response_or_cancelled(lsp_request.id, resp)
+			.inlay_hint, .document_highlight {
+				// Editors request these on cursor movement. A compiler check
+				// already in progress must let an indexed jump go through.
+				if app.should_dispatch_async_line_info() {
+					app.dispatch_async_line_info(method, lsp_request, none)
+				} else {
+					resp := app.finish_line_info_request(method, lsp_request, none)
+					app.write_response_or_cancelled(lsp_request.id, resp)
+				}
 			}
 			.did_change {
 				params := decode_document_change(lsp_request.params) or {
@@ -1737,10 +1749,6 @@ fn (mut app App) handle_requests[T](mut reader T) {
 			}
 			.workspace_did_change_workspace_folders {
 				app.on_did_change_workspace_folders(lsp_request)
-			}
-			.document_highlight {
-				resp := app.handle_document_highlight(lsp_request)
-				app.write_response_or_cancelled(lsp_request.id, resp)
 			}
 			.selection_range {
 				resp := app.handle_selection_range(lsp_request)

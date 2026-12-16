@@ -4,6 +4,15 @@ Build with `v .`, then put `vls` on the editor's `PATH` or use an absolute binar
 VLS uses standard input/output with no arguments. Put V on `PATH` too, or set
 `VLS_V_COMMAND=/absolute/path/to/v`. Open the folder containing `v.mod` as your project.
 
+## Timing a slow jump
+
+Start VLS with `VLS_PERF_LOG=1` in its environment, then check the editor's LSP log for
+`request loop method=textDocument/definition`. The `queue_ms` value shows how long the request
+waited inside VLS. For `path=index`, `elapsed_ms` includes sending the answer. For `path=fallback`,
+look for `worker method=textDocument/definition` with the same `id` for the background lookup time.
+If you see no worker line, the request loop handled the fallback itself. These timings exclude
+the editor's key handling and opening the destination file.
+
 ## Neovim
 
 For Neovim 0.11+, use the native [LSP configuration API][nvim-lsp] in `init.lua`:
