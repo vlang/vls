@@ -19426,3 +19426,29 @@ fn test_is_loop_binding_occurrence_rejects_invalid_bounds() {
 	ss, ee := loop_word_bounds(after_separator[0], 'item', false)
 	assert is_loop_binding_occurrence(after_separator, 0, ss, ee), 'a `for` after a separator is still a keyword'
 }
+
+fn test_module_declaration_location_resolves_import_from_project_vlib() {
+	mut app := create_test_app()
+	defer {
+		cleanup_test_app(app)
+	}
+	root := os.join_path(app.temp_dir, 'rand_import')
+	rand_dir := os.join_path(root, 'vlib', 'rand')
+	must_mkdir_all(rand_dir)
+	must_write_file(os.join_path(root, 'v.mod'), 'Module {}\n')
+	rand_file := os.join_path(rand_dir, 'rand.v')
+	must_write_file(rand_file, 'module rand\n\npub fn seed(x int) {}\n')
+	main_file := os.join_path(root, 'main.v')
+	content := 'module main\n\nimport rand\n\nfn main() {}\n'
+	must_write_file(main_file, content)
+	uri := path_to_uri(main_file)
+	app.open_files[uri] = content
+	app.workspace_roots = [root]
+
+	location := app.module_declaration_location(uri, content, 'rand') or {
+		assert false, 'the rand import must resolve from the project vlib'
+		return
+	}
+	assert location.uri == path_to_uri(rand_file), 'the jump lands on rand.v'
+	assert location.range.start.line == 0, 'the jump lands on the module line'
+}

@@ -756,7 +756,7 @@ fn assist_pure_expression(masked string) ?[]string {
 	return scan.receivers
 }
 
-fn (mut s AssistExprScan) at_end() bool {
+fn (s AssistExprScan) at_end() bool {
 	return s.pos >= s.masked.len
 }
 

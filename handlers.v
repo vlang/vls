@@ -7482,6 +7482,13 @@ fn (mut app App) resolve_indexed_definition(uri string, position Position) ?Loca
 // path's last segment is looked up there; dotted paths resolve relative to the
 // project root, the work directory, or the installed module folders.
 fn (mut app App) module_declaration_location(requesting_uri string, content string, module_name string) ?Location {
+	// The elapsed time and resolved directory make a slow import jump answer
+	// "index or compiler" from one VLS_LOG trace, without a debugger.
+	watch := time.new_stopwatch()
+	mut resolved_dir := ''
+	defer {
+		log('module definition: name=${module_name} dir=${resolved_dir} elapsed_ms=${watch.elapsed().milliseconds()}')
+	}
 	if module_name == '' {
 		return none
 	}
@@ -7499,8 +7506,8 @@ fn (mut app App) module_declaration_location(requesting_uri string, content stri
 	if leaf == '' {
 		return none
 	}
-	dir := app.resolve_indexed_import_module_dir(sym, os.dir(uri_to_path(requesting_uri)))
-	return app.module_name_declaration_in(dir, leaf)
+	resolved_dir = app.resolve_indexed_import_module_dir(sym, os.dir(uri_to_path(requesting_uri)))
+	return app.module_name_declaration_in(resolved_dir, leaf)
 }
 
 // module_qualifier_declaration resolves a bare module qualifier such as
@@ -8565,10 +8572,31 @@ struct CachedInlayHints {
 // (e.g. on a syntax error). Editors ask again on every scroll, so the answer is
 // reused until this document or any other open one changes.
 fn (mut app App) compiler_inlay_hints(uri string, content string) ?[]InlayHint {
+	// log() checks the env itself, but its arguments are built first: guard the
+	// clock read and the interpolated strings so disabled logging costs only
+	// the check on this frequently called path.
+	logging := logging_is_enabled()
+	mut stamp_started := i64(0)
+	if logging {
+		stamp_started = time.now().unix_milli()
+	}
 	stamp := app.inlay_hint_stamp(uri, content)
+	if logging {
+		log('inlay hints: stamp took ${time.now().unix_milli() - stamp_started} ms ${uri}')
+	}
 	if cached := app.inlay_hint_cache[uri] {
 		if cached.stamp == stamp {
+			if logging {
+				log('inlay hints: cache hit ${uri}')
+			}
 			return cached.hints
+		}
+		if logging {
+			log('inlay hints: cache miss, stamp changed ${uri}')
+		}
+	} else {
+		if logging {
+			log('inlay hints: cache miss, no entry ${uri}')
 		}
 	}
 	result := app.run_v_line_info(.inlay_hint, uri, '1:ih^1')
@@ -10551,6 +10579,9 @@ fn (mut app App) on_initialize(request Request) ?string {
 	if capabilities := params.capabilities {
 		if workspace := capabilities.workspace {
 			app.supports_workspace_configuration = workspace.configuration
+			if code_lens := workspace.code_lens {
+				app.supports_code_lens_refresh = code_lens.refresh_support
+			}
 		}
 		if window := capabilities.window {
 			if show_document := window.show_document {

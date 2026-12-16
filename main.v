@@ -208,6 +208,7 @@ mut:
 	presentation_options                PresentationOptions
 	client_name                         string
 	supports_show_document              bool
+	supports_code_lens_refresh          bool
 	reference_picker_choices            map[string]map[string]Location
 	supports_workspace_configuration    bool
 	configuration_request_id            string
@@ -883,6 +884,10 @@ struct IncomingMessage {
 	method     Method
 	raw_id     string
 	body       ?RequestBody
+mut:
+	// bypasses counts the requests that went ahead of this one while it
+	// waited, so fairness can bound them: see next_incoming_index.
+	bypasses int
 }
 
 // IncomingReader borrows the session reader until its reading thread joins.
@@ -932,8 +937,10 @@ fn read_incoming_messages[T](mut reader T, incoming chan IncomingMessage) {
 // once for the semantic tokens and for the hover or the highlights at the
 // cursor: the tokens take no time, and a question to the compiler can take a
 // whole check. A notification, the end of the stream and any other request keep
-// their place, so no request moves past a change it came after.
-fn next_incoming_index(pending []IncomingMessage) int {
+// their place, so no request moves past a change it came after. An interactive
+// request goes before a background one only max_background_bypasses times, so a
+// steady stream of them cannot starve it.
+fn next_incoming_index(mut pending []IncomingMessage) int {
 	if pending.len < 2 || !pending[0].is_request || !method_may_ask_compiler(pending[0].method) {
 		return 0
 	}
@@ -948,8 +955,42 @@ fn next_incoming_index(pending []IncomingMessage) int {
 		if !method_may_ask_compiler(message.method) {
 			break
 		}
+		// A whole-file answer (hints, reference counts, hierarchies) can keep
+		// the compiler busy for seconds; what the user is doing right now
+		// goes first when both are already queued.
+		if method_is_background_check(pending[0].method)
+			&& method_is_interactive_check(message.method) {
+			// A steady stream of interactive requests must not starve the
+			// background one: after a bounded number of bypasses it goes.
+			if pending[0].bypasses >= max_background_bypasses {
+				return 0
+			}
+			pending[0].bypasses++
+			return i
+		}
 	}
 	return 0
+}
+
+// max_background_bypasses bounds how many interactive requests may go ahead
+// of one queued background check, so a references or inlay-hint request is
+// served even while hover, completion, or navigation requests keep arriving.
+const max_background_bypasses = 8
+
+// method_is_interactive_check reports whether a compiler-backed request
+// answers the user's current action: typing, pointing, or navigating.
+fn method_is_interactive_check(method Method) bool {
+	return method in [.completion, .hover, .signature_help, .definition, .declaration,
+		.type_definition, .implementation, .prepare_rename, .rename, .formatting, .range_formatting,
+		.will_save_wait_until]
+}
+
+// method_is_background_check reports whether a compiler-backed request can be
+// recomputed later without the user waiting on it: whole-file hints, reference
+// lists and hierarchy levels.
+fn method_is_background_check(method Method) bool {
+	return method in [.inlay_hint, .references, .document_highlight, .callhierarchy_prepare,
+		.callhierarchy_incoming, .callhierarchy_outgoing]
 }
 
 // method_may_ask_compiler reports whether a request of `method` may wait for the
@@ -957,8 +998,8 @@ fn next_incoming_index(pending []IncomingMessage) int {
 fn method_may_ask_compiler(method Method) bool {
 	return method in [.definition, .declaration, .type_definition, .implementation, .completion,
 		.signature_help, .hover, .references, .rename, .prepare_rename, .formatting, .range_formatting,
-		.inlay_hint, .document_highlight, .callhierarchy_prepare, .callhierarchy_incoming,
-		.callhierarchy_outgoing]
+		.will_save_wait_until, .inlay_hint, .document_highlight, .callhierarchy_prepare,
+		.callhierarchy_incoming, .callhierarchy_outgoing]
 }
 
 // method_never_asks_compiler reports whether a request of `method` is answered
@@ -1138,6 +1179,24 @@ fn parse_content_length_header(s string) !int {
 	return int(n)
 }
 
+// wait_for_next_message blocks until the client sends a message or a finished
+// background index refresh is ready. A refresh is merged on this thread, which
+// is the only thread that writes the index, and the CodeLens refresh that
+// follows is sent from here too. It returns none when it merged a refresh, so
+// the request loop simply waits again.
+fn (mut app App) wait_for_next_message(incoming chan IncomingMessage, index_wake chan bool) ?IncomingMessage {
+	select {
+		message := <-incoming {
+			return message
+		}
+		_ := <-index_wake {
+			app.apply_index_refresh_results()
+			return none
+		}
+	}
+	return none
+}
+
 // handle_requests is the main request handler loop for both stdio and TCP modes.
 fn (mut app App) handle_requests[T](mut reader T) {
 	mut previous := ?PositionReply(none)
@@ -1176,13 +1235,26 @@ fn (mut app App) handle_requests[T](mut reader T) {
 		app.drop_all_overlays()
 	}
 	mut pending := []IncomingMessage{}
+	// A session without a background index scheduler (tests) waits on a
+	// channel nobody sends to, so its wait is only the incoming messages.
+	mut index_wake := chan bool{}
+	if mut scheduler := app.index_refresh {
+		index_wake = scheduler.wake
+	}
 	for {
 		// Reset the per-request raw id so a stale id can never leak into an
 		// error response emitted before a new message is fully read.
 		app.current_request_raw_id = ''
 		if pending.len == 0 {
-			first := <-incoming or { break }
-			pending << first
+			if message := app.wait_for_next_message(incoming, index_wake) {
+				if incoming.closed && incoming.len == 0 {
+					break
+				}
+				pending << message
+			} else {
+				// A finished refresh was merged: wait again, nothing to dispatch.
+				continue
+			}
 		}
 		// Dispatch a bounded batch even when the client keeps the queue full.
 		for pending.len < incoming_message_queue {
@@ -1195,7 +1267,7 @@ fn (mut app App) handle_requests[T](mut reader T) {
 				}
 			}
 		}
-		index := next_incoming_index(pending)
+		index := next_incoming_index(mut pending)
 		message := pending[index]
 		pending.delete(index)
 		if message.failure != '' || message.eof {
@@ -2795,6 +2867,24 @@ fn (mut app App) write_raw_notification(method string, params_json string) {
 // write_raw_request sends an arbitrary JSON-RPC request from the server to the client.
 fn (mut app App) write_raw_request(id int, method string, params_json string) {
 	app.send_framed('{"jsonrpc":"2.0","id":${id},"method":"${method}","params":${params_json}}')
+}
+
+// write_raw_request_without_params sends a request whose LSP method takes no
+// params, such as workspace/codeLens/refresh.
+fn (mut app App) write_raw_request_without_params(id int, method string) {
+	app.send_framed('{"jsonrpc":"2.0","id":${id},"method":"${method}"}')
+}
+
+// request_code_lens_refresh asks the client to re-request and re-resolve its
+// CodeLens. Reference-lens counts resolve lazily, so a lens answered before the
+// background index walk merged would keep its "Find references" fallback for
+// the session without this.
+fn (mut app App) request_code_lens_refresh() {
+	if !app.supports_code_lens_refresh {
+		return
+	}
+	app.write_raw_request_without_params(app.next_request_id, 'workspace/codeLens/refresh')
+	app.next_request_id++
 }
 
 // send_show_message pushes a window/showMessage notification to the client.

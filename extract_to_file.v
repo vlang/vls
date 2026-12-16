@@ -58,7 +58,7 @@ struct ETfSpan {
 // file already is, and when both the file names that could hold the
 // declaration are taken. The new module is the declaration's name lowercased,
 // with an underscore where a word began in the upper case.
-fn (mut app App) build_extract_to_file_action(uri string, content string, sel_range LSPRange) ?CodeAction {
+fn (app App) build_extract_to_file_action(uri string, content string, sel_range LSPRange) ?CodeAction {
 	masked := masked_v_code(content)
 	starts := line_start_offsets(content)
 	byte_start := position_to_byte_offset(content, starts, sel_range.start.line, sel_range.start.char,
