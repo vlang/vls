@@ -10,9 +10,9 @@
 //
 //	v run smoke/ -- ./vls(.exe)
 //
-// The binary path may also come from VLS_SMOKE_VLS. The smoke points
-// VLS_V_COMMAND at a copy of `v` when VLS_SMOKE_V is set, otherwise the
-// child inherits PATH.
+// The binary path may also come from VLS_SMOKE_VLS. When VLS_SMOKE_V is set,
+// the child resolves its compiler from VLS_V_COMMAND pointing at it; otherwise
+// the child inherits PATH.
 module main
 
 import json2
@@ -21,6 +21,7 @@ import time
 
 const diag_deadline_ms = 180000
 const resp_deadline_ms = 60000
+const exit_deadline_ms = 10000
 
 struct SmokeConn {
 mut:
@@ -119,6 +120,29 @@ fn is_response_with_id(body string, id int) bool {
 	return msg.id == id && msg.method == ''
 }
 
+// wait_for_exit waits at most deadline_ms for the child to end after exit, then
+// reaps it and returns its code. Without the bound a server that acknowledges
+// shutdown but never exits would hang the smoke until the CI step timeout.
+fn wait_for_exit(mut conn SmokeConn, deadline_ms int) int {
+	start := time.now().unix_milli()
+	for conn.child.is_alive() {
+		if time.now().unix_milli() - start > deadline_ms {
+			conn.child.signal_kill()
+			conn.child.wait()
+			conn.child.close()
+			eprintln('SMOKE FAIL: server still running ${deadline_ms} ms after exit')
+			exit(1)
+		}
+		time.sleep(20 * time.millisecond)
+	}
+	// On Unix the is_alive poll reaps the child; on Windows it does not, so
+	// wait reaps it here. wait is a no-op once the status is final.
+	conn.child.wait()
+	code := conn.child.code
+	conn.child.close()
+	return code
+}
+
 fn smoke_main() {
 	// `v run` passes a `--` separator through on some toolchains; skip it.
 	mut argi := 1
@@ -160,6 +184,11 @@ fn smoke_main() {
 
 	mut child := os.new_process(bin)
 	child.set_redirect_stdio()
+	// The child resolves its V compiler from VLS_V_COMMAND; the smoke's own
+	// environment is inherited, so setting it there applies VLS_SMOKE_V.
+	if smoke_v := os.getenv_opt('VLS_SMOKE_V') {
+		os.setenv('VLS_V_COMMAND', smoke_v, true)
+	}
 	child.run()
 	mut conn := SmokeConn{
 		child: child
@@ -212,9 +241,7 @@ fn smoke_main() {
 		fail(mut conn, 'shutdown answered without null result: ${down}')
 	}
 	send(mut conn, '{"jsonrpc":"2.0","method":"exit","params":null}')
-	conn.child.wait()
-	code := conn.child.code
-	conn.child.close()
+	code := wait_for_exit(mut conn, exit_deadline_ms)
 	if code != 0 {
 		eprintln('SMOKE FAIL: exit code ${code} after clean shutdown')
 		exit(1)
