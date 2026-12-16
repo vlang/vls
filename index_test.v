@@ -1677,7 +1677,7 @@ fn (mut reader IdleWakeReader) read(mut _buf []u8) !int {
 // The worker closes worker_done only after it published its result, so the wake
 // token is already waiting when the loop is released.
 fn close_reader_after_index_merge(mut scheduler IndexRefreshScheduler, lines chan string) {
-	_ := <-scheduler.worker_done or {}
+	_ := <-scheduler.worker_done or { false }
 	time.sleep(time.second) // the idle loop merges the walk as soon as it is woken
 	lines.close()
 }
