@@ -374,14 +374,11 @@ fn (mut app App) struct_declared_fields(uri string, content string, type_name st
 	mut refreshed := false
 	if cached := app.struct_field_cache[cache_key] {
 		if cached.generation == app.index_generation {
-			// A hit must not starve the throttled shallow refresh: without client
-			// file watchers that walk is how changed, added or removed unopened
-			// siblings are discovered (see index_dir_needs_refresh). It bumps the
-			// generation only when something changed, so an unchanged refresh
+			// A hit must not skip the shallow walk: it is what discovers added
+			// and removed unopened siblings, and it reconciles them even when
+			// the throttled re-read of changed files is not due. It bumps the
+			// generation only when something changed, so an unchanged walk
 			// keeps this hit cheap.
-			if !app.index_dir_needs_refresh(dir) {
-				return cached.fields
-			}
 			app.ensure_dir_shallow_indexed(dir)
 			refreshed = true
 			if cached.generation == app.index_generation {
