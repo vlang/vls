@@ -1320,11 +1320,16 @@ mut:
 	// finished and awaiting its merge. A directory leaves it when the request
 	// thread merges the refresh's result, which is what makes a directory's
 	// refresh happen once per stale generation however many requests asked.
-	outstanding     map[string]bool
-	results         []IndexRefreshResult
-	worker_running  bool
-	worker_started  bool
-	worker_done     chan bool
+	outstanding    map[string]bool
+	results        []IndexRefreshResult
+	worker_running bool
+	worker_started bool
+	worker_done    chan bool
+	// wake carries one token per batch of finished refreshes to the request
+	// thread, which is otherwise blocked reading the client: see
+	// wait_for_next_message. It is buffered so a worker that finishes while the
+	// request thread is busy leaves the notification for the next wait.
+	wake            chan bool = chan bool{cap: 1}
 	stopped         bool
 	workers_started u64
 	refreshes       u64
@@ -1399,6 +1404,9 @@ fn (mut scheduler IndexRefreshScheduler) publish_result(result IndexRefreshResul
 	scheduler.refreshes++
 	scheduler.reindexed_files += u64(result.reindexed)
 	scheduler.skipped_files += u64(result.skipped_files)
+	// Wake the request thread so it merges this result even when the client
+	// sends nothing else: an idle session must not keep a finished walk unmerged.
+	scheduler.wake.try_push(true)
 }
 
 // take_results hands the finished refreshes over, clears them, and releases the
@@ -1668,8 +1676,16 @@ fn (mut app App) run_recursive_index_refresh(job IndexRefreshJob) IndexRefreshRe
 // index, which is why the worker never writes the index itself.
 fn (mut app App) apply_index_refresh_results() {
 	mut scheduler := app.index_refresh or { return }
+	mut merged := false
 	for mut result in scheduler.take_results() {
 		app.merge_index_refresh(mut result)
+		merged = true
+	}
+	if merged {
+		// Lenses resolved before this walk merged read as "Find references";
+		// ask the editor to resolve them again now that the index can answer.
+		// One refresh per merged batch is enough.
+		app.request_code_lens_refresh()
 	}
 }
 
