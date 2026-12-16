@@ -105,6 +105,25 @@ fn test_range_contains_line_selects_the_declaration_line() {
 	}
 	assert range_contains_line(block, 13)
 	assert range_contains_line(block, 14)
+	// Adversarial client ranges answer like any other: the filter is two
+	// comparisons, so a negative, reversed, or past-EOF range selects nothing
+	// or everything and never slices a line.
+	assert !range_contains_line(LSPRange{
+		start: Position{ line: -9, char: -1 }
+		end:   Position{ line: -1, char: 0 }
+	}, 13)
+	assert range_contains_line(LSPRange{
+		start: Position{ line: -9, char: 0 }
+		end:   Position{ line: 1000000, char: 999 }
+	}, 13)
+	assert !range_contains_line(LSPRange{
+		start: Position{ line: 40, char: 0 }
+		end:   Position{ line: 2, char: 0 }
+	}, 13)
+	assert !range_contains_line(LSPRange{
+		start: Position{ line: 1000000, char: 0 }
+		end:   Position{ line: 1000000, char: 0 }
+	}, 13)
 }
 
 fn test_coverage_missing_message_names_the_settings_key() {

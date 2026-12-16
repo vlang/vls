@@ -225,11 +225,17 @@ fn test_malformed_positions_on_unknown_uri_degrade_gracefully() {
 	assert resp.result == ResponseResult('null'), 'unknown uri answered hover'
 }
 
-// Every code-action builder reads the client's selection range before it
-// decides anything. A range that is negative, past EOF, on the empty last line
-// after a trailing newline, or beyond a line's length must be refused, never
-// slice a line: the velvet make-mutable action used to panic on exactly that
-// (substr out of bounds) and kill the server.
+// Code actions take the client's selection range as given. A range that is
+// negative, past EOF, on the empty last line after a trailing newline, or
+// beyond a line's length must be refused, never panic: the velvet make-mutable
+// action used to panic on exactly that (substr out of bounds) and kill the
+// server.
+//
+// Two builders can stop before the range in a bare fixture. build_ssr_action
+// is fed the rule read from the selection's line, and a rule that always
+// parses, so its range conversion runs (an empty rule returns at the parse).
+// build_untested_test_actions stops at the missing coverage directory, so its
+// range filter is probed directly in uncovered_tests_test.v.
 fn malformed_probe_code_actions(mut app App, uri string, source string, ranges []LSPRange) {
 	app.open_files[uri] = source
 	for rng in ranges {
@@ -240,11 +246,14 @@ fn malformed_probe_code_actions(mut app App, uri string, source string, ranges [
 		if _ := app.build_extract_to_file_action(uri, source, rng) {}
 		if _ := app.build_add_import_action(uri, source, rng) {}
 		if _ := app.build_implement_members_action(uri, source, rng) {}
-		if _ := app.build_ssr_action(uri, source, rng, '') {}
+		// The handler reads the rule off the selection's line and hands it to
+		// the builder; the fixed rule guarantees the range conversion runs even
+		// when that line carries none.
+		if _ := app.build_ssr_action(uri, source, rng, app.ssr_rule_at_selection(uri, rng)) {}
+		if _ := app.build_ssr_action(uri, source, rng, 'x ==>> y') {}
 		_ := app.build_untested_test_actions(uri, uri_to_path(uri), rng)
 		_ := app.build_velvet_parity_actions(uri, source, rng, [])
 		_ := app.build_unused_import_actions(uri, source, rng, [], [])
-		_ := app.ssr_rule_at_selection(uri, rng)
 	}
 }
 
@@ -302,7 +311,9 @@ fn test_malformed_ranges_through_code_actions_degrade_gracefully() {
 	malformed_probe_code_actions(mut app, uri, content, ranges)
 	// Words inside a trailing comment and inside commented-out code: the raw
 	// line is longer than the comment-stripped line the actions compare with.
-	comment_source := 'module main\n\nfn main() {\n\tx := 1 // note about x\n\t// y := 2\n\tprintln(x)\n}\n'
+	// The last range sits on an SSR rule line, so the rule read from the
+	// selection is the one the builder parses.
+	comment_source := 'module main\n\nfn main() {\n\tx := 1 // note about x\n\t// y := 2\n\t// x ==>> y\n\tprintln(x)\n}\n'
 	comment_ranges := [
 		LSPRange{
 			start: Position{
@@ -322,6 +333,16 @@ fn test_malformed_ranges_through_code_actions_degrade_gracefully() {
 			end:   Position{
 				line: 4
 				char: 5
+			}
+		},
+		LSPRange{
+			start: Position{
+				line: 5
+				char: 0
+			}
+			end:   Position{
+				line: 5
+				char: 12
 			}
 		},
 	]

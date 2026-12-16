@@ -264,6 +264,29 @@ fn test_ssr_lifts_a_selection_before_it_refuses_a_match() {
 	}
 }
 
+fn test_ssr_survives_a_negative_selection_line() {
+	// A client may send a negative line. Reading the rule line's end from the
+	// line starts used to index starts[-2] and panic; the selection clamps to
+	// an empty region and nothing is rewritten.
+	content := 'module main\n\nfn main() {\n\tf(1)\n}\n'
+	mut app := App{}
+	uri := 'file:///tmp/ssr_negative/main.v'
+	app.open_files[uri] = content
+	selection := LSPRange{
+		start: Position{
+			line: -3
+			char: -7
+		}
+		end:   Position{
+			line: -3
+			char: -7
+		}
+	}
+	if _ := app.build_ssr_action(uri, content, selection, 'f($a) ==>> g($a)') {
+		assert false, 'a negative selection line must not rewrite anything'
+	}
+}
+
 fn test_ssr_in_comptime_branch_skips_a_line_below_a_closed_branch() {
 	mut app := App{}
 	content := 'module main\n\nfn main() {\n\tf(1)\n}\n'
