@@ -129,8 +129,8 @@ mut:
 	v_compiler_exe_cached                       bool
 	v_dir                                       string // Memoized V home directory (holds vlib)
 	v_dir_cached                                bool
-	ownership_support_probed                    bool                         // Whether the `-ownership` probe has run this session
-	ownership_supported                         bool                         // Whether the compiler accepts `-ownership`
+	ownership_support_probed                    bool // Whether the `-ownership` probe has run this session
+	ownership_supported                         bool // Whether the compiler accepts `-ownership`
 	index_dir_uris                              map[string][]string
 	index_dir_generation                        u64
 	symbol_index                                map[string]IndexEntry        // Persistent per-URI symbol index (see index.v)
@@ -193,6 +193,7 @@ mut:
 	module_imports_cache                map[string]ModuleImports          // The modules each module imports (see module_imports.v)
 	builtin_calls_cache                 map[string]map[string]Detail      // V's builtin functions as completion items, per vlib/builtin folder
 	index_generation                    u64 // bumps when any indexed file changes
+	struct_field_cache                  map[string]CachedStructFields // see struct_declared_fields
 	last_compiler_completion            ?CompilerCompletion
 	last_workspace_matches              ?WorkspaceMatches
 	last_module_scan                    ?ModuleScan
@@ -243,7 +244,7 @@ struct DefinitionCandidate {
 
 // DefinitionCache is a per-scope symbol lookup, rebuilt when the index changes.
 struct DefinitionCache {
-	open_uris []string
+	open_uris  []string
 	generation u64
 	by_symbol  map[string][]DefinitionCandidate
 }
