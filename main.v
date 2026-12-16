@@ -206,6 +206,7 @@ mut:
 	semantic_token_sequence             u64
 	sem_doc_cache                       map[string]SemDocCache // per-document stage 1-4 cache (section 8)
 	sem_cache_request_seq               u64                    // LRU recency for the semantic-token cache
+	member_facts_cache                  map[string]MemberFactsCacheEntry // per-uri materialized member facts for compact entries (outline.v)
 	presentation_options                PresentationOptions
 	client_name                         string
 	supports_show_document              bool
