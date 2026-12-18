@@ -12,6 +12,8 @@ const malformed_probe_positions = [
 	Position{ line: -1, char: 0 },
 	Position{ line: 0, char: -1 },
 	Position{ line: -3, char: -7 },
+	// A maximum line overflows the `+ 1` of the SSR rule-line guard.
+	Position{ line: max_int, char: 0 },
 	Position{ line: 1000000, char: 0 },
 	Position{ line: 0, char: 1000000 },
 	Position{ line: 1000000, char: 1000000 },

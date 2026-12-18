@@ -443,8 +443,9 @@ fn (mut app App) build_ssr_action(uri string, content string, selection LSPRange
 	// code before it on the same line is rewritten like any other.
 	// A negative start line has no line end: the index below would read
 	// starts[-2] and panic, and the comment_start guard already keeps such a
-	// line from being used at all.
-	rule_line_end := if selection.start.line >= 0 && selection.start.line + 1 < starts.len {
+	// line from being used at all. Compare before adding one: at a maximum
+	// line, `line + 1` wraps negative and would pass a `< starts.len` check.
+	rule_line_end := if selection.start.line >= 0 && selection.start.line < starts.len - 1 {
 		starts[selection.start.line + 1]
 	} else {
 		content.len
