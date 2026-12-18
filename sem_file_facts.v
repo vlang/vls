@@ -3048,6 +3048,13 @@ fn (mut b FactBuilder) maybe_local_decl(i int, tok LexToken, text string) {
 // `name := &Type{...}` / `name := Type(...)` declaration starting at index `i`
 // (past the `:=`), or '' when the initializer is not a plain typed constructor.
 // The lexer splits `:=` into `:` and `=`, so both spellings are handled.
+//
+// A `ident {` initializer is always a struct/union literal, so its identifier
+// is returned as the type unconditionally. A `ident (` initializer is only a
+// type when `ident` is a known type in this file (a declared type or a V
+// primitive); otherwise it is a plain function call, and returning the function
+// name as the local's type would make a later `x.field` resolve as a member of
+// a bogus function-name type. For that call form the type is left unknown.
 fn (b &FactBuilder) fn_local_type_after(i int) string {
 	mut j := i + 1
 	mut limit := 0
@@ -3081,8 +3088,14 @@ fn (b &FactBuilder) fn_local_type_after(i int) string {
 					continue
 				}
 				ktxt := b.token_text(k2)
-				if k2.kind == .punct && (ktxt == '{' || ktxt == '(') {
-					return txt
+				if k2.kind == .punct {
+					if ktxt == '{' {
+						return txt
+					}
+					if ktxt == '(' && b.is_known_constructor_type(txt) {
+						return txt
+					}
+					break
 				}
 				break
 			}
@@ -3096,6 +3109,47 @@ fn (b &FactBuilder) fn_local_type_after(i int) string {
 		return ''
 	}
 	return ''
+}
+
+// is_known_constructor_type reports whether `name` is a type this file would
+// construct with `name(...)`: a V primitive or a type declared in this file.
+// It deliberately does not cover imported or cross-module types; erring on the
+// unknown side (leaving the local's type empty) is safer than mis-deriving the
+// type as the name of a function call like `x := handler()`.
+fn (b &FactBuilder) is_known_constructor_type(name string) bool {
+	if name in [
+		'int'
+		'i8'
+		'i16'
+		'i32'
+		'i64'
+		'i128'
+		'u8'
+		'u16'
+		'u32'
+		'u64'
+		'u128'
+		'byte'
+		'rune'
+		'f32'
+		'f64'
+		'string'
+		'bool'
+		'any'
+		'voidptr'
+		'byteptr'
+		'charptr'
+		'isize'
+		'usize'
+	] {
+		return true
+	}
+	for t in b.facts.types {
+		if t.name == name {
+			return true
+		}
+	}
+	return false
 }
 
 fn (b &FactBuilder) is_decl_name_in_assign(i int) bool {

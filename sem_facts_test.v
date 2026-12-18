@@ -853,3 +853,59 @@ fn test_fn_typed_param_anon_scope_does_not_leak_into_later_fn() {
 	assert stok(content, 0, 'a').any(it.type_idx == sem_tok_parameter
 		&& it.mod_bits & sem_mod_declaration != 0), 'sig param a still classifies as parameter+declaration'
 }
+
+// A local initialized from a plain function call `x := handler()` must NOT be
+// typed as the function name. Before the fix `fn_local_type_after` saw the
+// identifier followed by `(` and returned `handler`, so a later `x.field`
+// resolved as a member of a bogus function-name type instead of the call's
+// return type. The conservative, parser-free rule: the `(...)` form is only a
+// type when the identifier is a known constructor type (a declared type or a V
+// primitive); a plain call leaves the local's type unknown.
+fn test_fn_call_local_is_not_typed_as_the_function_name() {
+	content := 'fn handler() int { return 0 }\nfn use() {\n\tx := handler()\n\t_ = x\n}\n'
+	facts := sem_facts_for(content)
+	x := facts.binding_at('x', 3, 2) or {
+		assert false, 'expected the x := handler() binding'
+		return
+	}
+	assert x.kind == .local
+	assert x.typ == '', 'a function-call local must not be typed as the function name, got ${x.typ}'
+}
+
+// The struct/union literal form is unambiguous: `x := Foo{...}` still types the
+// local as `Foo` even though no constructor-with-parens is involved.
+fn test_struct_literal_local_keeps_its_constructor_type() {
+	content := 'struct Foo { mut:\n\tv int\n}\nfn use() {\n\tx := Foo{\n\t\tv: 1\n\t}\n\t_ = x\n}\n'
+	facts := sem_facts_for(content)
+	x := facts.binding_at('x', 4, 2) or {
+		assert false, 'expected the x := Foo{} binding'
+		return
+	}
+	assert x.typ == 'Foo', 'a struct-literal local keeps its constructor type, got ${x.typ}'
+}
+
+// A paren initializer whose identifier is a type DECLARED in the same file
+// (`x := Foo(3)` on a constructor-style fn OR a type used constructively) is
+// still typed as that declared type; only a bare call against a non-type leaves
+// the local untyped.
+fn test_parenthesized_constructor_of_declared_type_is_typed() {
+	content := 'struct Foo {}\nfn use() {\n\tx := Foo()\n\t_ = x\n}\n'
+	facts := sem_facts_for(content)
+	x := facts.binding_at('x', 3, 2) or {
+		assert false, 'expected the x := Foo() binding'
+		return
+	}
+	assert x.typ == 'Foo', 'a paren initializer of a same-file declared type is typed, got ${x.typ}'
+}
+
+// A primitive constructor form keeps its type too (`x := int(3)`), so the
+// known-constructor set is not limited to declared structs.
+fn test_parenthesized_primitive_constructor_is_typed() {
+	content := 'fn use() {\n\tx := int(3)\n\t_ = x\n}\n'
+	facts := sem_facts_for(content)
+	x := facts.binding_at('x', 1, 2) or {
+		assert false, 'expected the x := int(3) binding'
+		return
+	}
+	assert x.typ == 'int', 'a primitive paren constructor is typed, got ${x.typ}'
+}
