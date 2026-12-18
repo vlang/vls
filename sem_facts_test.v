@@ -144,6 +144,10 @@ fn test_build_file_facts_fn_params_and_receiver() {
 		return
 	}
 	assert rec.kind == .receiver
+	// The receiver binding records its real declaration position (the `app` in
+	// `fn (mut app App)` on line 4 at byte column 8), not a hardcoded 0.
+	assert rec.decl_line == 4, 'receiver decl is on the signature line'
+	assert rec.decl_col == 8, 'receiver decl col is the name position, not 0'
 	assert rec.mutable
 	param := facts.binding_at('value', 5, 8) or {
 		assert false, 'param not visible in body'

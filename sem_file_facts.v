@@ -345,6 +345,8 @@ mut:
 	fn_receiver_name       string
 	fn_receiver_type       string
 	fn_receiver_mut        bool
+	fn_receiver_line       int
+	fn_receiver_col        int
 	fn_sig_receiver_closed bool
 	fn_start_line          int
 	fn_start_col           int
@@ -824,6 +826,8 @@ fn (mut b FactBuilder) start_fn_sig(tok LexToken) {
 	b.fn_receiver_name = ''
 	b.fn_receiver_type = ''
 	b.fn_receiver_mut = false
+	b.fn_receiver_line = 0
+	b.fn_receiver_col = 0
 	b.fn_sig_receiver_closed = false
 	b.fn_start_line = tok.line
 	b.fn_start_col = tok.start
@@ -1953,8 +1957,8 @@ fn (mut b FactBuilder) on_punct(i int, tok LexToken, text string) {
 						name:      b.fn_receiver_name
 						kind:      .receiver
 						mutable:   b.fn_receiver_mut
-						decl_line: b.fn_start_line
-						decl_col:  0
+						decl_line: b.fn_receiver_line
+						decl_col:  b.fn_receiver_col
 						typ:       b.fn_receiver_type
 					})
 				}
@@ -2820,6 +2824,8 @@ fn (mut b FactBuilder) handle_receiver_ident(i int, tok LexToken, text string) {
 	// if prev is '(' or 'mut' or 'shared' keyword right after '(' => this is the receiver name
 	if prev.kind == .punct && ptxt == '(' {
 		b.fn_receiver_name = text
+		b.fn_receiver_line = tok.line
+		b.fn_receiver_col = tok.start
 		b.facts.mark_decl(tok.line, tok.start)
 		return
 	}
@@ -2827,6 +2833,8 @@ fn (mut b FactBuilder) handle_receiver_ident(i int, tok LexToken, text string) {
 		// mut name Type
 		b.fn_receiver_name = text
 		b.fn_receiver_mut = true
+		b.fn_receiver_line = tok.line
+		b.fn_receiver_col = tok.start
 		b.facts.mark_decl(tok.line, tok.start)
 		return
 	}
