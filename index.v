@@ -20,7 +20,7 @@ import time
 // IndexEntry is the parsed symbol information for one file.
 struct IndexEntry {
 	conditional_labels                 []GuardedCompletion
-	compact                            bool @[skip]
+	compact                            bool        @[skip]
 	outline                            FileOutline @[skip]
 	fingerprint                        int // content.hash(); used to skip re-parsing unchanged files
 	module_name                        string
@@ -46,9 +46,25 @@ fn (entry IndexEntry) condition_at(line int) CompileTimeCondition {
 
 // V's string.is_ascii() rejects tabs and line breaks. These still use one
 // unit in every LSP encoding, as do all other seven-bit bytes.
+fn C.memcpy(dst voidptr, src voidptr, n usize) voidptr
+
 fn source_has_single_unit_bytes(content string) bool {
-	for c in content {
-		if c >= 128 { return false }
+	// Eight bytes per step, one mask test for the high bit of every byte.
+	// A plain V loop, unlike the simd module, is fast with every C compiler
+	// (with tcc the simd module falls back to slower scalar code).
+	mut i := 0
+	for i + 8 <= content.len {
+		mut word := u64(0)
+		unsafe { C.memcpy(&word, content.str + i, 8) }
+		if word & u64(0x8080808080808080) != 0 {
+			return false
+		}
+		i += 8
+	}
+	for ; i < content.len; i++ {
+		if content[i] >= 128 {
+			return false
+		}
 	}
 	return true
 }
@@ -1610,7 +1626,7 @@ fn (mut app App) run_recursive_index_refresh(job IndexRefreshJob) IndexRefreshRe
 	}
 	mut files := []string{}
 	mut visited := map[string]bool{}
-	mut walk := IndexWalkBudget{open_uris: job.open_uris_by_path}
+	mut walk := IndexWalkBudget{ open_uris: job.open_uris_by_path }
 	limit := if job.walk_budget > 0 { job.walk_budget } else { index_max_files }
 	root := os.real_path(job.dir).replace('\\', '/')
 	walk_complete := collect_v_files_rec(job.dir, root, limit, mut files, mut visited, mut walk)

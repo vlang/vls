@@ -118,21 +118,45 @@ fn outline_rows[T](symbols []DocumentSymbol, guards []CompileTimeCondition, coun
 }
 
 // These slices borrow the worker's immutable source only until file_outline
-// copies declaration names. Record ASCII while splitting so positions in
-// ordinary files need no second tree of re-encoded symbols.
+// copies declaration names. ASCII is recorded once for the whole source so
+// positions in ordinary files need no second tree of re-encoded symbols.
+//
+// The terminator searches are memchr-backed and advanced incrementally: a
+// per-byte loop costs ~46 MB/s, and re-searching an absent terminator from
+// every line start would rescan the tail and turn LF-only files quadratic.
 fn outline_source_lines(content string) ([]string, bool) {
 	mut lines := []string{cap: content.len / 40 + 1}
-	mut ascii := true
+	ascii := source_has_single_unit_bytes(content)
 	mut start := 0
-	for i := 0; i < content.len; i++ {
-		c := content[i]
-		if c >= 128 { ascii = false }
-		if c != `\n` && c != `\r` { continue }
-		lines << content.substr_unsafe(start, i)
-		if c == `\r` && i + 1 < content.len && content[i + 1] == `\n` { i++ }
-		start = i + 1
+	mut i := 0
+	mut nl := content.index_after_('\n', 0)
+	mut cr := content.index_after_('\r', 0)
+	for i < content.len {
+		if nl >= 0 && nl < i {
+			nl = content.index_after_('\n', i)
+		}
+		if cr >= 0 && cr < i {
+			cr = content.index_after_('\r', i)
+		}
+		mut next := -1
+		if nl >= 0 && (cr < 0 || nl < cr) {
+			next = nl
+		} else if cr >= 0 {
+			next = cr
+		}
+		if next < 0 {
+			break
+		}
+		lines << content.substr_unsafe(start, next)
+		i = next + 1
+		if content[next] == `\r` && i < content.len && content[i] == `\n` {
+			i++
+		}
+		start = i
 	}
-	if start < content.len { lines << content.substr_unsafe(start, content.len) }
+	if start < content.len {
+		lines << content.substr_unsafe(start, content.len)
+	}
 	return lines, ascii
 }
 
