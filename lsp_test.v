@@ -1940,25 +1940,57 @@ fn test_a_request_that_asks_no_compiler_goes_before_one_that_may() {
 	hover := incoming(.hover, true)
 	tokens := incoming(.semantic_tokens, true)
 	// Asked together after a change: the tokens first.
-	assert next_incoming_index([hover, tokens]) == 1
-	assert next_incoming_index([hover, incoming(.definition, true), tokens]) == 2
-	assert next_incoming_index([incoming(.document_highlight, true), incoming(.inlay_hint, true),
+	assert next_incoming_index(mut [hover, tokens]) == 1
+	assert next_incoming_index(mut [hover, incoming(.definition, true), tokens]) == 2
+	assert next_incoming_index(mut [incoming(.document_highlight, true), incoming(.inlay_hint, true),
 		incoming(.document_symbols, true)]) == 2
 	// Otherwise the order stays: the first is quick, or no quick one follows.
-	assert next_incoming_index([tokens, hover]) == 0
-	assert next_incoming_index([hover, incoming(.inlay_hint, true)]) == 0
-	assert next_incoming_index([hover]) == 0
+	assert next_incoming_index(mut [tokens, hover]) == 0
+	assert next_incoming_index(mut [hover, incoming(.inlay_hint, true)]) == 0
+	assert next_incoming_index(mut [hover]) == 0
 	// No request moves past a notification, which can change what it asks about.
-	assert next_incoming_index([incoming(.did_change, false), hover, tokens]) == 0
-	assert next_incoming_index([hover, incoming(.did_change, false), tokens]) == 0
+	assert next_incoming_index(mut [incoming(.did_change, false), hover, tokens]) == 0
+	assert next_incoming_index(mut [hover, incoming(.did_change, false), tokens]) == 0
 	// A notification-shaped message of a request method, which the loop drops, is
 	// no request either.
-	assert next_incoming_index([hover, incoming(.semantic_tokens, false)]) == 0
+	assert next_incoming_index(mut [hover, incoming(.semantic_tokens, false)]) == 0
 	// Nor past any other request, nor past the end of the stream.
-	assert next_incoming_index([hover, incoming(.shutdown, true), tokens]) == 0
-	assert next_incoming_index([hover, IncomingMessage{
+	assert next_incoming_index(mut [hover, incoming(.shutdown, true), tokens]) == 0
+	assert next_incoming_index(mut [hover, IncomingMessage{
 		eof: true
 	}, tokens]) == 0
+}
+
+fn test_an_interactive_request_goes_before_a_queued_background_check() {
+	// While a whole-file check (hints, references, hierarchy) waits on the
+	// compiler, what the user is doing right now goes first.
+	assert next_incoming_index(mut [incoming(.inlay_hint, true), incoming(.completion,
+		true)]) == 1
+	assert next_incoming_index(mut [incoming(.inlay_hint, true), incoming(.references, true),
+		incoming(.hover, true)]) == 2
+	assert next_incoming_index(mut [incoming(.references, true), incoming(.definition, true)]) == 1
+	// A save-time format runs `v fmt`, so it is interactive too.
+	assert next_incoming_index(mut [incoming(.inlay_hint, true), incoming(.will_save_wait_until,
+		true)]) == 1
+	// Two background checks, or an interactive one first, keep their order.
+	assert next_incoming_index(mut [incoming(.inlay_hint, true), incoming(.references, true)]) == 0
+	assert next_incoming_index(mut [incoming(.completion, true), incoming(.inlay_hint, true)]) == 0
+	// Nothing moves past a notification that can change what it asks about.
+	assert next_incoming_index(mut [incoming(.inlay_hint, true), incoming(.did_change, false),
+		incoming(.completion, true)]) == 0
+}
+
+fn test_a_stream_of_interactive_requests_does_not_starve_a_background_check() {
+	mut pending := [incoming(.references, true), incoming(.hover, true)]
+	// Interactive requests keep going first up to the bound...
+	for _ in 0 .. max_background_bypasses {
+		assert next_incoming_index(mut pending) == 1
+	}
+	// ...then the background check is served.
+	assert next_incoming_index(mut pending) == 0
+	// A different background check starts with a fresh budget.
+	pending[0] = incoming(.inlay_hint, true)
+	assert next_incoming_index(mut pending) == 1
 }
 
 fn test_position_to_json_encodes_line_and_character() {

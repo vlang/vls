@@ -5,6 +5,7 @@ module main
 import os
 import json2
 import time
+import io
 
 fn index_test_app() &App {
 	return &App{
@@ -1373,6 +1374,20 @@ fn test_index_encode_range_chars_converts_byte_cols_to_encoding() {
 	assert oob_got.end.char == 0, 'out-of-range end col measures against empty text'
 }
 
+fn test_index_ascii_fast_path_includes_source_whitespace() {
+	ascii := 'module probe\r\nstruct Alpha {\r\n\tvalue int\r\n}\r\n'
+	assert source_has_single_unit_bytes(ascii)
+	assert !source_has_single_unit_bytes(ascii + '// café')
+	for text in [ascii, ascii.replace('value int', 'value string = "🚀"')] {
+		for encoding in [PositionEncoding.utf8, .utf16, .utf32] {
+			expected := encode_document_symbols(parse_document_symbols(text), text.split_into_lines(),
+				encoding)
+			entry := build_index_entry(text, encoding, text.hash())
+			assert entry.doc_symbols == expected
+		}
+	}
+}
+
 fn test_index_encode_range_chars_counts_multibyte_units_in_utf16() {
 	r := LSPRange{
 		start: Position{
@@ -1557,6 +1572,165 @@ fn test_indexed_for_request_answers_from_the_index_as_it_stands() {
 	app.apply_index_refresh_results()
 	assert app.query_workspace_symbols('beta').len == 1, 'the background refresh indexed the file it found'
 	assert app.query_workspace_symbols('alpha').len == 1, 'the untouched file keeps its entry'
+}
+
+fn test_index_refresh_requests_code_lens_refresh() {
+	root := index_test_tmpdir('code_lens_refresh')
+	defer {
+		os.rmdir_all(root) or {}
+	}
+	os.write_file(os.join_path(root, 'v.mod'), 'Module {}\n') or {
+		assert false, 'write v.mod failed: ${err}'
+		return
+	}
+	os.write_file(os.join_path(root, 'a.v'), 'module main\n\nfn alpha() {}\n') or {
+		assert false, 'write a.v failed: ${err}'
+		return
+	}
+	mut app, _ := index_request_refresh_app(root)
+	app.capture_output = true
+	app.supports_code_lens_refresh = true
+	os.write_file(os.join_path(root, 'b.v'), 'module main\n\nfn beta() {}\n') or {
+		assert false, 'write b.v failed: ${err}'
+		return
+	}
+	app.indexed_dir_walk_ms[root] = 0 // the next request sees the walk as stale
+	app.ensure_indexed_for_request([root])
+	app.stop_index_refresh()
+	app.apply_index_refresh_results()
+	refreshes := app.captured_output.filter(it.contains('"method":"workspace/codeLens/refresh"'))
+	assert refreshes.len == 1, 'one merged refresh asks for one CodeLens refresh, got ${refreshes.len}'
+	assert refreshes[0].contains('"id":'), refreshes[0]
+
+	// A client that did not advertise refreshSupport must not receive the request.
+	mut quiet, _ := index_request_refresh_app(root)
+	quiet.capture_output = true
+	quiet.indexed_dir_walk_ms[root] = 0
+	quiet.ensure_indexed_for_request([root])
+	quiet.stop_index_refresh()
+	quiet.apply_index_refresh_results()
+	assert quiet.captured_output.len == 0, quiet.captured_output.join('')
+}
+
+// idle_wait_for_message runs one request-loop idle wait and reports on
+// `observed` whether it handled a finished index refresh (true) or a client
+// message (false).
+fn idle_wait_for_message(mut app App, incoming chan IncomingMessage, index_wake chan bool, observed chan bool) {
+	if _ := app.wait_for_next_message(incoming, index_wake) {
+		observed <- false
+	} else {
+		observed <- true
+	}
+}
+
+fn test_finished_index_refresh_reaches_an_idle_request_loop() {
+	root := index_test_tmpdir('idle_wake')
+	defer {
+		os.rmdir_all(root) or {}
+	}
+	os.write_file(os.join_path(root, 'v.mod'), 'Module {}\n') or {
+		assert false, 'write v.mod failed: ${err}'
+		return
+	}
+	os.write_file(os.join_path(root, 'a.v'), 'module main\n\nfn alpha() {}\n') or {
+		assert false, 'write a.v failed: ${err}'
+		return
+	}
+	mut app, scheduler := index_request_refresh_app(root)
+	app.capture_output = true
+	app.supports_code_lens_refresh = true
+	os.write_file(os.join_path(root, 'b.v'), 'module main\n\nfn beta() {}\n') or {
+		assert false, 'write b.v failed: ${err}'
+		return
+	}
+	app.indexed_dir_walk_ms[root] = 0 // the next read request sees the walk as stale
+	app.ensure_indexed_for_request([root])
+	assert app.query_workspace_symbols('beta').len == 0, 'the request answered from the index and left the walk to the worker'
+
+	// The client sends nothing else: only the finished refresh can wake the
+	// request loop, and handling it must merge the walk and ask for the lenses.
+	incoming := chan IncomingMessage{cap: 1}
+	observed := chan bool{cap: 1}
+	spawn idle_wait_for_message(mut app, incoming, scheduler.wake, observed)
+	mut drained := false
+	select {
+		handled := <-observed {
+			drained = handled
+		}
+		5 * time.second {
+			incoming <- IncomingMessage{ content: 'timeout' }
+			_ := <-observed
+			assert false, 'the finished refresh did not wake the idle request loop'
+		}
+	}
+	assert drained, 'the idle wait handled a client message instead of the refresh'
+	assert app.query_workspace_symbols('beta').len == 1, 'the refresh was merged without another index query'
+	refreshes := app.captured_output.filter(it.contains('"method":"workspace/codeLens/refresh"'))
+	assert refreshes.len == 1, 'the merge asked for one CodeLens refresh, got ${refreshes.len}'
+}
+
+// IdleWakeReader is a request reader whose stream stays open until the test
+// closes it: the request loop has nothing to read, so only the background
+// index refresh can wake it.
+@[heap]
+struct IdleWakeReader {
+	lines chan string
+}
+
+fn (mut reader IdleWakeReader) read_line() !string {
+	_ := <-reader.lines or { return io.Eof{} }
+	return ''
+}
+
+fn (mut reader IdleWakeReader) read(mut _buf []u8) !int {
+	return io.Eof{}
+}
+
+// close_reader_after_index_merge keeps the request loop idle until the
+// background walk is published, then ends the session by closing the stream.
+// The worker closes worker_done only after it published its result, so the wake
+// token is already waiting when the loop is released.
+fn close_reader_after_index_merge(mut scheduler IndexRefreshScheduler, lines chan string) {
+	_ := <-scheduler.worker_done or { false }
+	time.sleep(time.second) // the idle loop merges the walk as soon as it is woken
+	lines.close()
+}
+
+fn test_finished_index_refresh_reaches_the_idle_request_loop() {
+	root := index_test_tmpdir('idle_loop')
+	defer {
+		os.rmdir_all(root) or {}
+	}
+	os.write_file(os.join_path(root, 'v.mod'), 'Module {}\n') or {
+		assert false, 'write v.mod failed: ${err}'
+		return
+	}
+	os.write_file(os.join_path(root, 'a.v'), 'module main\n\nfn alpha() {}\n') or {
+		assert false, 'write a.v failed: ${err}'
+		return
+	}
+	mut app, scheduler := index_request_refresh_app(root)
+	app.capture_output = true
+	app.supports_code_lens_refresh = true
+	os.write_file(os.join_path(root, 'b.v'), 'module main\n\nfn beta() {}\n') or {
+		assert false, 'write b.v failed: ${err}'
+		return
+	}
+	app.indexed_dir_walk_ms[root] = 0 // the next read request sees the walk as stale
+	app.ensure_indexed_for_request([root])
+	assert app.query_workspace_symbols('beta').len == 0, 'the request answered from the index and left the walk to the worker'
+
+	// No further client request is sent: the loop is idle from here on and
+	// must still merge the finished walk and ask for the CodeLens refresh.
+	mut reader := &IdleWakeReader{
+		lines: chan string{}
+	}
+	spawn close_reader_after_index_merge(mut scheduler, reader.lines)
+	app.handle_requests(mut reader)
+
+	assert app.query_workspace_symbols('beta').len == 1, 'the idle loop merged the finished walk'
+	refreshes := app.captured_output.filter(it.contains('"method":"workspace/codeLens/refresh"'))
+	assert refreshes.len == 1, 'the merge asked for one CodeLens refresh, got ${refreshes.len}'
 }
 
 fn test_indexed_for_request_coalesces_a_burst_of_requests() {

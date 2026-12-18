@@ -3322,6 +3322,52 @@ fn integration_parity_document_position(uri string, position Position) string {
 	})
 }
 
+// A full-buffer client requests suggestions, outline and highlighting
+// together, then edits the declaration before the next batch of requests.
+fn test_integration_declare_then_use_struct_over_transport() {
+	mut app, project_dir := create_integration_test_env()
+	defer { cleanup_integration_test_env(app, project_dir) }
+	uri := path_to_uri(os.join_path(project_dir, 'main.v'))
+	document := '{"uri":${json2.encode(uri)}}'
+	caps := '{"textDocument":{"completion":{"completionItem":{"snippetSupport":true}}}}'
+	mut messages := [
+		integration_parity_request(1, 'initialize',
+			'{"rootUri":${json2.encode(path_to_uri(project_dir))},"capabilities":${caps},"initializationOptions":{"diagnostics":false}}'),
+		integration_parity_notification('initialized', '{}'),
+		integration_parity_notification('textDocument/didOpen',
+			'{"textDocument":{"uri":${json2.encode(uri)},"languageId":"v","version":1,"text":"module main"}}'),
+	]
+	head := 'module main\nstruct User {\n\t'
+	body := ' string\n}\nfn main() {\n\tuser := User{}\n\tprintln(user.'
+	for i, marked in ['module main\nstru|', head + 'nam|\n}', head + 'name str|\n}',
+		head + 'name' + body + 'na|)\n}', head + 'title' + body + 'ti|)\n}'] {
+		content := marked.replace('|', '')
+		position := integration_parity_position(marked, '|', 0)
+		id := 10 + i * 3
+		messages << integration_parity_notification('textDocument/didChange',
+			'{"textDocument":{"uri":${json2.encode(uri)},"version":${i + 2}},"contentChanges":[{"text":${json2.encode(content)}}]}')
+		messages << integration_parity_request(id, 'textDocument/completion',
+			integration_parity_document_position(uri, position))
+		messages << integration_parity_request(id + 1, 'textDocument/documentSymbol',
+			'{"textDocument":${document}}')
+		messages << integration_parity_request(id + 2, 'textDocument/semanticTokens/full',
+			'{"textDocument":${document}}')
+	}
+	output := integration_run_frames(mut app, project_dir, 'declare_then_use', messages)
+	for i, expected in [['struct'], []string{}, ['string'], ['name'], ['title']] {
+		id := 10 + i * 3
+		list := integration_parity_result[CompletionList](output, id)
+		assert list.items.map(it.label) == expected
+		if i == 0 { assert (list.items[0].insert_text_format or { 0 }) == 2 }
+		tree := integration_parity_result[[]DocumentSymbol](output, id + 1)
+		if i >= 2 { assert tree.any(it.name == 'User') }
+		if i >= 3 { assert tree[0].children.map(it.name) == expected }
+		tokens := integration_parity_result[SemanticTokens](output, id + 2)
+		assert tokens.data.len >= 5
+	}
+	assert !app.line_info_probe_done
+}
+
 fn test_integration_reference_code_lens_opens_usages() {
 	for client_name in ['Sublime Text LSP', 'Visual Studio Code', 'Other editor'] {
 		mut app, project_dir := create_integration_test_env()

@@ -154,10 +154,10 @@ fn collect_importable_modules(dir string, prefix string, origin ModuleOrigin, de
 	query := queries[0] or { '' }
 	entries := module_directory_entries(dir) or { return }
 	collect_importable_module_entries(dir, prefix, origin, depth, entries, mut found, mut seen_paths,
-		mut seen_dirs, query)
+		mut seen_dirs, query, [])
 }
 
-fn collect_importable_module_entries(dir string, prefix string, origin ModuleOrigin, depth int, entries ModuleDirectoryEntries, mut found []ImportableModule, mut seen_paths map[string]bool, mut seen_dirs map[string]bool, query string) {
+fn collect_importable_module_entries(dir string, prefix string, origin ModuleOrigin, depth int, entries ModuleDirectoryEntries, mut found []ImportableModule, mut seen_paths map[string]bool, mut seen_dirs map[string]bool, query string, segments []string) {
 	if entries.folders.len == 0 || depth >= importable_module_max_depth
 		|| found.len >= importable_module_max_count || seen_dirs.len >= index_max_files {
 		return
@@ -168,6 +168,10 @@ fn collect_importable_module_entries(dir string, prefix string, origin ModuleOri
 	}
 	seen_dirs[real] = true
 	for entry in entries.folders {
+		// An import line requests one segment. Visit only the typed path
+		// and stop below each candidate as soon as its namespace is viable.
+		if depth < segments.len - 1 && entry != segments[depth] { continue }
+		if depth == segments.len - 1 && !entry.starts_with(segments[depth]) { continue }
 		if entry.starts_with('.') || entry in index_excluded_dirs
 			|| (prefix == '' && origin == .project && entry == 'vlib')
 			|| (origin == .vlib && entry in vlib_scaffolding_dirs) {
@@ -176,6 +180,7 @@ fn collect_importable_module_entries(dir string, prefix string, origin ModuleOri
 		sub := os.join_path(dir, entry)
 		sub_entries := module_directory_entries(sub) or { continue }
 		path := if prefix == '' { entry } else { '${prefix}.${entry}' }
+		initial := found.len
 		if entry != 'main' && path !in seen_paths && fuzzy_subsequence_matches(query, entry)
 			&& declared_module_of_entries(sub, sub_entries.sources) == entry {
 			seen_paths[path] = true
@@ -190,8 +195,14 @@ fn collect_importable_module_entries(dir string, prefix string, origin ModuleOri
 				deprecated: deprecated
 			}
 		}
-		collect_importable_module_entries(sub, path, origin, depth + 1, sub_entries, mut found,
-			mut seen_paths, mut seen_dirs, query)
+		if segments.len == 0 || depth < segments.len - 1 || found.len == initial
+			|| !found.last().offered {
+			collect_importable_module_entries(sub, path, origin, depth + 1, sub_entries, mut found,
+				mut seen_paths, mut seen_dirs, query, segments)
+		}
+		if segments.len > 0 && depth >= segments.len && found.len > initial && found.last().offered {
+			return
+		}
 	}
 }
 
@@ -326,7 +337,9 @@ fn (mut app App) modules_reaching(own []ImportableModule, all []ImportableModule
 	}
 	mut importers := map[string][]string{}
 	for m in all {
-		if int(m.origin) > last_origin {
+		// Looking for incoming edges never needs the current module's
+		// outgoing edges. Its files can be the bulk of a large project.
+		if int(m.origin) > last_origin || m.dir == own[0].dir {
 			continue
 		}
 		for path in app.module_imports_of(m) {
@@ -450,6 +463,39 @@ fn module_import_items(content string, query string, modules []ImportableModule)
 	return items
 }
 
+// vlib is already listed by get_import_completions. A project submodule
+// still needs the project's full import graph for cycle detection. Installed
+// packages cannot depend on this project and need only the requested path.
+fn (mut app App) import_line_candidates(file_path string, parts []string) []ImportableModule {
+	own_dir := os.real_path(os.dir(file_path))
+	root := app.importable_module_root(file_path)
+	vmodules := os.vmodules_paths()
+	if vmodules.any(path_is_within(own_dir, os.real_path(it)))
+		|| path_is_within(own_dir, os.real_path(os.join_path(app.v_dir(), 'vlib'))) {
+		return app.importable_modules(file_path)
+	}
+	mut found := []ImportableModule{}
+	mut seen_paths := map[string]bool{}
+	mut seen_dirs := map[string]bool{}
+	mut dirs := [root]
+	dirs << vmodules
+	for i, dir in dirs {
+		entries := module_directory_entries(dir) or { continue }
+		origin := if i == 0 { ModuleOrigin.project } else { ModuleOrigin.vpm }
+		segments := if i == 0 && own_dir != root { []string{} } else { parts }
+		collect_importable_module_entries(dir, '', origin, 0, entries, mut found, mut seen_paths,
+			mut seen_dirs, '', segments)
+	}
+	// Only another project module with this path could introduce a
+	// cycle. A stdlib or installed-package prefix needs no graph walk.
+	typed := parts.join('.')
+	if !found.any(it.origin == .project && it.dir != own_dir && it.offered && it.path.starts_with(typed)) {
+		return found.filter(it.offered && it.dir != own_dir)
+	}
+	reaching := app.modules_reaching(found.filter(it.dir == own_dir), found)
+	return found.filter(it.offered && it.dir != own_dir && it.path !in reaching)
+}
+
 // import_line_module_completions completes an `import` line with the project's
 // modules and the installed packages, one path segment at a time. vlib is left
 // to get_import_completions.
@@ -461,7 +507,7 @@ fn (mut app App) import_line_module_completions(file_path string, line string) [
 	prefix := parts.last()
 	mut labels := map[string]bool{}
 	mut items := []Detail{}
-	for m in app.importable_modules(file_path) {
+	for m in app.import_line_candidates(file_path, parts) {
 		if m.origin == .vlib {
 			continue
 		}

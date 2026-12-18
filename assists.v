@@ -360,44 +360,22 @@ fn (mut app App) struct_declared_fields(uri string, content string, type_name st
 	if dir == '' || short_name == '' || expected_module == '' || !os.is_dir(dir) {
 		return []StructDeclaredField{}
 	}
-	app.ensure_dir_shallow_indexed(dir)
-	lex_dir := lexical_index_path(dir)
-	normalized_dir := normalized_index_path(dir)
-	for open_uri, _ in app.open_files {
-		// Lexical first: no real_path per open file on the hot path.
-		// The canonical fallback only runs for symlink/case aliases.
-		if same_index_dir(os.dir(uri_to_path(open_uri)), lex_dir, normalized_dir) {
-			app.reindex_uri(open_uri)
+	// Refresh open buffers and check the directory listing before reusing
+	// fields. A new or removed sibling can change the index generation.
+	candidates := app.receiver_scan(uri, dir, short_name, require_public, '')
+	cache_key := '${dir}\n${short_name}\n${require_public}\n${expected_module}\n${candidates.scan.test_file}'
+	if candidates.scan.dir != '' {
+		if cached := app.struct_field_cache[cache_key] {
+			if cached.generation == app.index_generation {
+				return cached.fields
+			}
 		}
 	}
-	requesting_path := uri_to_path(uri)
-	active_test_name := if !require_public && requesting_path.ends_with('_test.v') {
-		os.file_name(requesting_path)
-	} else {
-		''
-	}
-	active_names := app.active_indexed_source_file_names(dir, active_test_name)
 	mut fields := []StructDeclaredField{}
 	mut seen := map[string]bool{}
-	mut indexed_uris := app.symbol_index.keys()
-	indexed_uris.sort()
-	for indexed_uri in indexed_uris {
+	for indexed_uri in candidates.uris {
 		entry := app.symbol_index[indexed_uri] or { continue }
-		// Cheapest filters first: module match is pure memory, filename is
-		// one map lookup. The directory check only canonicalizes when the
-		// lexical comparison disagrees (symlink/case aliases).
-		if entry.module_name != expected_module {
-			continue
-		}
-		indexed_path := uri_to_path(indexed_uri)
-		if os.file_name(indexed_path) !in active_names {
-			continue
-		}
-		if !same_index_dir(os.dir(indexed_path), lex_dir, normalized_dir) {
-			continue
-		}
-		source := app.index_source_for(indexed_uri) or { continue }
-		code_lines := source_code_lines(source)
+		if entry.module_name != expected_module { continue }
 		for symbol in entry.symbols() {
 			if symbol.kind != sym_kind_struct || normalize_receiver_type(symbol.name) != short_name {
 				continue
@@ -408,6 +386,10 @@ fn (mut app App) struct_declared_fields(uri string, content string, type_name st
 			if require_public && !source_declaration_is_public(indexed_uri, symbol, app) {
 				continue
 			}
+			// Only the matching declaration needs source lines for field types
+			// and visibility. Most methods live in other files.
+			source := app.index_source_for(indexed_uri) or { continue }
+			code_lines := source_code_lines(source)
 			for field in symbol.children {
 				if field.kind != sym_kind_field || field.range.start.line < 0
 					|| field.range.start.line >= code_lines.len {
@@ -431,7 +413,24 @@ fn (mut app App) struct_declared_fields(uri string, content string, type_name st
 			}
 		}
 	}
+	if candidates.scan.dir == '' {
+		return fields
+	}
+	if app.struct_field_cache.len >= 512 {
+		app.struct_field_cache.clear()
+	}
+	app.struct_field_cache[cache_key] = CachedStructFields{
+		generation: app.index_generation
+		fields:     fields
+	}
 	return fields
+}
+
+// CachedStructFields is one resolved `struct_declared_fields` answer, valid
+// while the index generation it was read from is current.
+struct CachedStructFields {
+	generation u64
+	fields     []StructDeclaredField
 }
 
 // struct_field_zero_value decides the zero value for a field of `declared_type`,
@@ -718,7 +717,7 @@ fn assist_pure_expression(masked string) ?[]string {
 	return scan.receivers
 }
 
-fn (mut s AssistExprScan) at_end() bool {
+fn (s AssistExprScan) at_end() bool {
 	return s.pos >= s.masked.len
 }
 

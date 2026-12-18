@@ -9290,7 +9290,8 @@ fn test_struct_literal_value_completion_keeps_expression_symbols() {
 	assert struct_literal_type_at_cursor(content, position, app.position_encoding) == ''
 	indexed := app.indexed_completions(uri, position)
 	assert indexed.items.any(it.label == 'local_name')
-	assert !indexed.items.any(it.label == 'age')
+	// The vlib module x.crypto.age may also be offered as an auto-import.
+	assert !indexed.items.any(it.label == 'age' && it.kind == 5)
 }
 
 fn test_struct_literal_value_completion_survives_continuation_lines() {
@@ -9320,7 +9321,7 @@ fn test_struct_literal_value_completion_survives_continuation_lines() {
 		assert struct_literal_type_at_cursor(content, position, app.position_encoding) == '', literal
 		indexed := app.indexed_completions(uri, position)
 		assert indexed.items.any(it.label == 'local_name'), literal
-		assert !indexed.items.any(it.label == 'age'), literal
+		assert !indexed.items.any(it.label == 'age' && it.kind == 5), literal
 	}
 }
 
@@ -9345,7 +9346,7 @@ fn test_struct_literal_completion_resumes_on_next_field_line() {
 	}
 	assert struct_literal_type_at_cursor(content, position, app.position_encoding) == 'User'
 	indexed := app.indexed_completions(uri, position)
-	assert indexed.items.any(it.label == 'age')
+	assert indexed.items.any(it.label == 'age' && it.kind == 5)
 	assert !indexed.items.any(it.label == 'user')
 }
 
@@ -12226,18 +12227,20 @@ fn test_document_highlight_candidates_include_braced_string_interpolations() {
 	content := "fn greet(name string) {\n\tprintln('hello \${name} \$name literal_name')\n}\n"
 	lines := content.split_into_lines()
 
-	candidates := collect_document_highlight_candidates(content, lines, 'name', .utf16)
+	occurrences := extract_identifier_occurrences(content, .utf16)
+	candidates := collect_document_highlight_candidates(occurrences, lines, 'name', .utf16)
 	assert candidates.len == 2
 	assert candidates[0].line_idx == 0
 	assert candidates[1].line_idx == 1
-	assert collect_document_highlight_candidates(content, lines, 'literal_name', .utf16).len == 0
+	assert collect_document_highlight_candidates(occurrences, lines, 'literal_name', .utf16).len == 0
 }
 
 fn test_document_highlight_candidates_include_multiline_string_interpolations() {
 	content := "fn greet(name string) {\n\tprintln('hello \${\n\t\tname\n\t}')\n}\n"
 	lines := content.split_into_lines()
 
-	candidates := collect_document_highlight_candidates(content, lines, 'name', .utf16)
+	occurrences := extract_identifier_occurrences(content, .utf16)
+	candidates := collect_document_highlight_candidates(occurrences, lines, 'name', .utf16)
 	assert candidates.len == 2
 	assert candidates[0].line_idx == 0
 	assert candidates[1].line_idx == 2
@@ -19425,4 +19428,30 @@ fn test_is_loop_binding_occurrence_rejects_invalid_bounds() {
 	after_separator := ['if x { }; for item in items {']
 	ss, ee := loop_word_bounds(after_separator[0], 'item', false)
 	assert is_loop_binding_occurrence(after_separator, 0, ss, ee), 'a `for` after a separator is still a keyword'
+}
+
+fn test_module_declaration_location_resolves_import_from_project_vlib() {
+	mut app := create_test_app()
+	defer {
+		cleanup_test_app(app)
+	}
+	root := os.join_path(app.temp_dir, 'rand_import')
+	rand_dir := os.join_path(root, 'vlib', 'rand')
+	must_mkdir_all(rand_dir)
+	must_write_file(os.join_path(root, 'v.mod'), 'Module {}\n')
+	rand_file := os.join_path(rand_dir, 'rand.v')
+	must_write_file(rand_file, 'module rand\n\npub fn seed(x int) {}\n')
+	main_file := os.join_path(root, 'main.v')
+	content := 'module main\n\nimport rand\n\nfn main() {}\n'
+	must_write_file(main_file, content)
+	uri := path_to_uri(main_file)
+	app.open_files[uri] = content
+	app.workspace_roots = [root]
+
+	location := app.module_declaration_location(uri, content, 'rand') or {
+		assert false, 'the rand import must resolve from the project vlib'
+		return
+	}
+	assert location.uri == path_to_uri(rand_file), 'the jump lands on rand.v'
+	assert location.range.start.line == 0, 'the jump lands on the module line'
 }

@@ -4,6 +4,8 @@
 // namespace and a colliding name would break the build.
 module main
 
+import os
+import time
 import json2
 
 // AssistTestSpan is one edit, resolved to the byte range it applies to.
@@ -643,4 +645,98 @@ fn test_ssr_rewrites_the_calls_a_rule_names() {
 	// The edit points at the call, not at the newline that precedes it.
 	assert edits[0].range.start.line == 4, edits[0].range.start.line.str()
 	assert edits[1].range.start.line == 5, edits[1].range.start.line.str()
+}
+
+// --- Struct field cache ---
+
+// A cache hit must still run the throttled shallow re-walk: without client
+// file watchers nothing else discovers an edited unopened sibling, so the
+// entry would keep serving the old field list indefinitely.
+fn test_struct_field_cache_hit_refreshes_when_the_shallow_scan_is_due() {
+	root := os.join_path(os.temp_dir(), 'vls_struct_field_cache_${os.getpid()}_${time.now().unix_nano()}')
+	os.mkdir_all(root) or {
+		assert false, 'mkdir failed: ${err}'
+		return
+	}
+	defer {
+		os.rmdir_all(root) or {}
+	}
+	sibling := os.join_path(root, 'decl.v')
+	os.write_file(sibling, 'module main\n\nstruct Config {\n\tfirst int\n}\n') or {
+		assert false, 'write decl.v failed: ${err}'
+		return
+	}
+	main_path := os.join_path(root, 'main.v')
+	content := 'module main\n\nfn main() {\n\t_ := Config{}\n}\n'
+	os.write_file(main_path, content) or {
+		assert false, 'write main.v failed: ${err}'
+		return
+	}
+	uri := path_to_uri(main_path)
+	mut app := App{
+		open_files: map[string]string{}
+	}
+	app.open_files[uri] = content
+	fields := app.struct_declared_fields(uri, content, 'Config')
+	assert fields.map(it.name) == ['first']
+	assert app.struct_field_cache.len == 1
+
+	// The sibling changes on disk. The index has not seen the edit yet, so the
+	// cache entry still matches the current generation; only a due re-walk
+	// would notice it.
+	os.write_file(sibling, 'module main\n\nstruct Config {\n\tsecond string\n}\n') or {
+		assert false, 'rewrite decl.v failed: ${err}'
+		return
+	}
+	// The throttle keys the walk on the URI's path spelling, so force that key.
+	app.indexed_dir_walk_ms[os.dir(uri_to_path(uri))] = 0
+	refreshed := app.struct_declared_fields(uri, content, 'Config')
+	assert refreshed.map(it.name) == ['second'], refreshed.map(it.name).str()
+	assert refreshed.len == 1 && refreshed[0].declared_type == 'string'
+}
+
+// A cache hit inside the refresh window must still walk the directory: the walk
+// is what discovers added and removed unopened siblings, and neither changes
+// index_generation on its own, so the cached field list would stay stale until
+// the next throttled refresh.
+fn test_struct_field_cache_hit_inside_the_window_still_sees_added_and_removed_siblings() {
+	root := os.join_path(os.temp_dir(), 'vls_struct_field_window_${os.getpid()}_${time.now().unix_nano()}')
+	os.mkdir_all(root) or {
+		assert false, 'mkdir failed: ${err}'
+		return
+	}
+	defer {
+		os.rmdir_all(root) or {}
+	}
+	decl := os.join_path(root, 'decl.v')
+	os.write_file(decl, 'module main\n\nstruct Config {\n\tfirst int\n}\n') or {
+		assert false, 'write decl.v failed: ${err}'
+		return
+	}
+	main_path := os.join_path(root, 'main.v')
+	content := 'module main\n\nfn main() {\n\t_ := Config{}\n}\n'
+	os.write_file(main_path, content) or {
+		assert false, 'write main.v failed: ${err}'
+		return
+	}
+	uri := path_to_uri(main_path)
+	mut app := App{
+		open_files: map[string]string{}
+	}
+	app.open_files[uri] = content
+	assert app.struct_declared_fields(uri, content, 'Config').map(it.name) == ['first']
+	// The first walk stamped the directory, so the next lookup is inside the
+	// throttle window and must not depend on a due refresh.
+	dir := os.dir(uri_to_path(uri))
+	assert !app.index_dir_needs_refresh(dir)
+	os.rm(decl) or {
+		assert false, 'remove decl.v failed: ${err}'
+		return
+	}
+	os.write_file(os.join_path(root, 'extra.v'), 'module main\n\nstruct Config {\n\tsecond string\n}\n') or {
+		assert false, 'write extra.v failed: ${err}'
+		return
+	}
+	fields := app.struct_declared_fields(uri, content, 'Config')
+	assert fields.map(it.name) == ['second'], fields.map(it.name).str()
 }

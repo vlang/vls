@@ -369,7 +369,7 @@ fn (mut app App) on_did_file_operations(method Method, request Request) {
 			app.open_files.delete(uri)
 			app.open_files_versions.delete(uri)
 			app.inlay_hint_cache.delete(uri)
-			app.semantic_token_snapshots.delete(uri)
+			app.forget_semantic_tokens(uri)
 			app.drop_index_uri(uri)
 			events << FileEvent{ uri: uri, event_type: 3 }
 			events << FileEvent{ uri: new_uri, event_type: 1 }

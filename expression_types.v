@@ -442,17 +442,7 @@ fn (mut app App) type_declaration(uri string, content string, typ string) TypeDe
 	if dir == '' || name == '' || expected_module == '' || !os.is_dir(dir) {
 		return TypeDeclaration{}
 	}
-	app.ensure_dir_shallow_indexed(dir, ShallowIndexFilter{ symbol: name })
-	lex_dir := lexical_index_path(dir)
-	normalized_dir := normalized_index_path(dir)
-	for open_uri, _ in app.open_files {
-		// Lexical first: no real_path per open file on the hot path.
-		// The canonical fallback only runs for symlink/case aliases.
-		if same_index_dir(os.dir(uri_to_path(open_uri)), lex_dir, normalized_dir) {
-			app.reindex_uri(open_uri)
-		}
-	}
-	for indexed_uri in app.indexed_uris_in_dir(dir) {
+	for indexed_uri in app.receiver_scan(uri, dir, name, require_public, '').uris {
 		entry := app.symbol_index[indexed_uri] or { continue }
 		if entry.module_name != expected_module {
 			continue
@@ -462,7 +452,6 @@ fn (mut app App) type_declaration(uri string, content string, typ string) TypeDe
 				sym_kind_interface, sym_kind_class] {
 				continue
 			}
-			source_lines := (app.index_source_for(indexed_uri) or { '' }).split_into_lines()
 			line_idx := symbol.range.start.line
 			mut decl := TypeDeclaration{
 				name:           name
@@ -471,16 +460,18 @@ fn (mut app App) type_declaration(uri string, content string, typ string) TypeDe
 				require_public: require_public
 			}
 			if symbol.kind == sym_kind_struct {
-				decl = TypeDeclaration{
+				return TypeDeclaration{
 					...decl
 					kind: 'struct'
 				}
 			} else if symbol.kind == sym_kind_interface {
-				decl = TypeDeclaration{
+				return TypeDeclaration{
 					...decl
 					kind: 'interface'
 				}
-			} else if symbol.kind == sym_kind_enum {
+			}
+			source_lines := (app.index_source_for(indexed_uri) or { '' }).split_into_lines()
+			if symbol.kind == sym_kind_enum {
 				decl = TypeDeclaration{
 					...decl
 					kind:    'enum'
@@ -829,10 +820,13 @@ fn (mut app App) declared_static_functions(decl TypeDeclaration) []Detail {
 		if entry.module_name != decl.module_name {
 			continue
 		}
-		source_lines := (app.index_source_for(indexed_uri) or { '' }).split_into_lines()
+		mut source_lines := []string{}
 		for symbol in entry.symbols() {
 			if symbol.kind != sym_kind_function || !symbol.name.starts_with(prefix) {
 				continue
+			}
+			if source_lines.len == 0 {
+				source_lines = (app.index_source_for(indexed_uri) or { break }).split_into_lines()
 			}
 			line_idx := symbol.range.start.line
 			if line_idx < 0 || line_idx >= source_lines.len {

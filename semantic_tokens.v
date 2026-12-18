@@ -26,8 +26,6 @@ const semantic_comptime_variables = ['VROOT', 'VMODROOT', 'VEXEROOT', 'FN', 'MET
 	'BACKEND', 'PLATFORM']
 
 // vfmt off
-const digit_chars = [`0`, `1`, `2`, `3`, `4`, `5`, `6`, `7`, `8`, `9`]!
-
 const num_literal_chars = [
 	`0`, `1`, `2`, `3`, `4`, `5`, `6`, `7`, `8`, `9`,
 	`.`, `_`, `x`, `X`, `o`, `O`,
@@ -35,27 +33,6 @@ const num_literal_chars = [
 	`A`, `B`, `C`, `D`, `E`, `F`
 ]!
 
-const up_alpha_chars = [
-	`A`, `B`, `C`, `D`, `E`, `F`, `G`, `H`, `I`, `J`, `K`, `L`, `M`,
-	`N`, `O`, `P`, `Q`, `R`, `S`, `T`, `U`, `V`, `W`, `X`, `Y`, `Z`
-]!
-
-const identifier_start_chars = [
-	`a`, `b`, `c`, `d`, `e`, `f`, `g`, `h`, `i`, `j`, `k`, `l`, `m`,
-	`n`, `o`, `p`, `q`, `r`, `s`, `t`, `u`, `v`, `w`, `x`, `y`, `z`,
-	`A`, `B`, `C`, `D`, `E`, `F`, `G`, `H`, `I`, `J`, `K`, `L`, `M`,
-	`N`, `O`, `P`, `Q`, `R`, `S`, `T`, `U`, `V`, `W`, `X`, `Y`, `Z`,
-	`_`
-]!
-
-const identifier_chars = [
-	`a`, `b`, `c`, `d`, `e`, `f`, `g`, `h`, `i`, `j`, `k`, `l`, `m`,
-	`n`, `o`, `p`, `q`, `r`, `s`, `t`, `u`, `v`, `w`, `x`, `y`, `z`,
-	`A`, `B`, `C`, `D`, `E`, `F`, `G`, `H`, `I`, `J`, `K`, `L`, `M`,
-	`N`, `O`, `P`, `Q`, `R`, `S`, `T`, `U`, `V`, `W`, `X`, `Y`, `Z`,
-	`0`, `1`, `2`, `3`, `4`, `5`, `6`, `7`, `8`, `9`,
-	`_`,
-]!
 // vfmt on
 
 // semantic_token_types returns the ordered list of token-type names that forms
@@ -90,18 +67,27 @@ mut:
 
 // tokenize_v_source returns all semantic tokens for the given V source text.
 fn tokenize_v_source(content string) []SemToken {
-	lines := content.split_into_lines()
+	return semantic_source_tokens(content, 'full', .utf8, -1)
+}
+
+// The binding pass needs the full document. The token pass only needs the
+// prefix through the requested range, including any earlier block comments.
+fn semantic_source_tokens(content string, mode string, enc PositionEncoding, last_line int) []SemToken {
+	lines, ascii := outline_source_lines(content)
 	mut import_aliases := map[string]bool{}
-	for alias, _ in parse_import_aliases(content) {
-		import_aliases[alias] = true
+	for binding in parse_import_bindings_in_lines(lines) {
+		if binding.alias != '' && binding.module_path != '' {
+			import_aliases[binding.alias] = true
+		}
 	}
 	readonly_variables, line_scopes := collect_readonly_variables(lines)
 	mut state := TokenizeState{
 		import_aliases:     import_aliases
 		readonly_variables: readonly_variables
 	}
-	mut tokens := []SemToken{}
+	mut tokens := []SemToken{cap: lines.len}
 	for line_idx, line in lines {
+		if last_line >= 0 && line_idx > last_line { break }
 		state.variable_scope = line_scopes[line_idx]
 		tokenize_v_line(line, line_idx, mut state, mut tokens)
 		// A `'` opening a continuation line is a lifetime when the previous
@@ -111,20 +97,12 @@ fn tokenize_v_source(content string) []SemToken {
 			state.prev_trailer = trailer
 		}
 	}
-	return tokens
-}
-
-// Syntax mode keeps classifications known without interpreting identifiers.
-// The legend stays stable across modes, so an existing delta can clear or
-// replace tokens after a configuration change.
-fn tokenize_v_source_for_mode(content string, mode string) []SemToken {
-	if mode == 'none' { return []SemToken{} }
-	tokens := tokenize_v_source(content)
 	if mode == 'syntax' {
-		return tokens.filter(it.type_idx in [sem_tok_keyword, sem_tok_comment, sem_tok_string,
+		tokens = tokens.filter(it.type_idx in [sem_tok_keyword, sem_tok_comment, sem_tok_string,
 			sem_tok_number, sem_tok_macro])
 	}
-	return tokens
+	if ascii || enc == .utf8 { return tokens }
+	return convert_tokens_to_encoding(tokens, lines, enc)
 }
 
 // tokenize_v_line scans one source line and appends recognised tokens to `tokens`.
@@ -256,7 +234,7 @@ fn tokenize_v_code(line string, from int, to int, line_idx int, mut state Tokeni
 		}
 
 		// Number literal (integer or float).
-		if c in digit_chars {
+		if c.is_digit() {
 			start := col
 			for col < n {
 				ch := line[col]
@@ -277,9 +255,9 @@ fn tokenize_v_code(line string, from int, to int, line_idx int, mut state Tokeni
 
 		// Compile-time constructs include their sigil. Escaped identifiers such
 		// as @type are not compile-time variables and retain normal tokenization.
-		if c in [`$`, `@`] && col + 1 < n && line[col + 1] in identifier_start_chars {
+		if c in [`$`, `@`] && col + 1 < n && is_ident_start(line[col + 1]) {
 			mut end := col + 1
-			for end < n && line[end] in identifier_chars { end++ }
+			for end < n && is_ident_char(line[end]) { end++ }
 			name := line[col + 1..end]
 			if c == `$` || name in semantic_comptime_variables {
 				tokens << SemToken{
@@ -295,17 +273,11 @@ fn tokenize_v_code(line string, from int, to int, line_idx int, mut state Tokeni
 		}
 
 		// Identifier, keyword, type, or builtin function name.
-		if c in identifier_start_chars {
+		if is_ident_start(c) {
 			start := col
-			for col < n {
-				ch := line[col]
-				if ch in identifier_chars {
-					col++
-				} else {
-					break
-				}
-			}
-			word := line[start..col]
+			for col < n && is_ident_char(line[col]) { col++ }
+			// Classification only borrows the spelling. Tokens retain offsets.
+			word := line.substr_unsafe(start, col)
 			tok_type := classify_v_identifier_at(line, start, col, word, state.import_aliases)
 			if tok_type >= 0 {
 				mut modifiers := 0
@@ -457,9 +429,13 @@ fn mark_variable_binding(name string, is_mut bool, variable_scope int, mut reado
 }
 
 fn classify_v_identifier_at(line string, start int, end int, word string, import_aliases map[string]bool) int {
-	prefix := line[..start].trim_space()
-	if prefix == 'module' || prefix == 'import' || prefix.starts_with('import ') {
-		return sem_tok_namespace
+	mut first := 0
+	for first < start && line[first].is_space() { first++ }
+	if start - first >= 6 && line[first] in [`m`, `i`] {
+		prefix := line.substr_unsafe(first, start)
+		if prefix.trim_space() == 'module' || prefix.trim_space() == 'import' || prefix.starts_with('import ') {
+			return sem_tok_namespace
+		}
 	}
 	if word in import_aliases {
 		return sem_tok_namespace
@@ -606,20 +582,22 @@ fn interpolation_end(line string, open int, to int) int {
 	return -1
 }
 
-// classify_v_identifier returns the semantic token type index for an identifier,
-// or -1 when no special highlighting is needed.
+// Keep the vocabulary shared with completion. A single lookup replaces
+// three linear searches for every ordinary identifier.
+const semantic_identifier_types = build_semantic_identifier_types()
+
+fn build_semantic_identifier_types() map[string]int {
+	mut types := map[string]int{}
+	for word in v_builtin_types { types[word] = sem_tok_type }
+	for word in v_builtins { types[word] = sem_tok_function }
+	for word in v_keywords { types[word] = sem_tok_keyword }
+	return types
+}
+
 fn classify_v_identifier(word string) int {
-	if word in v_keywords {
-		return sem_tok_keyword
-	}
-	if word in v_builtins {
-		return sem_tok_function
-	}
-	if word in v_builtin_types {
-		return sem_tok_type
-	}
+	if kind := semantic_identifier_types[word] { return kind }
 	// V naming convention: types start with an uppercase letter.
-	if word != '' && word[0] in up_alpha_chars {
+	if word != '' && word[0] >= `A` && word[0] <= `Z` {
 		return sem_tok_type
 	}
 	return -1
@@ -655,7 +633,7 @@ fn convert_tokens_to_encoding(tokens []SemToken, lines []string, enc PositionEnc
 // delta-encoded integer array required by the LSP SemanticTokens protocol.
 // Tokens must already be ordered by (line, start) ascending.
 fn encode_semantic_tokens(raw_tokens []SemToken) []int {
-	mut result := []int{}
+	mut result := []int{cap: raw_tokens.len * 5}
 	mut prev_line := 0
 	mut prev_char := 0
 	for tok in raw_tokens {
@@ -669,6 +647,68 @@ fn encode_semantic_tokens(raw_tokens []SemToken) []int {
 		prev_line = tok.line
 		prev_char = tok.start
 	}
+	return result
+}
+
+// Editors can request both a full update and the visible range of a buffer.
+// Borrow the last full result from the delta history, retaining at most one
+// bounded source for exact comparisons across edits and configuration changes.
+struct SemanticTokenSource {
+	uri       string
+	content   string
+	mode      string
+	encoding  PositionEncoding
+	result_id string
+}
+
+fn (mut app App) forget_semantic_tokens(uri string) {
+	app.semantic_token_snapshots.delete(uri)
+	if source := app.last_token_source {
+		if source.uri == uri {
+			app.last_token_source = none
+		}
+	}
+}
+
+fn (app &App) current_token_data(uri string, content string, mode string) ?[]int {
+	source := app.last_token_source or { return none }
+	if source.uri != uri || source.mode != mode || source.encoding != app.position_encoding
+		|| source.content != content {
+		return none
+	}
+	snapshot := app.semantic_token_snapshots[uri] or { return none }
+	if snapshot.result_id != source.result_id {
+		return none
+	}
+	return snapshot.data
+}
+
+// Only the first token of a range changes its delta base. Later tokens
+// still refer to their immediate predecessor in the full response.
+fn semantic_token_range(data []int, requested LSPRange) []int {
+	mut line := 0
+	mut col := 0
+	mut first := -1
+	mut start := Position{}
+	mut i := 0
+	for ; i < data.len; i += 5 {
+		line += data[i]
+		col = if data[i] == 0 { col + data[i + 1] } else { data[i + 1] }
+		if line > requested.end.line || (line == requested.end.line && col >= requested.end.char) {
+			break
+		}
+		if first < 0 && (line > requested.start.line
+			|| (line == requested.start.line && col >= requested.start.char)) {
+			first = i
+			start = Position{line, col}
+		}
+	}
+	if first < 0 {
+		return []
+	}
+	mut result := data[first..i].clone()
+	result[0] = start.line
+	result[1] = start.char
 	return result
 }
 
@@ -697,17 +737,27 @@ fn (mut app App) handle_semantic_tokens(request Request) Response {
 			result: app.remember_semantic_tokens(uri, [])
 		}
 	}
-	lines := content.split_into_lines()
-	raw_tokens := convert_tokens_to_encoding(tokenize_v_source_for_mode(content, mode), lines, app.position_encoding)
-	encoded := encode_semantic_tokens(raw_tokens)
+	encoded := app.current_token_data(uri, content, mode) or {
+		encode_semantic_tokens(semantic_source_tokens(content, mode, app.position_encoding, -1))
+	}
+	tokens := app.remember_semantic_tokens(uri, encoded)
+	if uri in app.open_files && u64(content.len) <= index_max_file_bytes && uri in app.semantic_token_snapshots {
+		app.last_token_source = SemanticTokenSource{
+			uri:       uri
+			content:   content
+			mode:      mode
+			encoding:  app.position_encoding
+			result_id: tokens.result_id or { '' }
+		}
+	}
 	return Response{
 		id:     request.id
-		result: app.remember_semantic_tokens(uri, encoded)
+		result: tokens
 	}
 }
 
 // handle_semantic_tokens_range handles textDocument/semanticTokens/range.
-// It tokenizes the full document but only encodes tokens within the requested range,
+// It only encodes tokens within the requested range,
 // which reduces payload size for large files.
 fn (mut app App) handle_semantic_tokens_range(request Request) Response {
 	params := json2.decode[SemanticTokensRangeParams](request.params) or {
@@ -733,8 +783,13 @@ fn (mut app App) handle_semantic_tokens_range(request Request) Response {
 			}
 		}
 	}
-	lines := content.split_into_lines()
-	raw_tokens := convert_tokens_to_encoding(tokenize_v_source_for_mode(content, mode), lines, app.position_encoding)
+	if data := app.current_token_data(uri, content, mode) {
+		return Response{
+			id:     request.id
+			result: SemanticTokens{ data: semantic_token_range(data, params.range) }
+		}
+	}
+	raw_tokens := semantic_source_tokens(content, mode, app.position_encoding, params.range.end.line)
 	start_line := params.range.start.line
 	start_char := params.range.start.char
 	end_line := params.range.end.line

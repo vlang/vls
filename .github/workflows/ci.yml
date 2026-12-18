@@ -107,3 +107,18 @@ jobs:
         # `||` needs a POSIX shell; the default Windows shell cannot parse it.
         shell: bash
         run: v -no-memory-limit -nocache -prod vls/ || v -no-memory-limit -nocache vls/
+
+      # Boot the real binary and drive the session every editor performs:
+      # initialize -> didOpen -> publishDiagnostics -> hover -> didChange ->
+      # shutdown -> exit. A protocol violation or a non-zero exit fails the
+      # job on every platform in the matrix above. The binary is rebuilt here
+      # with an explicit -o so the smoke never depends on where `v <dir>`
+      # drops its output. Build it like the shipped binary: -prod when the
+      # toolchain supports it (the same fallback as the compile step), so the
+      # smoke exercises the optimized binary's runtime behavior too.
+      - name: LSP smoke test against the built binary
+        timeout-minutes: 10
+        shell: bash
+        run: |
+          v -no-memory-limit -nocache -prod -o vls-smoke-bin vls/ || v -no-memory-limit -nocache -o vls-smoke-bin vls/
+          v -no-memory-limit -nocache run vls/smoke/ -- ./vls-smoke-bin

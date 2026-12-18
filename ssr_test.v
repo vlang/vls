@@ -154,7 +154,6 @@ fn test_ssr_allows_a_match_after_an_escaped_interpolation_marker() {
 	content := "module main\n\nfn main() {\n\ts := 'a\\\${f(1)}c'\n}\n"
 	matches := ssr_find_matches(content, rule)
 	assert matches.len == 1, matches.len.str()
-	mut app := App{}
 	assert ssr_match_refusal(content, matches[0]) == ''
 }
 
@@ -167,7 +166,6 @@ fn test_ssr_allows_a_match_inside_a_backtick_string() {
 	content := 'module main\n\nfn main() {\n\ts := `a\${f(1)}c`\n}\n'
 	matches := ssr_find_matches(content, rule)
 	assert matches.len == 1, matches.len.str()
-	mut app := App{}
 	assert ssr_match_refusal(content, matches[0]) == ''
 }
 
@@ -188,7 +186,6 @@ fn test_ssr_refuses_a_match_inside_a_comptime_branch() {
 	}
 	matches := ssr_find_matches(content, rule)
 	assert matches.len == 1
-	mut app := App{}
 	reason := ssr_match_refusal(content, matches[0])
 	assert reason.contains('$if'), reason
 	assert reason.contains('not reported'), reason
@@ -204,7 +201,6 @@ fn test_ssr_refuses_a_match_that_starts_inside_an_interpolation() {
 	content := "module main\n\nfn main() {\n\ts := 'a\${f(1)}c'\n}\n"
 	matches := ssr_find_matches(content, rule)
 	assert matches.len == 1, matches.len.str()
-	mut app := App{}
 	reason := ssr_match_refusal(content, matches[0])
 	assert reason.contains('interpolation'), reason
 	// A match further into the span is refused too, not only one that starts
@@ -223,13 +219,11 @@ fn test_ssr_refuses_a_plain_match_for_nothing() {
 	content := "module main\n\nfn main() {\n\ts := 'abc'\n\tprintln(s)\n}\n"
 	matches := ssr_find_matches(content, rule)
 	assert matches.len == 1, matches.len.str()
-	mut app := App{}
 	assert ssr_match_refusal(content, matches[0]) == ''
 }
 
 fn test_ssr_refuses_a_match_in_a_type_position() {
 	content := 'module main\n\nstruct Box[T] {\n\titem T\n}\n'
-	mut app := App{}
 	// `T` on the field line is in a type position.
 	at := content.index('item T') or { return }
 	hit := SsrMatch{
@@ -288,7 +282,6 @@ fn test_ssr_survives_a_negative_selection_line() {
 }
 
 fn test_ssr_in_comptime_branch_skips_a_line_below_a_closed_branch() {
-	mut app := App{}
 	content := 'module main\n\nfn main() {\n\tf(1)\n}\n'
 	at := content.index('f(1)') or { return }
 	assert !ssr_in_comptime_branch(content, ssr_byte_to_line(content, at))
@@ -309,7 +302,6 @@ fn test_ssr_refuses_a_match_inside_an_else_branch() {
 	content := 'module main\n\n\$if x ? {\n\tg(1)\n} \$else {\n\tf(1)\n}\n'
 	matches := ssr_find_matches(content, rule)
 	assert matches.len == 1, matches.len.str()
-	mut app := App{}
 	reason := ssr_match_refusal(content, matches[0])
 	assert reason.contains('\$if'), reason
 	// A match below the whole pair is not in either branch.
@@ -327,7 +319,6 @@ fn test_ssr_refuses_a_match_inside_an_attribute() {
 	content := '@[export]\nfn main() {\n}\n'
 	matches := ssr_find_matches(content, rule)
 	assert matches.len == 1, matches.len.str()
-	mut app := App{}
 	reason := ssr_match_refusal(content, matches[0])
 	// The refusal must name the attribute, not call it a type position: the
 	// two are refused for different reasons and only one of them is true.
@@ -344,7 +335,6 @@ fn test_ssr_refuses_an_annotated_field_type() {
 	content := 'module main\n\nstruct S {\n\titem x T @[json: json]\n}\n'
 	matches := ssr_find_matches(content, rule)
 	assert matches.len == 1, matches.len.str()
-	mut app := App{}
 	assert ssr_match_refusal(content, matches[0]).contains('type position')
 }
 
@@ -358,7 +348,6 @@ fn test_ssr_allows_a_match_inside_an_array_literal() {
 	content := 'module main\n\nfn main() {\n\tx := [f(1)]\n}\n'
 	matches := ssr_find_matches(content, rule)
 	assert matches.len == 1, matches.len.str()
-	mut app := App{}
 	assert ssr_match_refusal(content, matches[0]) == ''
 }
 
@@ -372,7 +361,6 @@ fn test_ssr_refuses_a_match_inside_a_generic_argument() {
 	content := 'module main\n\nfn main() {\n\tx := Foo[int]{}\n}\n'
 	matches := ssr_find_matches(content, rule)
 	if matches.len > 0 {
-		mut app := App{}
 		assert ssr_match_refusal(content, matches[0]).contains('type position')
 	}
 }
