@@ -831,3 +831,21 @@ fn test_build_file_facts_multiline_targeted_import_in_group() {
 	assert 'bar' in facts.imports, 'plain group import still indexed'
 	assert facts.imports['bar'].module_path == 'bar'
 }
+
+// Regression for F1 (medium): a fn-typed parameter's inner anon scope
+// (`cb fn (a int) string`) must close at the enclosing real fn's body `{`; it
+// must NOT stay open to EOF. Before the fix it leaked, so the sig param `a`
+// stayed visible inside later functions too. Now a use of `a` inside `fn h`'s
+// body must resolve to nothing (the name is out of scope there), while `a`'s
+// declaration on the signature line still classifies as parameter.
+fn test_fn_typed_param_anon_scope_does_not_leak_into_later_fn() {
+	content := 'fn f(cb fn (a int) string) int {\n\tg(a)\n}\nfn h() {\n\tg(a)\n}\n'
+	facts := sem_facts_for(content)
+	// `a` inside fn h's body (line 4) must NOT resolve to the leaked cb-param.
+	if b := facts.binding_at('a', 4, 2) {
+		assert false, 'a resolved inside fn h (bound kind=${b.kind} decl_line=${b.decl_line}); the fn-typed-param scope leaked across functions'
+	}
+	// The declaration on the signature line is still a parameter.
+	assert stok(content, 0, 'a').any(it.type_idx == sem_tok_parameter
+		&& it.mod_bits & sem_mod_declaration != 0), 'sig param a still classifies as parameter+declaration'
+}

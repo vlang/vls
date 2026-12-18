@@ -53,6 +53,22 @@ mut:
 	bindings  map[string]Binding
 }
 
+// AnonScopeHeld is the captured data of a fn-typed parameter's anon scope
+// (`cb fn (a int) string`) at the moment the enclosing real function's body
+// `{` opens. The scope itself is popped (so it is no longer an ancestor of the
+// body scope or of later scopes), and this record lets the builder re-attach it
+// as a CHILD of the fn body scope, keeping its params classified as
+// parameter+declaration on the signature line without leaking them anywhere
+// else. `bindings` is a shallow copy of the scope's binding map.
+struct AnonScopeHeld {
+	start_line int
+	start_col  int
+mut:
+	end_line int
+	end_col  int
+	bindings map[string]Binding
+}
+
 enum MemberKind {
 	field
 	method
@@ -342,6 +358,13 @@ mut:
 	anon_sig_paren_depth int
 	anon_sig_paren_seen  bool
 	anon_sig_brace_depth int
+	// anon_sig_scopes tracks every anon signature scope still open on the stack.
+	// A fn-typed parameter (`cb fn (a int) string`) opens an anon scope for its
+	// TYPE params; when the enclosing real fn's body `{` opens, every such pending
+	// scope must be popped there so its params never leak past the signature. A
+	// nested fn type (`cb fn (a int) fn (x int) int`) pushes more than one, so a
+	// single `anon_scope` is not enough: this list records them all in push order.
+	anon_sig_scopes []int
 	// signature-owned inline struct/union parameter body: the brace depth at
 	// which a `struct { }`/`union { }` used as a fn parameter type opens. Its
 	// `{` is a type body, not the function body, so the `{`/`}` handler uses this
@@ -825,7 +848,46 @@ fn (mut b FactBuilder) start_anon_sig(tok LexToken) {
 	b.anon_params = []
 	b.anon_brace_depth = b.brace_depth
 	b.anon_scope = b.push_scope(tok.line, tok.start, b.brace_depth)
+	b.anon_sig_scopes << b.anon_scope
 	b.anon_mark_depth = b.brace_depth
+}
+
+// hold_anon_scope captures the data of one pending fn-type anon scope (its span
+// and the parameters already bound into it) so the `{` handler can pop it and
+// later re-attach it under the fn body scope. The caller pops the scope from the
+// build stack after holding; the captured record is what survives.
+fn (b &FactBuilder) hold_anon_scope(idx int) AnonScopeHeld {
+	mut held := AnonScopeHeld{}
+	if idx >= 0 && idx < b.facts.scopes.len {
+		s := b.facts.scopes[idx]
+		held = AnonScopeHeld{
+			start_line: s.start_line
+			start_col:  s.start_col
+			end_line:   s.end_line
+			end_col:    s.end_col
+			bindings:   s.bindings.clone()
+		}
+	}
+	return held
+}
+
+// attach_anon_scope appends a new Scope to the fact list (NOT to the active
+// scope stack) under `parent`, carrying `held`'s span and bindings. Because it
+// is appended last, it has a higher array index than the fn body scope, so
+// scope_at returns it as the innermost scope on the signature line (its params
+// keep classifying as parameter+declaration) while its span ends at the closing
+// `{` and it never leaks into the body or later lines.
+fn (mut b FactBuilder) attach_anon_scope(parent int, held AnonScopeHeld) int {
+	idx := b.facts.scopes.len
+	b.facts.scopes << Scope{
+		parent:     parent
+		start_line: held.start_line
+		start_col:  held.start_col
+		end_line:   held.end_line
+		end_col:    held.end_col
+		bindings:   held.bindings
+	}
+	return idx
 }
 
 // should_start_fn_sig reports whether the `fn` keyword at index `i` begins a real
@@ -1829,13 +1891,39 @@ fn (mut b FactBuilder) on_punct(i int, tok LexToken, text string) {
 			// signature ends here (this `{` is the enclosing fn's body) and the
 			// enclosing signature branch below proceeds normally.
 			mut anon_body := false
+			// Captured data of pending fn-type anon scopes (see re-parent below).
+			mut anon_reparent := []AnonScopeHeld{}
 			if b.in_anon_sig {
 				if !b.in_fn_sig {
+					// anonymous fn literal body: reuse the anon scope as the body
+					// scope (already on the stack); do not pop it here.
 					anon_body = true
+				} else {
+					// A fn-typed parameter's anon scope (`cb fn (a int) string`)
+					// was pushed when the `fn` was seen and its params bound as
+					// they were collected, but it is a TYPE scope, not a body.
+					// This `{` is the enclosing real fn's body. Each pending type
+					// scope must end here (at this `{`) and must NOT be an ancestor
+					// of the fn body scope or of any later function's scope, or its
+					// params would leak past the signature into the body and into
+					// later fns. Save their spans/bindings, then pop them; after the
+					// fn body scope is pushed below they are re-attached as its
+					// children (see the re-parent block) so the params still
+					// classify as parameter+declaration on the signature line.
+					for n := b.anon_sig_scopes.len - 1; n >= 0; n-- {
+						mut held := b.hold_anon_scope(b.anon_sig_scopes[n])
+						// The type scope ends at this very `{` so it never covers the fn
+						// body or any later line.
+						held.end_line = tok.line
+						held.end_col = tok.start
+						anon_reparent << held
+						b.pop_scope(tok.line, tok.start)
+					}
 				}
 				b.in_anon_sig = false
 				b.anon_sig_paren_seen = false
 				b.anon_scope = -1
+				b.anon_sig_scopes.clear()
 			}
 			// fn body opens
 			if b.in_fn_sig {
@@ -1902,6 +1990,23 @@ fn (mut b FactBuilder) on_punct(i int, tok LexToken, text string) {
 						b.add_control_flow_bindings(i, scope_idx, -1)
 						b.add_implicit_closure_bindings(i, scope_idx)
 					}
+				}
+			}
+			// Re-attach the popped fn-type anon scopes as children of the fn body
+			// scope (the capture lives at the top of this `{` branch). attach_
+			// anon_scope appends each to the fact list after the body scope, so it
+			// has a higher array index: scope_at returns it as the innermost scope
+			// on the signature line (its params still classify as parameter+
+			// declaration), while its span ends at this `{` and it is not on the
+			// active scope stack, so it never becomes an ancestor that leaks its
+			// params into the body or into later functions.
+			if anon_reparent.len > 0 && b.fn_body_scope >= 0 {
+				mut parent := b.fn_body_scope
+				// anon_reparent holds the scopes in pop (inner-first) order; rebuild
+				// outer-first so nesting follows the original structure, leaving the
+				// innermost deepest (highest index).
+				for n := anon_reparent.len - 1; n >= 0; n-- {
+					parent = b.attach_anon_scope(parent, anon_reparent[n])
 				}
 			}
 			b.brace_depth++
