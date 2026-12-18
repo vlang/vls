@@ -41,10 +41,10 @@ const definition_cache_max_entries = 512
 
 struct IndexedCompletionResult {
 	conditional_labels []GuardedCompletion
-	imports_pending bool
-	items           []Detail
-	use_compiler    bool
-	embedded_types  []string
+	imports_pending    bool
+	items              []Detail
+	use_compiler       bool
+	embedded_types     []string
 	// field_types holds each field's type as member lookup needs it, without
 	// `&`, `?` or `!`; field_declared_types keeps it as the source writes it.
 	field_types          map[string]string
@@ -60,8 +60,8 @@ struct IndexedMethodSymbolResult {
 
 struct IndexedModuleCompletionResult {
 	conditional_labels []GuardedCompletion
-	items        []Detail
-	use_compiler bool
+	items              []Detail
+	use_compiler       bool
 }
 
 // Keep only declaration data in the index. Expand optional LSP fields on demand.
@@ -87,7 +87,7 @@ fn (item IndexedCompletion) to_detail() Detail {
 }
 
 struct ParsedModuleCompletionIndex {
-	conditional_labels []GuardedCompletion
+	conditional_labels     []GuardedCompletion
 	items                  []IndexedCompletion
 	has_conditional        bool
 	has_conditional_public bool
@@ -1559,8 +1559,8 @@ fn (mut app App) signature_for_indexed_location(location Location, name string, 
 // done reports whether the index fully answered the request; resp is only
 // meaningful when done is true.
 struct IndexedPhase {
-	done bool
-	resp Response
+	done       bool
+	resp       Response
 	completion ?PendingCompletion
 }
 
@@ -1776,7 +1776,6 @@ fn (mut app App) operation_at_pos_native(method Method, request Request) Respons
 		}
 	}
 
-
 	// Resolve declarations from VLS's authoritative source index before reaching
 	// for a compiler `-line-info` query. Free functions and top-level declarations
 	// do not require receiver type inference, so this path is both deterministic
@@ -1975,10 +1974,10 @@ fn (plan &PendingCompletion) response(id int, extra []Detail) Response {
 	matches := if plan.query == '' { items } else { completion_matches(items, plan.query) }
 	budgeted, truncated := apply_completion_budget(matches)
 	return Response{
-		id: id
+		id:     id
 		result: CompletionList{
 			is_incomplete: truncated || plan.imports_pending
-			items: completion_items_with_resolve_data(plan.uri, plan.position, budgeted)
+			items:         completion_items_with_resolve_data(plan.uri, plan.position, budgeted)
 		}
 	}
 }
@@ -2105,8 +2104,8 @@ fn (mut app App) indexed_completions(uri string, position Position, queries ...s
 						module_result := app.get_imported_module_member_completions(module_path, os.dir(uri_to_path(uri)))
 						return IndexedCompletionResult{
 							conditional_labels: module_result.conditional_labels
-							items:        module_result.items
-							use_compiler: module_result.use_compiler
+							items:              module_result.items
+							use_compiler:       module_result.use_compiler
 						}
 					}
 				}
@@ -2209,10 +2208,10 @@ fn (mut app App) indexed_completions(uri string, position Position, queries ...s
 		}
 	}
 	return IndexedCompletionResult{
-		items:           details
+		items:              details
 		conditional_labels: module_result.conditional_labels
-		use_compiler:    module_result.use_compiler
-		imports_pending: imports_pending
+		use_compiler:       module_result.use_compiler
+		imports_pending:    imports_pending
 	}
 }
 
@@ -5013,9 +5012,9 @@ fn (mut app App) get_imported_module_member_completions(module_path string, work
 		}
 	}
 	return IndexedModuleCompletionResult{
-		items:        items
+		items:              items
 		conditional_labels: conditional_labels
-		use_compiler: conditional_labels.len > 0 || items.len == 0
+		use_compiler:       conditional_labels.len > 0 || items.len == 0
 	}
 }
 
@@ -5291,9 +5290,9 @@ fn parse_module_member_completions_from_lines(lines []string, conditional_lines 
 				name := first_word(trimmed)
 				if is_valid_v_identifier_name(name) {
 					items << IndexedCompletion{
-						kind:      6 // CompletionItemKind.Variable
-						label:     name
-						detail:    '__global'
+						kind:   6 // CompletionItemKind.Variable
+						label:  name
+						detail: '__global'
 					}
 				}
 			}
@@ -5427,7 +5426,7 @@ fn parse_module_member_completions_from_lines(lines []string, conditional_lines 
 		}
 	}
 	return ParsedModuleCompletionIndex{
-		conditional_labels: conditional_labels
+		conditional_labels:     conditional_labels
 		items:                  items
 		has_conditional:        has_conditional
 		has_conditional_public: has_conditional_public
@@ -5965,7 +5964,7 @@ fn (mut app App) handle_workspace_symbol(request Request) Response {
 		if cached.generation == app.index_generation {
 			if matches := cached.refine(query) {
 				app.end_progress(token, '')
-				return Response{id: request.id, result: matches}
+				return Response{ id: request.id, result: matches }
 			}
 		}
 	}
@@ -5984,24 +5983,37 @@ fn (mut app App) handle_workspace_symbol(request Request) Response {
 // line_start_offsets returns the byte offset at which each line begins,
 // treating \n, \r\n, and \r as line terminators (LSP §3 treats all three as
 // valid). The returned slice always has at least one entry (offset 0).
+// line_start_offsets lists the byte offset where each line starts. Searching
+// for the terminators with memchr beats a per-byte loop, and each search is
+// advanced incrementally: re-searching an absent byte from every line start
+// would rescan the whole tail per line and turn LF-only files quadratic.
 fn line_start_offsets(content string) []int {
 	mut offsets := [0]
 	mut i := 0
+	mut nl := content.index_after_('\n', 0)
+	mut cr := content.index_after_('\r', 0)
 	for i < content.len {
-		c := content[i]
-		if c == `\n` {
-			offsets << i + 1
-			i++
-		} else if c == `\r` {
-			if i + 1 < content.len && content[i + 1] == `\n` {
-				offsets << i + 2
-				i += 2
-			} else {
-				offsets << i + 1
-				i++
-			}
+		if nl >= 0 && nl < i {
+			nl = content.index_after_('\n', i)
+		}
+		if cr >= 0 && cr < i {
+			cr = content.index_after_('\r', i)
+		}
+		mut next := -1
+		if nl >= 0 && (cr < 0 || nl < cr) {
+			next = nl
+		} else if cr >= 0 {
+			next = cr
+		}
+		if next < 0 {
+			break
+		}
+		if content[next] == `\r` && next + 1 < content.len && content[next + 1] == `\n` {
+			offsets << next + 2
+			i = next + 2
 		} else {
-			i++
+			offsets << next + 1
+			i = next + 1
 		}
 	}
 	return offsets
@@ -7314,7 +7326,9 @@ fn (mut app App) find_indexed_source_definition(dir string, symbol string, activ
 	for open_uri, _ in app.open_files {
 		path := uri_to_path(open_uri)
 		if os.file_name(path) !in active_file_names
-			|| !same_index_dir(os.dir(path), lexical_index_path(dir), normalized_dir) { continue }
+			|| !same_index_dir(os.dir(path), lexical_index_path(dir), normalized_dir) {
+			continue
+		}
 		entry := app.symbol_index[open_uri] or { continue }
 		if entry.module_name != expected_module { continue }
 		for sym in entry.symbols() {
@@ -7459,7 +7473,7 @@ fn (mut app App) cached_definition_symbols(key string, dir string, expected_modu
 	}
 	app.evict_definition_cache()
 	app.definition_cache[key] = DefinitionCache{
-		open_uris: app.open_files.keys()
+		open_uris:  app.open_files.keys()
 		generation: generation
 		by_symbol:  by_symbol
 	}
@@ -7491,10 +7505,10 @@ fn (app &App) local_navigation_target(uri string, lines []string, position Posit
 		return none
 	}
 	return Location{
-		uri: uri
+		uri:   uri
 		range: LSPRange{
 			start: Position{binding.line, start_col}
-			end: Position{binding.line, end_col}
+			end:   Position{binding.line, end_col}
 		}
 	}
 }
@@ -10181,8 +10195,8 @@ fn (mut app App) collect_module_completions(current_file_uri string, working_dir
 	}
 	result := IndexedModuleCompletionResult{
 		conditional_labels: conditional_labels
-		items:        items
-		use_compiler: has_conditional
+		items:              items
+		use_compiler:       has_conditional
 	}
 	app.evict_module_completions_cache()
 	app.module_completions_cache[cache_key] = ModuleCompletionsCache{
