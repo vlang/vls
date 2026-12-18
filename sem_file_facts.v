@@ -1179,6 +1179,12 @@ fn (mut b FactBuilder) on_identifier(i int, tok LexToken, text string) {
 		return
 	}
 
+	// 5.5) array-literal `init:` field: synthesize the implicit loop binding the
+	// compiler injects into the initializer expression. `index` is bound to the
+	// current element index, so uses inside `[]T{init: ...}` resolve to a
+	// synthetic local (never occurrences, never declarations).
+	b.maybe_add_array_init_bindings(i, tok)
+
 	// 6) local declaration: `mut name :=` / `name :=` inside a scope (not file scope decls handled above)
 	if b.cur_scope() != 0 {
 		b.maybe_local_decl(i, tok, text)
@@ -2245,6 +2251,47 @@ fn (mut b FactBuilder) add_implicit_call_bindings(open_idx int) {
 			synthetic: true
 		})
 	}
+}
+
+// maybe_add_array_init_bindings synthesizes the implicit loop binding that an
+// array-literal `init:` field (`[]i32{len: n, init: index + 1}`) gives its
+// initializer expression. The compiler binds `index` to the current element
+// index while filling the array; so do we. It is a scope/classification-only
+// synthetic local, exactly like the closure `it`/`err` synthetics, and never
+// surfaces as an occurrence or declaration. The identifier `init` is recognized
+// as the field key only when it is followed by a `:` whose next token is not `=`
+// (excluding `init :=` local declarations) after a `{` or `,` (a field-key
+// position, not an `init()` call).
+fn (mut b FactBuilder) maybe_add_array_init_bindings(i int, tok LexToken) {
+	if b.token_text(tok) != 'init' {
+		return
+	}
+	colon := b.next_non_comment_idx(i)
+	if colon < 0 || colon >= b.tokens.len || b.tokens[colon].kind != .punct
+		|| b.token_text(b.tokens[colon]) != ':' {
+		return
+	}
+	// `init :=` is a local declaration (or the value `=`) — not an array field.
+	after := b.next_non_comment_idx(colon)
+	if after >= 0 && after < b.tokens.len && b.tokens[after].kind == .punct
+		&& b.token_text(b.tokens[after]) == '=' {
+		return
+	}
+	// Field-key position: previous token opened the literal or a field list.
+	prev := b.prev_non_comment_idx(i)
+	if prev < 0 || prev >= b.tokens.len || b.tokens[prev].kind != .punct
+		|| b.token_text(b.tokens[prev]) !in ['{', ','] {
+		return
+	}
+	scope_idx := b.cur_scope()
+	b.add_binding(scope_idx, Binding{
+		name:      'index'
+		kind:      .local
+		mutable:   false
+		decl_line: tok.line
+		decl_col:  tok.start
+		synthetic: true
+	})
 }
 
 // add_implicit_closure_bindings synthesizes bindings into the block scope opened

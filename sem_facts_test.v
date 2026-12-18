@@ -215,6 +215,46 @@ fn test_build_file_facts_synthesizes_implicit_bindings() {
 	assert else_err.synthetic, 'guard else err is a synthetic local'
 }
 
+// An array-literal `init:` field ([]T{len: n, init: ...}) gives its
+// initializer expression the implicit loop binding `index`, which the
+// source never declares. It must be a scope-only synthetic local, exactly
+// like the closure `it`/`err` synthetics. Uses of `index` inside the init
+// expression resolve to it and carry the `synthetic` token modifier. `it` is
+// intentionally not bound (that name is left to the closure heuristics alone),
+// and an `init :=` local declaration and `fn init()` must not synthesize.
+fn test_build_file_facts_synthesizes_array_init_index_bindings() {
+	content := 'module m\n\nfn make() []i32 {\n\tarr := []i32{len: 10, init: index + 1}\n\treturn arr\n}\n'
+	lines, tokens := facts_tokens(content)
+	facts := build_file_facts(lines, tokens)
+	// The use of `index` inside the init expression (line 3) resolves to the
+	// synthetic local bound at the `init` field.
+	b := facts.binding_at('index', 3, 30) or {
+		assert false, 'array init binding index missing'
+		return
+	}
+	assert b.kind == .local && b.synthetic, 'index is a synthetic local'
+	assert !b.mutable, 'index is read-only'
+	// `it` is not synthesized for an array `init:` field.
+	assert facts.binding_at('it', 3, 30) or { Binding{} }.name != 'it', 'init does not bind it'
+	// The classifier marks index as a synthetic variable.
+	st := tokenize_v_source(content)
+	init_index := st.filter(it.line == 3 && lines[3][it.start..it.start + it.length] == 'index')
+	assert init_index.len == 1, 'index token classified'
+	assert init_index[0].type_idx == sem_tok_variable, 'index is a variable'
+	assert init_index[0].mod_bits & sem_mod_synthetic != 0, 'index carries synthetic'
+}
+
+// `init` as a local declaration (`init :=`) or as the module init function name
+// (`fn init()`) must NOT synthesize an array-init `index` binding.
+fn test_build_file_facts_array_init_binding_rejects_false_positives() {
+	content := 'module m\n\nfn init() {\n\tinit := 5\n\t_ := init\n}\n'
+	lines, tokens := facts_tokens(content)
+	facts := build_file_facts(lines, tokens)
+	for scope in facts.scopes {
+		assert 'index' !in scope.bindings, 'no synthetic index from init:= or fn init()'
+	}
+}
+
 fn test_build_file_facts_enum_members() {
 	content := 'enum Color {\n\tred\n\tgreen\n\tblue\n}\n'
 	lines, tokens := facts_tokens(content)
