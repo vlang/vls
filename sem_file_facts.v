@@ -999,7 +999,7 @@ fn (mut b FactBuilder) handle_import(i int) {
 			} else {
 				''
 			}
-			names, renamed, _ := b.import_names_from(k, b.tokens[k].line)
+			names, renamed, _ := b.import_names_from(k)
 			if mod_alias != '' && mod_path != '' {
 				b.facts.imports[mod_alias] = ImportFact{
 					module_path: mod_path
@@ -1042,14 +1042,16 @@ fn (mut b FactBuilder) handle_import(i int) {
 }
 
 // import_names_from parses a targeted-import body `{ name, export as local }`
-// whose `{` is the token at index `start` (on `line`), and returns the bare
-// (local) names, the map of renamed bare name -> module export label, and the
-// index just past the closing `}`. A `B as C` rename yields a bare name `C`
-// (what the source uses) plus `renamed['C'] = 'B'`, so the resolver can type it
-// from the module's exported `B`. V only allows targeted imports to name real
-// exports, so the resolver confirms a bare name against the module's public
-// completions before using it.
-fn (b &FactBuilder) import_names_from(start int, line int) ([]string, map[string]string, int) {
+// whose `{` is the token at index `start`, and returns the bare (local) names,
+// the map of renamed bare name -> module export label, and the index just past
+// the closing `}`. A `B as C` rename yields a bare name `C` (what the source
+// uses) plus `renamed['C'] = 'B'`, so the resolver can type it from the
+// module's exported `B`. V only allows targeted imports to name real exports,
+// so the resolver confirms a bare name against the module's public completions
+// before using it. The body may span several lines (`import os {\n x\n y\n }`),
+// so iteration is bounded by the closing `}` (returned on) or end of tokens,
+// never by a single line.
+fn (b &FactBuilder) import_names_from(start int) ([]string, map[string]string, int) {
 	mut names := []string{}
 	mut renamed := map[string]string{}
 	mut nk := start + 1
@@ -1057,7 +1059,7 @@ fn (b &FactBuilder) import_names_from(start int, line int) ([]string, map[string
 	mut local := ''
 	mut renamed_item := false
 	mut await_local := false
-	for nk < b.tokens.len && b.tokens[nk].line == line {
+	for nk < b.tokens.len {
 		nt := b.tokens[nk]
 		ntxt := b.token_text(nt)
 		if nt.kind == .comment {
@@ -1296,7 +1298,7 @@ fn (mut b FactBuilder) handle_import_group_identifier(i int, tok LexToken, _text
 		mod_alias := if alias != '' { alias } else { parts[parts.len - 1] }
 		if j < b.tokens.len && b.tokens[j].line == line
 			&& b.tokens[j].kind == .punct && b.token_text(b.tokens[j]) == '{' {
-			names, renamed, after := b.import_names_from(j, line)
+			names, renamed, after := b.import_names_from(j)
 			b.facts.imports[mod_alias] = ImportFact{
 				module_path: mod_path
 				names:       names

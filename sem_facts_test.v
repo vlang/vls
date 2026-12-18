@@ -787,3 +787,47 @@ fn test_anon_params_do_not_pollute_enclosing_fn() {
 	}
 	assert p_use.kind == .parameter && p_use.decl_line == 0, 'body p resolves to outer param, not anon'
 }
+
+// A targeted import whose body spans several lines
+// (`import foo {\n  a\n  b\n}`) must bind every name in it. Before the fix the
+// parser stopped iterating at the first newline inside the body, so a and b
+// were dropped even though the module_path was recorded.
+fn test_build_file_facts_multiline_targeted_import() {
+	content := 'module mymod\nimport foo {\n\ta\n\tb\n}\n'
+	facts := sem_facts_for(content)
+	assert 'foo' in facts.imports
+	fact := facts.imports['foo']
+	assert fact.module_path == 'foo'
+	assert 'a' in fact.names
+	assert 'b' in fact.names
+	assert fact.names.len == 2, 'multi-line targeted import binds both names'
+	assert fact.renamed.len == 0
+}
+
+fn test_build_file_facts_multiline_targeted_import_with_rename() {
+	content := 'module mymod\nimport foo {\n\tA as X\n\tB as Y\n\tC\n}\n'
+	facts := sem_facts_for(content)
+	assert 'foo' in facts.imports
+	fact := facts.imports['foo']
+	assert 'X' in fact.names
+	assert 'Y' in fact.names
+	assert 'C' in fact.names
+	assert fact.names.len == 3, 'multi-line targeted import binds names and renames'
+	assert fact.renamed['X'] == 'A', 'renamed X maps to module export A'
+	assert fact.renamed['Y'] == 'B', 'renamed Y maps to module export B'
+	assert 'C' !in fact.renamed, 'a non-renamed name is not in the renamed map'
+}
+
+// The same multi-line targeted body form must work inside an import group
+// `import (\n foo {\n  a\n  b\n }\n)` too.
+fn test_build_file_facts_multiline_targeted_import_in_group() {
+	content := 'module mymod\nimport (\n\tfoo {\n\t\ta\n\t\tb\n\t}\n\tbar\n)\n'
+	facts := sem_facts_for(content)
+	assert 'foo' in facts.imports
+	foo := facts.imports['foo']
+	assert 'a' in foo.names
+	assert 'b' in foo.names
+	assert foo.names.len == 2, 'multi-line group targeted import binds both names'
+	assert 'bar' in facts.imports, 'plain group import still indexed'
+	assert facts.imports['bar'].module_path == 'bar'
+}
