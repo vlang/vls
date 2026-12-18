@@ -239,7 +239,7 @@ fn source_declaration_at_line(content string, lines []string, start_line int) st
 		}
 	}
 	starts := line_start_offsets(content)
-	source_mask := v_source_code_mask(content)
+	masked_source := v_source_code_mask(content)
 	end_line := if start_line + 16 < lines.len { start_line + 16 } else { lines.len }
 	start_byte := starts[start_line]
 	end_byte := if end_line < starts.len { starts[end_line] } else { content.len }
@@ -248,7 +248,7 @@ fn source_declaration_at_line(content string, lines []string, start_line int) st
 	// ends with the line that closes its parameters.
 	mut depth := 0
 	for pos in start_byte .. end_byte {
-		c := source_mask[pos]
+		c := masked_source[pos]
 		if c == `{` && depth == 0 {
 			header_end = pos
 			break
