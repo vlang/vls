@@ -199,6 +199,39 @@ fn test_method_named_after_builtin_is_method() {
 	assert decl[0].type_idx == sem_tok_method, 'error resolved stays method, got ${decl[0].type_idx}'
 }
 
+// A return value type inside a function type (`fn (params) Ret`, used as a field
+// type, an fn-call/assign value, or a type alias RHS) reads to the declaration
+// heuristic as `fn (...)` then an identifier, exactly like a method declaration
+// header `fn (receiver Type) name`. Requiring the identifier to be followed by
+// its own `(` keeps a method's NAME a method while a function type's RETURN TYPE
+// stays a `type` (for the conventionally uppercase name) instead of being
+// misclassified as a method; a lowercase-named return type falls back to a
+// plain `variable`, never a method.
+fn test_ret_type_in_function_type_is_type_not_method() {
+	content := 'struct S { cb fn (a int) CustomT }\n' +
+		'type Alias = fn (int) CustomT\n' +
+		'typedef := fn (a int) CustomT\n' +
+		'type LowerAlias = fn (int) customt\n'
+	lines := content.split_into_lines()
+	// Classify-only: the uppercase return type is a `type` wherever it appears.
+	plain := tokenize_v_source(content)
+	for line in [0, 1, 2] {
+		occurrences := sem_em_find(plain, lines, line, 'CustomT')
+		assert occurrences.len == 1, 'one CustomT ret-type on line ${line}, got ${occurrences.len}: ${plain}'
+		assert occurrences[0].type_idx == sem_tok_type, 'CustomT ret-type is a type on line ${line}, got ${occurrences[0].type_idx}: ${plain}'
+	}
+	// A lowercase-named return type is never a method (it falls back to variable).
+	lower := sem_em_find(plain, lines, 3, 'customt')
+	assert lower.len == 1, 'one customt ret-type on line 3, got ${lower.len}: ${plain}'
+	assert lower[0].type_idx != sem_tok_method, 'customt ret-type is not a method, got ${lower[0].type_idx}'
+	// A real method declaration still classifies as a method after the change.
+	mtokens := tokenize_v_source('fn (s S) m() {}\nstruct S {}\n')
+	mline := 'fn (s S) m() {}'
+	meth := mtokens.filter(it.line == 0 && mline[it.start..it.start + it.length] == 'm')
+	assert meth.len == 1, 'method m token, got ${meth.len}: ${mtokens}'
+	assert meth[0].type_idx == sem_tok_method, 'real method m stays method, got ${meth[0].type_idx}'
+}
+
 // A struct/union/interface field whose name shadows a V keyword or builtin is
 // still a `field`, both at its declaration and when accessed through a dot. A
 // keyword-named field (`struct S { type int }`) lexes as a keyword, so it must

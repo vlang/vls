@@ -758,7 +758,20 @@ fn is_method_declaration_identifier(line string, start int) bool {
 	for name_start < line.len && (line[name_start] == ` ` || line[name_start] == `\t`) {
 		name_start++
 	}
-	return start == name_start
+	if start != name_start {
+		return false
+	}
+	// A method declaration's name is always followed by its own `(...)` parameter
+	// list. A function type `fn (params) ReturnType` also reads as `fn (...)` then
+	// an identifier — but that identifier is the RETURN type, never followed by a
+	// `(`. Requiring the opening paren distinguishes a real method declaration
+	// from a function type's return type, so e.g. `cb fn (a int) customt` keeps
+	// `customt` as a type instead of misclassifying it as a method.
+	mut name_end := name_start
+	for name_end < line.len && is_ident_char(line[name_end]) {
+		name_end++
+	}
+	return call_paren_follows(line, name_end)
 }
 
 fn identifier_before_dot(line string, dot int) string {
