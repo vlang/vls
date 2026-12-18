@@ -762,11 +762,10 @@ fn ssr_is_bare_name(text string) bool {
 	return true
 }
 
-// ssr_selection_start is the byte offset the selection starts at.
+// ssr_selection_start is the byte offset the selection starts at. A start
+// past the last line clamps to the document end, like ssr_selection_end: a
+// point there selects nothing, and clamping it to 0 would select everything.
 fn ssr_selection_start(content string, starts []int, selection LSPRange) int {
-	if selection.start.line < 0 || selection.start.line >= starts.len {
-		return 0
-	}
 	return ssr_position_to_byte(content, starts, selection.start)
 }
 
