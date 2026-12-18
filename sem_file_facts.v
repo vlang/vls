@@ -970,6 +970,7 @@ fn (mut b FactBuilder) handle_import(i int) {
 	mut parts := []string{}
 	mut alias := ''
 	mut saw_as := false
+	mut prev_was_dot := false
 	mut k := j
 	mut last_line := b.tokens[i].line
 	for k < b.tokens.len {
@@ -979,8 +980,14 @@ fn (mut b FactBuilder) handle_import(i int) {
 			continue
 		}
 		txt := b.token_text(t)
-		if t.line > last_line && t.kind == .keyword && txt in ['import', 'fn', 'struct', 'enum',
-			'interface', 'const', 'pub', 'type', '__global', 'module', 'union'] {
+		// A single import statement ends at a line/statement boundary: an
+		// identifier on a later line than the last path token starts a new
+		// top-level statement (`import a.b\nfoo(x)`) and must NOT be folded into
+		// the path as another dotted segment. Only an identifier that continues
+		// the same module path right after a trailing `.` (the one way V lets a
+		// path legitimately span a newline) is kept. A `{` on a later line is a
+		// targeted-import body continuation, not a fold, so it is not a boundary.
+		if t.line > last_line && t.kind == .identifier && !prev_was_dot {
 			break
 		}
 		if t.kind == .punct && txt == '{' {
@@ -1003,11 +1010,13 @@ fn (mut b FactBuilder) handle_import(i int) {
 			return
 		}
 		if t.kind == .punct && txt == '.' {
+			prev_was_dot = true
 			k++
 			continue
 		}
 		if t.kind == .keyword && txt == 'as' {
 			saw_as = true
+			prev_was_dot = false
 			k++
 			continue
 		}
@@ -1018,6 +1027,7 @@ fn (mut b FactBuilder) handle_import(i int) {
 			} else {
 				parts << txt
 			}
+			prev_was_dot = false
 			last_line = t.line
 			k++
 			continue

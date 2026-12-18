@@ -23,6 +23,46 @@ fn test_build_file_facts_module_and_imports() {
 	assert 'utc' in facts.imports['time'].names
 }
 
+// A single `import a.b` must not fold a following identifier-led top-level line
+// into its module path. Before the fix the single-import terminator only broke on
+// a declaration keyword, so `import a.b\nfoo(x)` recorded a bogus `a.b.foo` import.
+// A newline is a strong statement boundary for a single import in V; the only line
+// it may legitimately span is one that continues the dotted path right around a `.`.
+fn test_build_file_facts_single_import_does_not_fold_next_line() {
+	// Plain top-level call on the next line stays out of the import path.
+	facts := sem_facts_for('import a.b\nfoo(x)\n')
+	assert 'a.b' in facts.imports.values().map(it.module_path), 'import a.b recorded'
+	assert 'b' in facts.imports, 'import alias is the last path segment'
+	assert facts.imports['b'].module_path == 'a.b', 'module path is exactly a.b, not a.b.foo'
+	// The following identifier-led declaration must not become part of any import.
+	for _, fact in facts.imports {
+		assert 'foo' !in fact.module_path.split('.'), 'next-line identifier must not fold into the path'
+	}
+
+	// Keyword-led top-level lines were already a boundary.
+	facts2 := sem_facts_for('import x.y\nstruct S {}\n')
+	assert 'y' in facts2.imports && facts2.imports['y'].module_path == 'x.y', 'x.y import intact before struct'
+
+	// A genuine dotted-path continuation across a newline still works.
+	facts3 := sem_facts_for('import foo\n.bar\n')
+	assert 'bar' in facts3.imports && facts3.imports['bar'].module_path == 'foo.bar', 'trailing-dot continuation keeps foo.bar, got ${facts3.imports['bar'].module_path}'
+	facts4 := sem_facts_for('import foo.\nbar\n')
+	assert 'bar' in facts4.imports && facts4.imports['bar'].module_path == 'foo.bar', 'dot-then-newline continuation keeps foo.bar, got ${facts4.imports['bar'].module_path}'
+
+	// Normal single-line imports (plain, dotted-as, targeted) are unaffected.
+	facts5 := sem_facts_for('import os\nimport net.http as nh\nimport time { now, utc }\n')
+	assert facts5.imports['os'].module_path == 'os'
+	assert facts5.imports['nh'].module_path == 'net.http'
+	assert facts5.imports['time'].module_path == 'time'
+	assert 'now' in facts5.imports['time'].names && 'utc' in facts5.imports['time'].names
+
+	// A targeted-import body opening on the next line is a continuation, not a
+	// fold terminator: `import m\n{ x }` still binds x to m.
+	facts6 := sem_facts_for('import m\n{ x, y }\n')
+	assert 'm' in facts6.imports && facts6.imports['m'].module_path == 'm'
+	assert 'x' in facts6.imports['m'].names && 'y' in facts6.imports['m'].names, 'targeted import brace on the next line still binds its names'
+}
+
 fn test_build_file_facts_scopes_and_shadowing() {
 	content := 'fn main() {\n\tx := 1\n\tif true {\n\t\tx := 2\n\t\ty := x\n\t}\n\tz := x\n}\n'
 	lines, tokens := facts_tokens(content)
