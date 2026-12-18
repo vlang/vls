@@ -13061,6 +13061,20 @@ fn other_file_fn() int {
 }
 '
 
+// rename_utf16_non_ascii_main is a program every same-line occurrence of the
+// local `cell` is preceded by a multi-byte character, so under the UTF-16
+// position encoding (the default) each occurrence's LSP character column is
+// smaller than its byte column.
+const rename_utf16_non_ascii_main = "module main
+
+fn main() {
+	cell := ''
+	// non-ASCII precedes the renamed local on the same line below
+	println('🚀■' + cell)
+	println(cell)
+}
+"
+
 // v3_answers_line_info is whether the V3 of the configured V answers the
 // `-line-info` questions: a rename then asks it where each name is declared, as
 // VLS does, and V1 only what V3 does not answer.
@@ -13204,6 +13218,20 @@ fn test_rename_edits_every_occurrence_of_the_symbol_and_nothing_else() {
 		got := rename_edits_at(at)
 		assert got == want, '${at}: ${got}'
 	}
+}
+
+// Under the default UTF-16 position encoding a multi-byte character counts as
+// two units, so on any line where one precedes an occurrence that occurrence's
+// LSP character column is smaller than its byte column. The rename candidate
+// path resolves each occurrence at its byte column (as the anchor path does),
+// not at the raw encoded column, or the FileFacts scope lookup would land on
+// the wrong byte position (F3). This pins the full occurrence set for a line
+// whose occurrences are all preceded by multi-byte characters.
+fn test_rename_resolves_occurrences_that_follow_non_ascii_on_the_same_line() {
+	edits := rename_edits_in({
+		'main.v': rename_utf16_non_ascii_main
+	}, 'main.v:4:2')
+	assert edits == ['main.v:4:2', 'main.v:6:18', 'main.v:7:10'], '${edits}'
 }
 
 fn test_rename_says_why_it_refuses_and_prepare_rename_refuses_first() {

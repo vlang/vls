@@ -370,7 +370,7 @@ fn (mut app App) scoped_candidates_from_facts(symbol string, uri string, content
 		if first >= 0 && (p.line < first || p.line > last) {
 			continue
 		}
-		b := facts.binding_at(symbol, p.line, p.start_char) or { continue }
+		b := facts.binding_at(symbol, p.line, encoded_col_to_byte(lines[p.line], p.start_char, app.position_encoding)) or { continue }
 		if b.decl_line == anchor_binding.decl_line && b.decl_col == anchor_binding.decl_col {
 			out << p
 		}
