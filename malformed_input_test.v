@@ -12,6 +12,8 @@ const malformed_probe_positions = [
 	Position{ line: -1, char: 0 },
 	Position{ line: 0, char: -1 },
 	Position{ line: -3, char: -7 },
+	// A maximum line overflows the `+ 1` of the SSR rule-line guard.
+	Position{ line: max_int, char: 0 },
 	Position{ line: 1000000, char: 0 },
 	Position{ line: 0, char: 1000000 },
 	Position{ line: 1000000, char: 1000000 },
@@ -223,6 +225,235 @@ fn test_malformed_positions_on_unknown_uri_degrade_gracefully() {
 		pos))
 	assert resp.id == 2, 'unknown uri lost the request id'
 	assert resp.result == ResponseResult('null'), 'unknown uri answered hover'
+}
+
+// Code actions take the client's selection range as given. A range with a
+// negative line or column, or an end before its start, must be refused, never
+// panic: the velvet make-mutable action used to panic on exactly that (substr
+// out of bounds) and kill the server. A positive range past EOF is different:
+// the LSP position contract clamps it to the document end, so it may select
+// the whole file and offer an action - but every edit must stay inside the
+// document.
+//
+// Two builders can stop before the range in a bare fixture. build_ssr_action
+// is fed the rule read from the selection's line, and a rule that always
+// parses, so its range conversion runs (an empty rule returns at the parse).
+// build_untested_test_actions stops at the missing coverage directory, so its
+// range filter is probed directly in uncovered_tests_test.v.
+//
+// malformed_probe_code_actions runs every code-action builder on `rng` and
+// returns the actions they offered. A builder may refuse (none), and a range
+// past EOF may still select the clamped document (the LSP position contract),
+// so callers assert on the returned actions instead of assuming they are empty.
+fn malformed_probe_code_actions(mut app App, uri string, source string, rng LSPRange) []CodeAction {
+	app.open_files[uri] = source
+	mut actions := []CodeAction{}
+	if a := app.build_fill_struct_literal_action(uri, source, rng) {
+		actions << a
+	}
+	if a := app.build_extract_variable_action(uri, source, rng) {
+		actions << a
+	}
+	if a := app.build_inline_variable_action(uri, source, rng) {
+		actions << a
+	}
+	if a := app.build_extract_function_action(uri, source, rng) {
+		actions << a
+	}
+	if a := app.build_extract_to_file_action(uri, source, rng) {
+		actions << a
+	}
+	if a := app.build_add_import_action(uri, source, rng) {
+		actions << a
+	}
+	if a := app.build_implement_members_action(uri, source, rng) {
+		actions << a
+	}
+	// The handler reads the rule off the selection's line and hands it to
+	// the builder; the fixed rule guarantees the range conversion runs even
+	// when that line carries none.
+	if a := app.build_ssr_action(uri, source, rng, app.ssr_rule_at_selection(uri, rng)) {
+		actions << a
+	}
+	if a := app.build_ssr_action(uri, source, rng, 'x ==>> y') {
+		actions << a
+	}
+	actions << app.build_untested_test_actions(uri, uri_to_path(uri), rng)
+	actions << app.build_velvet_parity_actions(uri, source, rng, [])
+	actions << app.build_unused_import_actions(uri, source, rng, [], [])
+	return actions
+}
+
+// malformed_range_is_invalid reports a range the LSP position contract cannot
+// clamp: a negative line or column, or an end before the start.
+fn malformed_range_is_invalid(rng LSPRange) bool {
+	if rng.start.line < 0 || rng.start.char < 0 || rng.end.line < 0 || rng.end.char < 0 {
+		return true
+	}
+	return rng.end.line < rng.start.line
+		|| (rng.end.line == rng.start.line && rng.end.char < rng.start.char)
+}
+
+// malformed_assert_edit_within_document checks that one edit addresses a
+// position inside `source`: a clamped client range may select the whole
+// document, but it must never produce an edit past its end.
+fn malformed_assert_edit_within_document(source string, rng LSPRange, title string, edit TextEdit) {
+	lines := source.split_into_lines()
+	edit_range := edit.range
+	assert edit_range.end.line > edit_range.start.line
+		|| (edit_range.end.line == edit_range.start.line && edit_range.end.char >= edit_range.start.char), 'range ${rng} produced a reversed edit in ${title}'
+	for pos in [edit_range.start, edit_range.end] {
+		assert pos.line >= 0 && pos.line <= lines.len, 'range ${rng} produced ${title} at line ${pos.line}, past the document'
+		assert pos.char >= 0, 'range ${rng} produced ${title} at a negative column'
+		if pos.line < lines.len {
+			assert pos.char <= lines[pos.line].len, 'range ${rng} produced ${title} at ${pos.line}:${pos.char}, past the line'
+		} else {
+			// The empty line after a trailing newline holds no characters.
+			assert pos.char == 0, 'range ${rng} produced ${title} at ${pos.line}:${pos.char}, past the document'
+		}
+	}
+}
+
+// malformed_assert_edits_within_document applies the check to every edit a
+// builder returned, in both WorkspaceEdit forms.
+fn malformed_assert_edits_within_document(source string, rng LSPRange, actions []CodeAction) {
+	for action in actions {
+		ws_edit := action.edit or { continue }
+		for _, edits in ws_edit.changes {
+			for edit in edits {
+				malformed_assert_edit_within_document(source, rng, action.title, edit)
+			}
+		}
+		if doc_changes := ws_edit.document_changes {
+			for doc_change in doc_changes {
+				for edit in doc_change.edits {
+					malformed_assert_edit_within_document(source, rng, action.title, edit)
+				}
+			}
+		}
+	}
+}
+
+fn test_malformed_ranges_through_code_actions_degrade_gracefully() {
+	previous := with_unusable_compiler()
+	defer {
+		malformed_restore_compiler(previous)
+	}
+	mut app := malformed_create_app()
+	defer {
+		malformed_cleanup_app(app)
+	}
+	uri := malformed_open_fixture(mut app)
+	content := malformed_fixture_source
+	mut positions := malformed_probe_positions.clone()
+	// The empty line after the trailing newline is a valid LSP position that
+	// split_into_lines does not return as a line.
+	positions << Position{
+		line: content.split_into_lines().len
+		char: 0
+	}
+	// A column far past the end of an existing line.
+	positions << Position{
+		line: 7
+		char: 9999
+	}
+	mut ranges := []LSPRange{}
+	for pos in positions {
+		ranges << LSPRange{
+			start: pos
+			end:   pos
+		}
+	}
+	// Reversed and cross-document ranges are as malformed as a bad point.
+	ranges << LSPRange{
+		start: Position{
+			line: 5
+			char: 3
+		}
+		end:   Position{
+			line: 2
+			char: 0
+		}
+	}
+	for rng in ranges {
+		actions := malformed_probe_code_actions(mut app, uri, content, rng)
+		if malformed_range_is_invalid(rng) {
+			assert actions.len == 0, 'invalid range ${rng} offered ${actions.len} actions'
+		} else {
+			malformed_assert_edits_within_document(content, rng, actions)
+		}
+	}
+	// A past-EOF end is clamped to the document end, so it still selects the
+	// whole fixture: clamping is intended (see ssr_selection_end), and what it
+	// offers must stay inside the document.
+	whole_document := LSPRange{
+		start: Position{}
+		end:   Position{
+			line: 1000000
+			char: 0
+		}
+	}
+	clamped := malformed_probe_code_actions(mut app, uri, content, whole_document)
+	assert clamped.len > 0, 'a range ending past EOF no longer selects the document'
+	malformed_assert_edits_within_document(content, whole_document, clamped)
+	// A start past EOF clamps to the document end as well: the selection is
+	// empty, so no builder may offer an action. (It used to clamp to 0 and
+	// select the whole file.)
+	past_eof_point := LSPRange{
+		start: Position{
+			line: 1000000
+			char: 0
+		}
+		end:   Position{
+			line: 1000000
+			char: 0
+		}
+	}
+	assert malformed_probe_code_actions(mut app, uri, content, past_eof_point).len == 0, 'a point past EOF selected the document'
+	// Words inside a trailing comment and inside commented-out code: the raw
+	// line is longer than the comment-stripped line the actions compare with.
+	// The last range sits on an SSR rule line, so the rule read from the
+	// selection is the one the builder parses.
+	comment_source := 'module main\n\nfn main() {\n\tx := 1 // note about x\n\t// y := 2\n\t// x ==>> y\n\tprintln(x)\n}\n'
+	comment_ranges := [
+		LSPRange{
+			start: Position{
+				line: 3
+				char: 20
+			}
+			end:   Position{
+				line: 3
+				char: 21
+			}
+		},
+		LSPRange{
+			start: Position{
+				line: 4
+				char: 4
+			}
+			end:   Position{
+				line: 4
+				char: 5
+			}
+		},
+		LSPRange{
+			start: Position{
+				line: 5
+				char: 0
+			}
+			end:   Position{
+				line: 5
+				char: 12
+			}
+		},
+	]
+	for rng in comment_ranges {
+		actions := malformed_probe_code_actions(mut app, uri, comment_source, rng)
+		malformed_assert_edits_within_document(comment_source, rng, actions)
+	}
+	// The valid range on the SSR rule line still reaches a builder, so the
+	// probes above are not vacuously empty.
+	assert malformed_probe_code_actions(mut app, uri, comment_source, comment_ranges[2]).len > 0, 'a valid range no longer reaches the builders'
 }
 
 fn test_malformed_params_become_invalid_params_errors() {
