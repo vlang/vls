@@ -1,10 +1,10 @@
 module main
 
-// code_only returns `content` with the text of its strings and its comments
+// source_mask returns `content` with the text of its strings and its comments
 // turned into spaces, lines and positions unchanged, so that a brace in a string
 // or a comment is not taken for one of the code. What a string interpolates
 // with `${}` is code, and stays.
-fn code_only(content string) string {
+fn source_mask(content string) string {
 	mut out := content.bytes()
 	mut i := 0
 	mut quote := u8(0)
@@ -97,7 +97,9 @@ fn code_only(content string) string {
 		}
 		if c == `'` || c == `"` || c == `\`` {
 			quote = c
-			raw = i > 0 && content[i - 1] == `r` && (i < 2 || !is_ident_char(content[i - 2]))
+			// Backtick strings are raw rune literals, like `r'...'`.
+			raw = c == 96
+				|| (i > 0 && content[i - 1] == `r` && (i < 2 || !is_ident_char(content[i - 2])))
 			out[i] = ` `
 		}
 		i++

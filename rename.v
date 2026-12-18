@@ -1189,7 +1189,7 @@ fn (mut app App) struct_literal_field(word Location, symbol string, mut cache ma
 	// The `{` that opens the literal, and the type right before it.
 	starts := line_start_offsets(content)
 	// Braces in strings and comments are not the literal's.
-	code := code_only(content)
+	code := source_mask(content)
 	mut pos := starts[line] + col - 1
 	mut depth := 0
 	for pos >= 0 {

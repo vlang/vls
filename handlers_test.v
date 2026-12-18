@@ -17293,11 +17293,11 @@ fn test_cov_rename_pure_helpers() {
 	}
 	assert refused_lower, 'lowercase name keeps its case'
 	str_content := 'fn f() {\n\ts := "{x}" // }\n}'
-	masked := code_only(str_content)
+	masked := source_mask(str_content)
 	assert masked.len == str_content.len, 'masking keeps positions'
 	assert masked.contains('fn f()'), 'code kept'
 	assert !masked.contains('{x}') && !masked.contains('//'), 'strings and comments masked'
-	assert code_only('fn f() { s := "\${x}" }').contains('x'), 'interpolation is code'
+	assert source_mask('fn f() { s := "\${x}" }').contains('x'), 'interpolation is code'
 	assert in_comptime_branch(['\$if debug {', '\tx := 1', '}'], 1, 6), 'body of \$if is conditional'
 	assert !in_comptime_branch(['fn f() {', '\tx := 1', '}'], 1, 6), 'plain body is not'
 	assert declaration_receiver('fn (mut p Process) kill() {') == 'Process', 'receiver read'
