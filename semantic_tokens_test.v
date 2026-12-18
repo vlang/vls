@@ -26,6 +26,46 @@ fn test_braced_interpolation_is_code() {
 	assert tokens.any(it.start == name_col && it.type_idx != sem_tok_string), tokens.str()
 }
 
+// A single-quoted string inside a multi-line interpolation body must lex as a
+// string even when it appears right after a `(` and contains a `}`. Before the
+// fix interp_brace_end unconditionally skipped `'x` as a lifetime (because the
+// previous byte was `(`), so it never saw the closing quote and mistook the `}`
+// inside the string for the body's closing brace, putting the interpolation's
+// real `}` (and everything after it) at the wrong byte.
+fn test_interp_body_single_quote_brace_is_string_content() {
+	// `s := "a\n${foo +\nf('x}')} b"` — the `'x}'` string sits in the body of
+	// the interpolation that opened on line 1, on a line after it.
+	content := 's := "a\n\${foo +\nf(\'x}\')} b"\n'
+	lines := content.split_into_lines()
+	tokens, _ := lex_v_source(content)
+	t2 := tokens.filter(it.line == 2)
+	// Line 2 is `f('x}')} b"`: byte 2 open quote, 4 the `}` inside the string,
+	// 5 close quote, 6 `)`, 7 the interpolation body's real `}`.
+	// The inner `'x}'` is one string_text token whose `}` is string content,
+	// not a delimiter, and that body's real `}` closes the interpolation.
+	inner := t2.filter(it.kind == .string_text && it.start == 2)
+	assert inner.len == 1, "inner `'x}'` string_text token present, got ${t2}"
+	inner_txt := lines[2][inner[0].start..inner[0].start + inner[0].len]
+	assert inner_txt == "'x}'", 'inner string keeps its `}`, got "${inner_txt}"'
+	// The interpolation's own closing `}` (byte 7) is the token, not the `}`
+	// on byte 4 inside the string. Line 1's `${` opener has no token; the body
+	// closes on line 2.
+	assert t2.any(it.kind == .interpolation && it.start == 7), 'interp closes at byte 7, got ${t2}'
+	assert !t2.any(it.kind == .interpolation && it.start == 4), '`}` inside the string is not the close, got ${t2}'
+
+	// The same string may carry a space before the `}` (`f('x }')`); the closing
+	// quote still lands, in the body, before the interpolation's own `}`.
+	content2 := 's := "a\n\${foo +\nf(\'x }\')} b"\n'
+	lines2 := content2.split_into_lines()
+	tokens2, _ := lex_v_source(content2)
+	t2b := tokens2.filter(it.line == 2)
+	inner2 := t2b.filter(it.kind == .string_text && it.start == 2)
+	assert inner2.len == 1, "inner `'x }'` string_text token present, got ${t2b}"
+	assert lines2[2][inner2[0].start..inner2[0].start + inner2[0].len] == "'x }'", t2b.str()
+	assert t2b.any(it.kind == .interpolation && it.start == 8), 'interp closes at byte 8, got ${t2b}'
+	assert !t2b.any(it.kind == .interpolation && it.start == 5), '`}` inside the spaced string is not the close, got ${t2b}'
+}
+
 // A range (`a..b`, `a ... b`) always precedes its upper bound with a dot that is
 // itself part of the `..` / `...` operator, never a member-access dot. Such a
 // bound is a value expression, not a property. Regression for range bounds being

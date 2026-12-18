@@ -362,6 +362,68 @@ fn lifetime_at_bounded(text string, i int, prev_nonspace int, to int) (string, i
 	return name, j
 }
 
+// interp_quote_opens_string reports whether the `'` at `col` inside an
+// interpolation body starts a string literal (as opposed to a generic-lifetime
+// annotation like `'a`). It hypothesises that `col` opens a string, scans for
+// its closing `'`, and then, treating everything inside the quoted run as
+// opaque content, checks whether the body's closing `}` still occurs before the
+// end of the line. If a closing `}` follows the quoted run, the `'` was a string
+// opener (`f('x}')`, `f('x }')`). If no closing quote is found, or the body does
+// not close after it (e.g. `read['a](x)} b'` where a quote in the resumed outer
+// literal lies beyond the body's `}`), the `'` is a lifetime and must not be
+// treated as string content. `cur` is the brace depth at `col`.
+fn interp_quote_opens_string(line string, col int, to int, cur int) bool {
+	// (1) Locate the closing quote of the hypothesised string.
+	mut k := col + 1
+	for k < to {
+		c := line[k]
+		if c == `\\` && k + 1 < to {
+			k += 2
+			continue
+		}
+		if c == `'` {
+			break
+		}
+		k++
+	}
+	// No closing quote before the end of the line: it is a lifetime.
+	if k >= to {
+		return false
+	}
+	// (2) After the quoted run, does the rest of the body still close?
+	mut depth := cur
+	mut c2 := k + 1
+	for c2 < to {
+		ch := line[c2]
+		if ch == `\\` && c2 + 1 < to {
+			c2 += 2
+			continue
+		}
+		if ch == `'` || ch == `"` || ch == 96 {
+			q := ch
+			c2++
+			for c2 < to && line[c2] != q {
+				if line[c2] == `\\` {
+					c2++
+				}
+				c2++
+			}
+			c2++
+			continue
+		}
+		if ch == `{` {
+			depth++
+		} else if ch == `}` {
+			if depth == 0 {
+				return true
+			}
+			depth--
+		}
+		c2++
+	}
+	return false
+}
+
 // interp_brace_end returns the column of the `}` that balances the outermost
 // interpolation body on this line, or the sentinel `to + 1` when that `}` is on
 // a later line. Braces nested in the body are counted (starting from the depth
@@ -395,7 +457,15 @@ fn interp_brace_end(line string, start int, to int, mut state LexState) int {
 				for j < to && is_ident_char(line[j]) {
 					j++
 				}
-				if j > col + 1 {
+				// Only treat this `'` as a lifetime when it is not a string
+				// opener. If a closing quote follows within the line (e.g.
+				// `f('x}')` or `f('x }')` inside a body), the `'` starts a
+				// string literal; skip that below so a `}` inside the string
+				// is not mistaken for the body's close. This mirrors the
+				// closing-quote lookahead in lifetime_at_bounded. A true
+				// generic lifetime like `read['a](x)` (no closing quote
+				// between the name and the body's `]`/`)`) is still skipped.
+				if j > col + 1 && !interp_quote_opens_string(line, col, to, cur) {
 					col = j
 					continue
 				}
