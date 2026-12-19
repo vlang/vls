@@ -749,11 +749,54 @@ fn param_name_spans(line string, open int, close int) []ByteSpan {
 	return names
 }
 
+// find_matching_paren returns the column of the `)` that matches the `(` at
+// `open` on the same line, or -1 when none. Parenthesised sub-groups and string
+// literals inside the group are skipped, so a function-typed receiver like
+// `fn (cb fn (n int) int) name(...)` is not cut short at the nested `)`.
+fn find_matching_paren(line string, open int) int {
+	if open < 0 || open >= line.len || line[open] != `(` {
+		return -1
+	}
+	mut depth := 0
+	mut i := open
+	for i < line.len {
+		c := line[i]
+		if c == `\\` && i + 1 < line.len {
+			i += 2
+			continue
+		}
+		if c == `'` || c == `"` || c == 96 {
+			q := c
+			i++
+			for i < line.len && line[i] != q {
+				if line[i] == `\\` {
+					i++
+				}
+				i++
+			}
+			i++
+			continue
+		}
+		if c == `(` {
+			depth++
+		} else if c == `)` {
+			if depth == 1 {
+				return i
+			}
+			depth--
+		}
+		i++
+	}
+	return -1
+}
+
 fn is_method_declaration_identifier(line string, start int) bool {
 	fn_offset := line.index('fn (') or { return false }
 	receiver_open := fn_offset + 3
-	receiver_close_offset := line[receiver_open + 1..].index(')') or { return false }
-	receiver_close := receiver_open + 1 + receiver_close_offset
+	receiver_close := find_matching_paren(line, receiver_open)
+	if receiver_close < 0 {
+		return false
+	}
 	mut name_start := receiver_close + 1
 	for name_start < line.len && (line[name_start] == ` ` || line[name_start] == `\t`) {
 		name_start++

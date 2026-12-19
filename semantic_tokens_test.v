@@ -66,6 +66,37 @@ fn test_interp_body_single_quote_brace_is_string_content() {
 	assert !t2b.any(it.kind == .interpolation && it.start == 5), '`}` inside the spaced string is not the close, got ${t2b}'
 }
 
+// The same single-quoted string inside a multi-line interpolation body must also
+// lex as a string when the body's real closing `}` is on a LATER line. Before
+// the fix interp_quote_opens_string only looked for a closing `}` after the
+// quoted run on the current line, so when that run was followed by more body
+// code (rather than the body's own close), the `'x` was skipped as a lifetime,
+// the `}` inside the string was taken as the body's close, and the later-line
+// closing `}` — plus everything on it — was swallowed as literal string
+// continuation.
+fn test_interp_body_single_quote_brace_is_string_content_later_line_close() {
+	// `s := "a\n${foo +\nf('x}') +\nmore}"` — the interpolation body opens on
+	// line 1 and closes with `}` on line 3; line 2 holds `f('x}') +`.
+	content := 's := "a\n\${foo +\nf(\'x}\') +\nmore}"\n'
+	lines := content.split_into_lines()
+	tokens, _ := lex_v_source(content)
+	t2 := tokens.filter(it.line == 2)
+	// Line 2 is `f('x}') +`: byte 2 open quote, 4 the `}` inside the string, 5
+	// close quote, 6 `)`, 7 `+`. The inner `'x}'` is one string_text token.
+	inner := t2.filter(it.kind == .string_text && it.start == 2)
+	assert inner.len == 1, "inner `'x}'` string_text token present, got ${t2}"
+	assert lines[2][inner[0].start..inner[0].start + inner[0].len] == "'x}'", 'inner string keeps its `}`, got "${lines[2][inner[0].start..inner[0].start + inner[0].len]}"'
+	// The `}` at byte 4 is string content, not the interpolation's close.
+	assert !t2.any(it.kind == .interpolation && it.start == 4), '`}` inside the string is not the close, got ${t2}'
+	// The body's real close `}` is on line 3 `more}` at byte 4.
+	t3 := tokens.filter(it.line == 3)
+	assert t3.any(it.kind == .interpolation && it.start == 4), 'interp closes on line 3 byte 4, got ${t3}'
+	// Line 3 is code (`more` identifier, `}` close) plus the resumed outer
+	// literal's `"` at byte 5 — not the whole line swallowed as a string.
+	t3s := t3.filter(it.kind == .string_text)
+	assert t3s.len == 1 && t3s[0].start == 5 && t3s[0].len == 1, 'line 3 only holds the outer `"`, got ${t3}'
+}
+
 // A range (`a..b`, `a ... b`) always precedes its upper bound with a dot that is
 // itself part of the `..` / `...` operator, never a member-access dot. Such a
 // bound is a value expression, not a property. Regression for range bounds being
@@ -197,6 +228,29 @@ fn test_method_named_after_builtin_is_method() {
 	decl = sem_em_find(resolved, lines, 3, 'error')
 	assert decl.len == 1, 'error resolved token, got ${decl.len}: ${resolved}'
 	assert decl[0].type_idx == sem_tok_method, 'error resolved stays method, got ${decl[0].type_idx}'
+}
+
+// A method whose receiver type itself contains a parenthesised group (a
+// function-typed receiver like `fn (cb fn (n int) int) name(...)`) must still
+// have its NAME classified as a method. is_method_declaration_identifier locates
+// the receiver's closing `)` to find the name; taking the FIRST `)` after `fn (`
+// lands inside the nested receiver type and misses the method name entirely.
+fn test_method_decl_with_function_typed_receiver_is_method() {
+	// `fn (cb fn (n int) int) callBack(n int) int` — receiver type `fn (n int) int`
+	// holds a nested paren group, so the first `)` after `fn (` is inside the
+	// receiver. `callBack` is still a method declaration name.
+	content := 'struct A {}\n' +
+		'fn (cb fn (n int) int) callBack(n int) int {\n\treturn cb(n)\n}\n' +
+		'fn (a A) run() {}\n'
+	lines := content.split_into_lines()
+	tokens := tokenize_v_source(content)
+	cb := sem_em_find(tokens, lines, 1, 'callBack')
+	assert cb.len == 1, 'method name callBack present, got ${cb.len}: ${tokens}'
+	assert cb[0].type_idx == sem_tok_method, 'callBack is a method, got ${cb[0].type_idx}'
+	assert cb[0].mod_bits & sem_mod_declaration != 0, 'callBack carries <declaration>'
+	// A plain receiver method in the same file is unaffected.
+	run := sem_em_find(tokens, lines, 4, 'run')
+	assert run.len == 1 && run[0].type_idx == sem_tok_method, 'plain method run stays a method, got ${run}'
 }
 
 // A return value type inside a function type (`fn (params) Ret`, used as a field

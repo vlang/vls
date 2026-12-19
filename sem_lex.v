@@ -372,6 +372,13 @@ fn lifetime_at_bounded(text string, i int, prev_nonspace int, to int) (string, i
 // not close after it (e.g. `read['a](x)} b'` where a quote in the resumed outer
 // literal lies beyond the body's `}`), the `'` is a lifetime and must not be
 // treated as string content. `cur` is the brace depth at `col`.
+//
+// The verdict must also hold when the body's real closing `}` is on a later
+// line: `f('x}') +\nmore}` opens a string even though no `}` follows the run on
+// the current line. In that case we fall back to scanning the run [col..k]
+// under the lifetime interpretation and reject it only when a real body-closing
+// `}` occurs before `k` (the `read['a](x)} b'` shape). A `}` immediately
+// followed by `'` is string content, not a close.
 fn interp_quote_opens_string(line string, col int, to int, cur int) bool {
 	// (1) Locate the closing quote of the hypothesised string.
 	mut k := col + 1
@@ -390,7 +397,13 @@ fn interp_quote_opens_string(line string, col int, to int, cur int) bool {
 	if k >= to {
 		return false
 	}
-	// (2) After the quoted run, does the rest of the body still close?
+	// (1b) A `'` at `k` followed by an identifier is the opener of another string
+	// or lifetime (`read['a](x, 'foo')`), not the closer of the run at `col`, so
+	// `'a` is a genuine lifetime.
+	if k + 1 < to && is_ident_char(line[k + 1]) {
+		return false
+	}
+	// (2) After the quoted run, does the rest of the body close on this line?
 	mut depth := cur
 	mut c2 := k + 1
 	for c2 < to {
@@ -421,7 +434,46 @@ fn interp_quote_opens_string(line string, col int, to int, cur int) bool {
 		}
 		c2++
 	}
-	return false
+	// (3) The body did not close on this line after the quoted run. The run can
+	// still be a lifetime whose closing quote belongs to the suspended outer
+	// literal (`read['a](x)} b'`), in which case the body's real `}` lies inside
+	// the run as code. Scan the run [col..k] under the lifetime interpretation;
+	// if a real body-closing `}` occurs before `k`, this `'` is a lifetime,
+	// otherwise it opened a string that the body continues past.
+	mut i := col + 1
+	for i < k && is_ident_char(line[i]) {
+		i++
+	}
+	depth = cur
+	for i < k {
+		c := line[i]
+		if c == `\\` && i + 1 < k {
+			i += 2
+			continue
+		}
+		if c == `'` || c == `"` || c == 96 {
+			q := c
+			i++
+			for i < k && line[i] != q {
+				if line[i] == `\\` {
+					i++
+				}
+				i++
+			}
+			i++
+			continue
+		}
+		if c == `{` {
+			depth++
+		} else if c == `}` && !(i + 1 < to && line[i + 1] == `'`) {
+			if depth == 0 {
+				return false
+			}
+			depth--
+		}
+		i++
+	}
+	return true
 }
 
 // interp_brace_end returns the column of the `}` that balances the outermost
