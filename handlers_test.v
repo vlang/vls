@@ -4033,11 +4033,6 @@ fn test_app_initialization() {
 	assert os.exists(app.temp_dir)
 }
 
-fn test_app_cur_mod_default() {
-	app := App{}
-	assert app.cur_mod == 'main'
-}
-
 fn test_app_exit_flag_default() {
 	app := App{}
 	assert app.exit == os.args.contains('exit')

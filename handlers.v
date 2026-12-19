@@ -3363,10 +3363,6 @@ fn normalize_receiver_type(source_type string) string {
 	return result
 }
 
-fn (mut app App) function_return_type(uri string, content string, candidate string) string {
-	return member_receiver_type(app.function_return_type_raw(uri, content, candidate))
-}
-
 fn (mut app App) function_return_type_raw(uri string, content string, candidate string) string {
 	mut fn_index := map[string]string{}
 	parse_fn_signatures_into(content, '', mut fn_index)
@@ -3414,12 +3410,6 @@ fn (mut app App) function_return_type_raw(uri string, content string, candidate 
 		return ''
 	}
 	return qualify_member_type(return_types.keys()[0], candidate)
-}
-
-// module_function_return_type returns the return type of the function `fn_name`
-// declared in another file of the requesting file's module.
-fn (mut app App) module_function_return_type(uri string, content string, fn_name string) string {
-	return member_receiver_type(app.module_function_return_type_raw(uri, content, fn_name))
 }
 
 fn (mut app App) module_function_return_type_raw(uri string, content string, fn_name string) string {
