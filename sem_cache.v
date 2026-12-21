@@ -68,9 +68,13 @@ fn (mut app App) semantic_tokens_for(uri string, content string, mode string) []
 		}
 	}
 	// Text changed (or this is a first request): rebuild everything, then evict if
-	// the cache is over-bounded.
+	// the cache is over-bounded. The local model (lex+facts+classify) is taken
+	// from the background-warmed model when one is already available for this
+	// text (`warm_or_build_local`), so a fresh request right after `didChange`
+	// does not pay S1+S2+S3 synchronously; resolution still runs here against the
+	// current index.
 	app.sem_cache_request_seq++
-	local := build_stage_local(content)
+	local := app.warm_or_build_local(uri, content)
 	resolved := resolve_local(mut app, uri, content, mode, &local)
 	if uri !in app.sem_doc_cache && app.sem_doc_cache.len >= sem_cache_max_entries {
 		app.evict_sem_cache()
@@ -118,7 +122,7 @@ fn (mut app App) facts_for_open(uri string, content string) &FileFacts {
 	if existing := app.sem_doc_cache[uri] {
 		mut entry := existing
 		entry.fingerprint = fingerprint
-		entry.local = build_stage_local(content)
+		entry.local = app.warm_or_build_local(uri, content)
 		entry.resolved = []SemToken{}
 		entry.resolved_generation = 0
 		entry.last_request = app.sem_cache_request_seq
@@ -127,12 +131,29 @@ fn (mut app App) facts_for_open(uri string, content string) &FileFacts {
 	}
 	mut entry := SemDocCache{
 		fingerprint:         fingerprint
-		local:               build_stage_local(content)
+		local:               app.warm_or_build_local(uri, content)
 		resolved_generation: app.index_generation
 		last_request:        app.sem_cache_request_seq
 	}
 	app.sem_doc_cache[uri] = entry
 	return &entry.local.facts
+}
+
+// warm_or_build_local returns the StageLocal document model for `content` of
+// `uri`, taking the background-warmed copy when one is already available for
+// this fingerprint (a non-building read) and building it synchronously only when
+// there is none. This is the seam that gives the document model its per-uri
+// ownership: after `didChange` warms the model in the background, a cold
+// `semantic_tokens_for` / `facts_for_open` consumes it here instead of
+// re-deriving lex+facts+classify on the request path. Apps lacking a scheduler
+// keep today's synchronous cold build, counted by `sem_request_path_builds` for
+// observability and the Item-3 regression proof.
+fn (mut app App) warm_or_build_local(uri string, content string) StageLocal {
+	if local := app.sem_model_take(uri, content) {
+		return local
+	}
+	app.sem_request_path_builds++
+	return build_stage_local(content)
 }
 
 // bindings_visible_at returns the FileFacts bindings visible at byte column
@@ -236,6 +257,9 @@ fn (mut app App) evict_sem_cache() {
 // drop_sem_cache removes one document's cache entry, called on didClose.
 fn (mut app App) drop_sem_cache(uri string) {
 	app.sem_doc_cache.delete(uri)
+	// Drop any background-warmed model for the closed document too, so its warm
+	// copy is not served if the URI is later reopened with different text.
+	app.drop_sem_model(uri)
 	// The resolve context is self-invalidating, but a closed document will not
 	// ask again, so release its copy with the rest of the entry.
 	app.app_resolve_ctx_cache.delete(uri)

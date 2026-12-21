@@ -50,6 +50,7 @@ fn json_response_result(result ResponseResult) string {
 // join waits out the compiler timeout. Every teardown uses this one order.
 fn (mut app App) cancel_session_work() {
 	app.cancel_all_scheduled_diagnostics()
+	app.cancel_all_scheduled_models()
 	app.stop_vdocindex_sync()
 	app.cancel_and_join_line_info_workers()
 }
@@ -206,6 +207,8 @@ mut:
 	semantic_token_sequence             u64
 	sem_doc_cache                       map[string]SemDocCache // per-document stage 1-4 cache (section 8)
 	sem_cache_request_seq               u64                    // LRU recency for the semantic-token cache
+	sem_model_scheduler                 ?&SemModelScheduler    // Item 3 background model warmer (sem_model.v)
+	sem_request_path_builds             u64                    // Item 3 cold builds on the request path (observability/proof)
 	member_facts_cache                  map[string]MemberFactsCacheEntry // per-uri materialized member facts for compact entries (outline.v)
 	app_resolve_ctx_cache               map[string]AppResolveCtxCacheEntry // per-uri memoized resolve context, validated by a dependency signature (sem_resolve.v)
 	presentation_options                PresentationOptions
@@ -722,6 +725,7 @@ fn main() {
 		line_info_cancels:     map[string]&CancelFlag{}
 		index_refresh:         new_index_refresh_scheduler()
 		v3_line_info_enabled:  true
+		sem_model_scheduler:   new_sem_model_scheduler()
 	}
 	// Begin indexing vlib documentation while the client sends initialize:
 	// the first hover then answers from the prepared map, not a full walk.

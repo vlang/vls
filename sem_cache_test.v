@@ -25,6 +25,7 @@ fn sem_cache_app() &App {
 		symbol_index:          map[string]IndexEntry{}
 		sem_cache_request_seq: 0
 		index_generation:      1
+		sem_model_scheduler:   new_sem_model_scheduler()
 	}
 }
 
@@ -240,4 +241,129 @@ fn test_sem_cache_ab_latency() {
 	assert p50_cached < p50_base, 'warm cache p50 = ${p50_cached:.2} ms must beat the uncached baseline'
 	assert p50_cached <= 2.0, 'warm cached p50 stays within the 2 ms budget'
 	assert p95_cached <= 2.0, 'warm cached p95 stays within the 2 ms budget'
+}
+
+// ---- Item 3: document-model ownership/cadence seam ----
+
+// test_sem_model_warmed_fresh_request_does_not_build is the Item-3 proof:
+// after the document model for a URI has been warmed in the background, a cold
+// (first) `semantic_tokens_for` on a fresh cache consumes the warm model and
+// does NOT run lex+facts+classify on the request path (`sem_request_path_builds`
+// stays 0 across the request-path cold branches), yet yields the same tokens as
+// the cold build. This is the "consumers read via a non-building get" seam.
+fn test_sem_model_warmed_fresh_request_does_not_build() {
+	mut app := sem_cache_app()
+	uri := sem_cache_uri('warm_fresh')
+	content := sem_cache_contents()
+	// Simulate a completed background warm: the model is already in the
+	// scheduler's warmed map, keyed to this text's fingerprint. (Production
+	// reaches this via schedule_sem_model() -> worker; the deterministic seed
+	// below isolates the consumer side of the seam.)
+	if mut s := app.sem_model_scheduler {
+		s.mutex.lock()
+		s.warmed[uri] = SemModelWarm{
+			fingerprint: content.hash()
+			generation:  1
+			local:       build_stage_local(content)
+		}
+		s.mutex.unlock()
+	}
+	before := app.sem_request_path_builds
+	resolved := app.semantic_tokens_for(uri, content, 'full')
+	assert app.sem_request_path_builds == before, 'warmed fresh request must not build S1+S2+S3 on the request path'
+	// It must equal a real cold build (resolution still runs here in Item 3).
+	expected := sem_test_cache_app_resolve(mut app, uri, content, 'full')
+	assert resolved == expected, 'warmed-served tokens equal the cold pipeline result'
+}
+
+// test_sem_model_warmed_facts_fresh_request_does_not_build proves the same
+// non-building seam for the facts consumer (`facts_for_open`), which hover,
+// highlight and rename read through. `facts_for_open` on a fresh cache with a
+// warm model must not re-derive the facts on its path.
+fn test_sem_model_warmed_facts_fresh_request_does_not_build() {
+	mut app := sem_cache_app()
+	uri := sem_cache_uri('warm_facts')
+	content := sem_cache_contents()
+	if mut s := app.sem_model_scheduler {
+		s.mutex.lock()
+		s.warmed[uri] = SemModelWarm{
+			fingerprint: content.hash()
+			generation:  1
+			local:       build_stage_local(content)
+		}
+		s.mutex.unlock()
+	}
+	before := app.sem_request_path_builds
+	facts := app.facts_for_open(uri, content)
+	assert app.sem_request_path_builds == before, 'warmed facts_for_open must not build on its path'
+	assert facts.module_name == 'main'
+	assert facts.scopes.len > 0
+}
+
+// test_sem_model_cold_still_builds is the control: without a warm model a cold
+// request still builds synchronously, so the counter is only suppressed by the
+// warm seam, not by the request being skipped.
+fn test_sem_model_cold_still_builds() {
+	mut app := sem_cache_app()
+	uri := sem_cache_uri('warm_cold')
+	content := sem_cache_contents()
+	before := app.sem_request_path_builds
+	_ = app.semantic_tokens_for(uri, content, 'full')
+	assert app.sem_request_path_builds == before + 1, 'a truly cold request must build once'
+}
+
+// test_sem_model_schedule_warms_background exercises the full didChange seam:
+// schedule_sem_model -> debounced worker -> warm map, then a fresh request uses
+// it (no request-path build); didChange's `schedule_sem_model` is the real hook
+// this mirrors. Coordinated through sem_model_wait_warm so it is deterministic
+// regardless of worker timing.
+fn test_sem_model_schedule_warms_background() {
+	mut app := sem_cache_app()
+	uri := sem_cache_uri('warm_bg')
+	content := sem_cache_contents()
+	app.schedule_sem_model(uri, content)
+	ok := app.sem_model_wait_warm(uri, content.hash(), 5000)
+	assert ok, 'background model warm should publish within 5s'
+	before := app.sem_request_path_builds
+	resolved := app.semantic_tokens_for(uri, content, 'full')
+	assert app.sem_request_path_builds == before, 'background-warmed fresh request must not build on the path'
+	expected := sem_test_cache_app_resolve(mut app, uri, content, 'full')
+	assert resolved == expected
+	app.cancel_all_scheduled_models()
+}
+
+// test_sem_model_newer_edit_cancels verifies the cadence seam deterministically
+// (paused): a newer edit for the same URI replaces the pending request and bumps
+// the generation, so the stale build is cancelled rather than double-scheduled.
+fn test_sem_model_newer_edit_cancels() {
+	mut app := sem_cache_app()
+	if mut s := app.sem_model_scheduler {
+		s.paused = true
+		app.schedule_sem_model('file:///m.v', 'one')
+		first_gen := s.generations['file:///m.v']
+		app.schedule_sem_model('file:///m.v', 'two')
+		second_gen := s.generations['file:///m.v']
+		assert second_gen > first_gen, 'a newer edit bumps the generation to cancel stale work'
+		req := s.pending['file:///m.v'] or {
+			assert false, 'pending replaced, not duplicated'
+			return
+		}
+		assert req.content == 'two', 'the newest edit replaces the pending request'
+		assert s.pending.len == 1, 'one pending rebuild per URI'
+	} else {
+		assert false, 'sem_cache_app must install a sem model scheduler'
+	}
+}
+
+// test_sem_model_cancel_mid_debounce_does_not_hang verifies teardown of a worker
+// that is currently in the debounce window (not yet idle), the racy case where
+// cancel wins the debounce wake token; cancel must still return promptly and
+// tombstone future scheduling.
+fn test_sem_model_cancel_mid_debounce_does_not_hang() {
+	mut app := sem_cache_app()
+	uri := sem_cache_uri('cancel_debounce')
+	// A job in flight that is still inside the debounce window when we cancel.
+	app.schedule_sem_model(uri, 'fn main() {}')
+	app.cancel_all_scheduled_models()
+	assert app.sem_model_scheduler or { &SemModelScheduler{} }.stopped, 'scheduler is marked stopped'
 }

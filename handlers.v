@@ -5800,6 +5800,12 @@ fn (mut app App) apply_document_changes(params DidChangeTextDocumentParams) ?Not
 	}
 	app.bump_generation(uri)
 	app.invalidate_index_uri(uri) // symbols re-parsed lazily on next query
+	// Item 3: maintain the document model off the request path. `content` is the
+	// post-edit buffer; schedule a debounced background lex+facts+classify so the
+	// next semantic-token/facts request reads a warm model instead of re-deriving
+	// it synchronously. It mirrors the diagnostics scheduler's cadence (debounce
+	// + generation cancel) and is a no-op when no scheduler is installed.
+	app.schedule_sem_model(uri, content)
 	if app.finish_diagnostics_project_schedule(diagnostics_mutation, uri, content) {
 		return none
 	}
