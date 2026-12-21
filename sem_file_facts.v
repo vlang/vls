@@ -283,6 +283,41 @@ fn (facts &FileFacts) binding_at_decl(name string, line int, col int) ?Binding {
 	return none
 }
 
+// visible_bindings_at returns the bindings visible at byte column `byte_col` of
+// `line`, walking from the innermost covering scope up only the scopes that
+// enclose the position. It is the cursor-local view of the facts model: it
+// never builds or resolves, and on the warm model it is an O(#visible) indexed
+// read off `scope_at` (which is O(1) via `scope_at_key` for exact token
+// positions and a shallow reverse walk for arbitrary cursor columns). Bindings
+// are deduped by name with the innermost scope winning, and each carries a
+// uniform (name, line, column) identity so callers rely on consistent positions.
+fn (facts &FileFacts) visible_bindings_at(line int, byte_col int) []LocalBinding {
+	mut result := []LocalBinding{}
+	if facts.scopes.len == 0 {
+		return result
+	}
+	mut cur := facts.scope_at(line, byte_col)
+	mut seen := map[string]bool{}
+	for cur >= 0 && cur < facts.scopes.len {
+		scope := facts.scopes[cur]
+		for name, b in scope.bindings {
+			if b.decl_line < line || (b.decl_line == line && b.decl_col <= byte_col) {
+				if name !in seen {
+					seen[name] = true
+					result << LocalBinding{
+						name:   name
+						line:   b.decl_line
+						column: b.decl_col
+						typ:    b.typ
+					}
+				}
+			}
+		}
+		cur = facts.scopes[cur].parent
+	}
+	return result
+}
+
 fn (facts &FileFacts) is_declared_label(name string) bool {
 	return name in facts.labels
 }

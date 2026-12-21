@@ -140,39 +140,75 @@ fn (mut app App) facts_for_open(uri string, content string) &FileFacts {
 // It walks scopes from the innermost covering one up to the file scope, deduped
 // by name with the innermost scope winning. Every binding carries a uniform
 // (name, line, column) identity, so callers can rely on consistent positions.
+//
+// Item 2: this is a cursor-local read. On the warm document model it is an
+// indexed `visible_bindings_at` walk; when the model is stale it falls back to
+// the cheap text scanner rather than forcing a full-document build. A
+// hover/highlight/rename request never builds the model on its own path.
 fn (mut app App) bindings_visible_at(uri string, content string, line int, byte_col int) []LocalBinding {
-	facts := app.facts_for_open(uri, content)
-	return file_facts_bindings_visible_at(facts, line, byte_col)
+	if facts := app.facts_cached(uri, content) {
+		return facts.visible_bindings_at(line, byte_col)
+	}
+	return app.text_bindings_at(content, line, byte_col)
 }
 
-// file_facts_bindings_visible_at converts the FileFacts scope walk at a byte
-// position into LocalBindings, innermost-scope-wins, deduped by name. It is the
-// shared implementation both hover and document-highlight use.
-fn file_facts_bindings_visible_at(facts &FileFacts, line int, byte_col int) []LocalBinding {
-	mut result := []LocalBinding{}
-	if facts.scopes.len == 0 {
-		return result
+// cursor_binding_at returns the innermost visible binding named `name` at byte
+// column `byte_col` of `line`, as a FileFacts Binding. On the warm model it is
+// the indexed `binding_at` lookup; when the model is stale it falls back to the
+// cheap cursor-local text scanner (master's behavior) so the request never
+// forces a full-document build or a resolve pass on its path.
+fn (mut app App) cursor_binding_at(uri string, content string, name string, line int, byte_col int) ?Binding {
+	if facts := app.facts_cached(uri, content) {
+		return facts.binding_at(name, line, byte_col)
 	}
-	mut cur := facts.scope_at(line, byte_col)
-	mut seen := map[string]bool{}
-	for cur >= 0 && cur < facts.scopes.len {
-		scope := facts.scopes[cur]
-		for name, b in scope.bindings {
-			if b.decl_line < line || (b.decl_line == line && b.decl_col <= byte_col) {
-				if name !in seen {
-					seen[name] = true
-					result << LocalBinding{
-						name:   name
-						line:   b.decl_line
-						column: b.decl_col
-						typ:    b.typ
-					}
-				}
+	bindings := app.text_bindings_at(content, line, byte_col)
+	// The scanner returns bindings from the outermost scope to the innermost, so
+	// the innermost same-named binding is the last match, matching FileFacts'
+	// innermost-scope-wins resolution.
+	for i := bindings.len - 1; i >= 0; i-- {
+		if bindings[i].name == name {
+			return Binding{
+				name:      name
+				decl_line: bindings[i].line
+				decl_col:  bindings[i].column
+				typ:       bindings[i].typ
 			}
 		}
-		cur = facts.scopes[cur].parent
 	}
-	return result
+	return none
+}
+
+// facts_cached returns the warm FileFacts for the open buffer `content` of
+// `uri` when a semantic-token cache entry already matches the current text, and
+// none otherwise. Unlike `facts_for_open` it never builds: a miss means the
+// document model is stale, and the caller falls back to the cheap cursor-local
+// text scanner instead of forcing a full-document build on the request path.
+fn (mut app App) facts_cached(uri string, content string) ?&FileFacts {
+	fingerprint := content.hash()
+	if cached := app.sem_doc_cache[uri] {
+		if cached.fingerprint == fingerprint {
+			return &cached.local.facts
+		}
+	}
+	return none
+}
+
+// text_bindings_at scans the open buffer `content` from its enclosing function
+// start to byte column `byte_col` of `line` with the cheap cursor-local text
+// scanner (`local_scope_bindings_in_lines`), returning the visible
+// LocalBindings. This is master's hover/highlight/rename path, used only when
+// the FileFacts document model is stale, so those requests never block on a
+// full-document build.
+fn (mut app App) text_bindings_at(content string, line int, byte_col int) []LocalBinding {
+	lines := content.split_into_lines()
+	if line < 0 || line >= lines.len {
+		return []LocalBinding{}
+	}
+	char_col := byte_to_encoded_col(lines[line], byte_col, app.position_encoding)
+	return app.local_scope_bindings_in_lines(lines, Position{
+		line: line
+		char: char_col
+	})
 }
 
 // evict_sem_cache drops the least-recently-used half of the semantic-token cache,
