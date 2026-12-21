@@ -63,12 +63,75 @@ fn tokenize_v_source_for_mode(mut app App, uri string, content string, mode stri
 	if mode == 'none' {
 		return []SemToken{}
 	}
-	tokens := app.semantic_tokens_for(uri, content, mode)
+	tokens := app.serve_merged_tokens(uri, content, mode)
 	if mode == 'syntax' {
 		return tokens.filter(it.type_idx in [sem_tok_keyword, sem_tok_comment, sem_tok_string,
 			sem_tok_number, sem_tok_macro])
 	}
 	return tokens
+}
+
+// serve_merged_tokens is the production semantic-token serving seam (Item 4). It
+// splits resolve into a cheap synchronous file-local pass and an expensive
+// app-aware pass, running the expensive part on a cancellable, debounced
+// background ticket when a resolve scheduler is installed — so Stage D is never
+// computed synchronously on the request path. Concretely it serves, in order:
+// any already-published app-aware result for this text+generation, then any
+// still-cached result, then (scheduler present) the file-local `correct()`
+// answer while scheduling the background refine, and only in apps without a
+// scheduler (the unit-test harness) does it fall back to today's fully
+// synchronous resolve. `semantic_tokens_for` remains the full-synchronous,
+// directly-tested pipeline.
+fn (mut app App) serve_merged_tokens(uri string, content string, mode string) []SemToken {
+	if mode == 'none' {
+		return []SemToken{}
+	}
+	fingerprint := content.hash()
+	// Prefer a finished background app-aware resolve that matches this exact
+	// text and index generation, stale or not-yet-finished falls through.
+	if finished := app.resolve_take_done(uri, content) {
+		mut entry := app.sem_doc_cache[uri] or { SemDocCache{ fingerprint: fingerprint } }
+		app.sem_cache_request_seq++
+		entry.fingerprint = fingerprint
+		entry.local = app.warm_or_build_local(uri, content)
+		entry.resolved = finished
+		entry.resolved_generation = app.index_generation
+		entry.last_request = app.sem_cache_request_seq
+		app.sem_doc_cache[uri] = entry
+		return finished
+	}
+	if cached := app.sem_doc_cache[uri] {
+		if cached.fingerprint == fingerprint && cached.resolved.len > 0
+			&& cached.resolved_generation == app.index_generation {
+			app.sem_cache_request_seq++
+			mut entry := cached
+			entry.last_request = app.sem_cache_request_seq
+			app.sem_doc_cache[uri] = entry
+			return entry.resolved
+		}
+	}
+	if app.sem_resolve_scheduler != none {
+		// Defer progress on the request path. `resolved` initially holds the
+		// cheap file-local answer so a repeat request is served from cache; the
+		// background ticket replaces it with the app-aware refine, which the
+		// `resolve_take_done` branch above picks up on a later request.
+		local := app.warm_or_build_local(uri, content)
+		fast := app.file_local_correct(uri, content, &local)
+		app.sem_cache_request_seq++
+		app.sem_doc_cache[uri] = SemDocCache{
+			fingerprint:         fingerprint
+			local:               local
+			resolved:            fast
+			resolved_generation: app.index_generation
+			last_request:        app.sem_cache_request_seq
+		}
+		app.sem_request_path_resolves++
+		app.schedule_sem_resolve(uri, content, local)
+		return fast
+	}
+	// No scheduler (unit tests, minimal apps): keep today's full synchronous
+	// resolve for correctness.
+	return app.semantic_tokens_for(uri, content, mode)
 }
 
 // handle_semantic_tokens handles the textDocument/semanticTokens/full LSP request,

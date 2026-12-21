@@ -3560,10 +3560,16 @@ fn (mut app App) infer_binding_type_at_position(uri string, content string, rece
 	mut latest_declaration_line := -1
 	mut latest_binding_index := 0
 	mut latest_binding_count := 1
-	for i, raw_line in lines {
-		if i > use_line {
-			break
-		}
+	// Item 4: the loop only ever sets `latest_*` on the active binding's own
+	// declaration line, and `header_start` is the enclosing function of that
+	// declaration. Bounding the scan to `active_binding.line` (instead of the
+	// far-ahead `use_line`) removes the O(use_line) sweep while keeping every
+	// result identical: no line after the declaration can change the binding's
+	// assignment, and the RHS continuation below starts a fresh scan state. A
+	// non-positive bound (binding declared before line 0) simply yields an empty
+	// scan, which is correct.
+	for i := 0; i <= active_binding.line; i++ {
+		raw_line := lines[i]
 		line := if i == use_line {
 			byte_col := encoded_col_to_byte(raw_line, use_position.char, app.position_encoding)
 			raw_line[..byte_col]

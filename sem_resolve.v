@@ -1014,6 +1014,19 @@ fn resolve_local(mut app App, uri string, content string, mode string, s &StageL
 	return r.correct_app(mut app, uri, content, &ctx, &s.facts, s.local, s.lines)
 }
 
+// file_local_correct runs only the cheap, file-local correction pass over a
+// document's StageLocal: it types member receivers and bare names from the
+// file's own module table, with no index, app-aware `expression_type`, or IO.
+// This is what `handle_semantic_tokens` serves synchronously when a background
+// app-aware resolve is scheduled (Item 4), so Stage D never blocks the request;
+// the resolver here writes nothing to App maps, so it is safe on the request
+// thread.
+fn (mut app App) file_local_correct(_uri string, _content string, s &StageLocal) []SemToken {
+	mod_table := build_module_table(&s.facts)
+	mut r := new_resolver(mod_table, s.lines)
+	return r.correct(&s.facts, s.local, s.lines)
+}
+
 // correct_app mirrors correct but additionally types receivers with
 // `expression_type` (falling back to the file-local binding type) and resolves
 // imported `alias.name` references from the index. Non-provisional tokens and
@@ -1159,10 +1172,7 @@ fn (mut r SemResolver) correct_app(mut app App, uri string, content string, ctx 
 					}
 				}
 				if !member_known {
-					owner = app.expression_type(uri, content, receiver_expr, Position{
-						line: tok.line
-						char: tok.start
-					})
+					owner = app.memoized_expression_type(uri, content, lines, tok.line, tok.start)
 					if owner != '' {
 						if it := r.resolve_member_app(ctx, owner, word) {
 							info = it

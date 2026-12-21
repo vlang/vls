@@ -1204,6 +1204,61 @@ fn without_trailing_comment(text string) string {
 	return text
 }
 
+// ExpressionTypeMemo caches, per uri, the resolved type of the member expression
+// that ends at each `(line, char)` position reached through `correct_app`'s
+// receiver typing. The receiver expression at such a position,
+// `member_expression_at_cursor(line, char)`, is a deterministic function of the
+// position alone, so a cache hit always corresponds to the same expression text;
+// this is why the memo may key on `(line, char)` without including the text. It
+// is invalidated whenever either the document's content fingerprint or the app's
+// index generation changes, so a stale result is never served across an edit or
+// an index rebuild.
+struct ExpressionTypeMemo {
+mut:
+	index_generation    u64
+	content_fingerprint int
+	by_position         map[string]string
+}
+
+// memoized_expression_type resolves the type of the member expression that ends
+// at byte column `char` of `line` in `content`, caching the result per uri for
+// the current `(index_generation, content fingerprint)`. It is used only for the
+// single position-determined receiver computation inside `correct_app`; other
+// `expression_type` callers (e.g. the match-subject scan in
+// `shorthand_enum_owner`) pass different expression text at the same position and
+// must NOT be routed through this cache.
+fn (mut app App) memoized_expression_type(uri string, content string, lines []string, line int, char_pos int) string {
+	fingerprint := content.hash()
+	mut memo := app.expression_type_memo[uri] or {
+		ExpressionTypeMemo{
+			content_fingerprint: fingerprint
+			by_position:         map[string]string{}
+		}
+	}
+	if memo.index_generation != app.index_generation || memo.content_fingerprint != fingerprint {
+		memo = ExpressionTypeMemo{
+			index_generation:    app.index_generation
+			content_fingerprint: fingerprint
+			by_position:         map[string]string{}
+		}
+	}
+	key := '${line}:${char_pos}'
+	if key in memo.by_position {
+		res := memo.by_position[key]
+		app.expression_type_memo[uri] = memo
+		return res
+	}
+	line_txt := if line < lines.len { lines[line] } else { '' }
+	expr := member_expression_at_cursor(line_txt, char_pos, app.position_encoding)
+	res := app.expression_type(uri, content, expr, Position{
+		line: line
+		char: char_pos
+	})
+	memo.by_position[key] = res
+	app.expression_type_memo[uri] = memo
+	return res
+}
+
 // expression_type returns the type of `expr` as seen from `position` (`Point`,
 // `[]int`, `map[string]Point`, `time.Time`), or '' when it cannot tell. It reads
 // the operand the expression starts with (a binding, a literal, a call, a cast, a
@@ -1331,8 +1386,15 @@ fn (mut app App) operand_type(uri string, content string, text string, position 
 		}
 		return app.function_return_type_raw(uri, content, name), rest[close + 1..]
 	}
-	if rest.starts_with('.') && !app.local_scope_bindings(content, position).any(it.name == name) {
-		mut member_end := 1
+	if rest.starts_with('.') {
+		// Item 4: ask the warm document model for the bindings visible at this
+		// position instead of re-scanning the file from line 0 per provisional
+		// member token. `bindings_visible_at` is an indexed `visible_bindings_at`
+		// walk on the warm FileFacts, so it never runs the O(n) line rescan.
+		pos_line := content.split('\n')[position.line] or { return app.infer_binding_type_at_position(uri, content, name, position), rest }
+		byte_col := encoded_col_to_byte(pos_line, position.char, app.position_encoding)
+		if !app.bindings_visible_at(uri, content, position.line, byte_col).any(it.name == name) {
+			mut member_end := 1
 		for member_end < rest.len && is_ident_char(rest[member_end]) {
 			member_end++
 		}
@@ -1392,6 +1454,7 @@ fn (mut app App) operand_type(uri string, content string, text string, position 
 				return name, after
 			}
 			return '', text
+		}
 		}
 	}
 	lines := content.split_into_lines()

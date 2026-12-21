@@ -260,6 +260,8 @@ fn (mut app App) drop_sem_cache(uri string) {
 	// Drop any background-warmed model for the closed document too, so its warm
 	// copy is not served if the URI is later reopened with different text.
 	app.drop_sem_model(uri)
+	// Cancel any in-flight or pending background app-aware resolve for it.
+	app.drop_sem_resolve(uri)
 	// The resolve context is self-invalidating, but a closed document will not
 	// ask again, so release its copy with the rest of the entry.
 	app.app_resolve_ctx_cache.delete(uri)

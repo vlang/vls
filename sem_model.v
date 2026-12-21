@@ -42,26 +42,56 @@ struct SemModelRequest {
 	ready_at    i64
 }
 
+// SemResolved is one background-computed app-aware resolve of a document's
+// StageLocal, held against its source fingerprint and the index generation it
+// was computed for. The main thread copies it into sem_doc_cache only when both
+// still match, exactly like SemModelWarm — so the resolve worker never writes to
+// the request loop's own maps.
+struct SemResolved {
+	fingerprint int
+	generation  u64
+	ready_at    i64
+	tokens      []SemToken
+}
+
+// SemResolveRequest is the newest pending app-aware resolve for one URI. It
+// carries the document's StageLocal (lex+facts+classify) so the worker does not
+// rebuild it, and the App snapshot it should resolve against. The snapshot is
+// created on the scheduling (request) thread, which is the only thread allowed
+// to read the shared App maps; the worker only ever mutates the private snapshot.
+struct SemResolveRequest {
+	content     string
+	local       StageLocal
+	fingerprint int
+	generation  u64
+	ready_at    i64
+	snapshot    &App
+}
+
 @[heap]
 struct SemModelScheduler {
 mut:
-	mutex          sync.Mutex
-	generations    map[string]u64
-	pending        map[string]SemModelRequest
-	warmed         map[string]SemModelWarm
-	wake           chan bool = chan bool{cap: 1}
-	worker_running bool
-	worker_started bool
-	worker_done    chan bool
-	paused         bool // tests keep jobs pending to inspect the queue
-	stopped        bool
+	mutex           sync.Mutex
+	generations     map[string]u64
+	pending         map[string]SemModelRequest
+	warmed          map[string]SemModelWarm
+	resolve_pending map[string]SemResolveRequest
+	resolve_done    map[string]SemResolved
+	wake            chan bool = chan bool{cap: 1}
+	worker_running  bool
+	worker_started  bool
+	worker_done     chan bool
+	paused          bool // tests keep jobs pending to inspect the queue
+	stopped         bool
 }
 
 fn new_sem_model_scheduler() &SemModelScheduler {
 	return &SemModelScheduler{
-		generations: map[string]u64{}
-		pending:     map[string]SemModelRequest{}
-		warmed:      map[string]SemModelWarm{}
+		generations:     map[string]u64{}
+		pending:         map[string]SemModelRequest{}
+		warmed:          map[string]SemModelWarm{}
+		resolve_pending: map[string]SemResolveRequest{}
+		resolve_done:    map[string]SemResolved{}
 	}
 }
 
@@ -245,6 +275,8 @@ fn (mut app App) cancel_all_scheduled_models() {
 		s.generations.clear()
 		s.pending.clear()
 		s.warmed.clear()
+		s.resolve_pending.clear()
+		s.resolve_done.clear()
 		started := s.worker_started
 		done := s.worker_done
 		s.mutex.unlock()
@@ -252,6 +284,207 @@ fn (mut app App) cancel_all_scheduled_models() {
 		if started {
 			_ := <-done or { false }
 		}
+	}
+	app.cancel_all_scheduled_resolves()
+}
+
+// ---- Item 4: budgeted app-aware resolve ticket ----
+
+// schedule_sem_resolve marks `content` of `uri` dirty for the expensive,
+// app-aware correction pass (`correct_app`). It is the Stage-D half of the
+// resolve split: `handle_semantic_tokens` serves the cheap file-local `correct`
+// synchronously and calls this to push the app-aware refine onto a cancellable,
+// debounced background ticket that reuses SemModelScheduler's worker cadence.
+// Like `schedule_sem_model`, it is a no-op when no scheduler is present, so
+// apps/tests that never install one keep today's fully-synchronous resolve. The
+// resolve worker runs on a private snapshot created here (the only thread that
+// may read the shared App maps), seeded with the warm StageLocal so the
+// resolver's warm-model reads hit instead of falling back to the text scanner.
+fn (mut app App) schedule_sem_resolve(uri string, content string, local StageLocal) {
+	if mut s := app.sem_resolve_scheduler {
+		fingerprint := content.hash()
+		mut should_start := false
+		s.mutex.lock()
+		if s.stopped {
+			s.mutex.unlock()
+			return
+		}
+		// Coalesce a burst: a pending resolve for the same text is already planned,
+		// so do not bump the generation or take a fresh (expensive) snapshot for it.
+		if prev := s.resolve_pending[uri] {
+			if prev.fingerprint == fingerprint {
+				s.mutex.unlock()
+				return
+			}
+		}
+		s.generations[uri] = s.generations[uri] + 1
+		// Snapshot the request-loop state the resolver reads, and seed its
+		// sem-doc cache so `bindings_visible_at`/`facts_cached` use the warm
+		// model we already hold instead of the O(n) text-scanner fallback.
+		mut cancel_flag := &CancelFlag{}
+		mut snap := app.line_info_snapshot(cancel_flag)
+		snap.index_generation = app.index_generation
+		snap.expression_type_memo = map[string]ExpressionTypeMemo{}
+		snap.sem_doc_cache[uri] = SemDocCache{
+			fingerprint:         fingerprint
+			local:               local
+			last_request:        app.sem_cache_request_seq
+			resolved_generation: 0
+		}
+		s.resolve_pending[uri] = SemResolveRequest{
+			content:     content
+			local:       local
+			fingerprint: fingerprint
+			generation:  s.generations[uri]
+			ready_at:    time.now().unix_milli() + sem_model_debounce_ms
+			snapshot:    snap
+		}
+		if !s.paused {
+			should_start = !s.worker_running
+			if should_start {
+				s.worker_started = true
+				s.worker_done = chan bool{}
+			}
+			s.worker_running = true
+			s.wake.try_push(true)
+		}
+		s.mutex.unlock()
+		if should_start {
+			spawn run_sem_resolve_worker(mut s)
+		}
+	}
+}
+
+// sem_resolve_take_newest removes and returns the newest pending resolve ticket in
+// `uri` (written through the pointer) as an optional request, or none when idle.
+// The URI is returned through the pointer so the empty/idle case never has to
+// construct a `SemResolveRequest` literal (whose `snapshot &App` reference field
+// cannot be zero-initialized).
+fn (mut s SemModelScheduler) sem_resolve_take_newest(uri &string) ?SemResolveRequest {
+	s.mutex.lock()
+	defer {
+		s.mutex.unlock()
+	}
+	for u, req in s.resolve_pending {
+		s.resolve_pending.delete(u)
+		unsafe {
+			*uri = u
+		}
+		return req
+	}
+	return none
+}
+
+// resolve_publish stores a computed resolve, but only if no newer edit or index
+// move superseded the generation it was computed for.
+fn (mut s SemModelScheduler) resolve_publish(uri string, request SemResolveRequest, tokens []SemToken) {
+	s.mutex.lock()
+	defer {
+		s.mutex.unlock()
+	}
+	if s.generations[uri] == request.generation {
+		s.resolve_done[uri] = SemResolved{
+			fingerprint: request.fingerprint
+			generation:  request.generation
+			ready_at:    time.now().unix_milli()
+			tokens:      tokens
+		}
+	}
+}
+
+// resolve_take_done consumes a finished app-aware resolve whose fingerprint and
+// generation still match, returning none when there is none or it is stale. It
+// is the main-thread get from the worker, mirroring `sem_model_take`.
+fn (mut app App) resolve_take_done(uri string, content string) ?[]SemToken {
+	if mut s := app.sem_resolve_scheduler {
+		fingerprint := content.hash()
+		s.mutex.lock()
+		r := s.resolve_done[uri] or {
+			s.mutex.unlock()
+			return none
+		}
+		if r.fingerprint != fingerprint || r.generation != app.index_generation {
+			s.mutex.unlock()
+			return none
+		}
+		s.resolve_done.delete(uri)
+		s.mutex.unlock()
+		return r.tokens
+	}
+	return none
+}
+
+// drop_sem_resolve removes any pending/finished resolve for a closed URI (and
+// bumps the generation to cancel in-flight work). Called from `drop_sem_cache`.
+fn (mut app App) drop_sem_resolve(uri string) {
+	if mut s := app.sem_resolve_scheduler {
+		s.mutex.lock()
+		s.generations[uri] = s.generations[uri] + 1
+		s.resolve_pending.delete(uri)
+		s.resolve_done.delete(uri)
+		s.mutex.unlock()
+	}
+}
+
+// cancel_all_scheduled_resolves stops the resolve worker and drops every pending
+// /finished resolve ticket (teardown). A test may call it before an app having a
+// resolve scheduler is discarded.
+fn (mut app App) cancel_all_scheduled_resolves() {
+	if mut s := app.sem_resolve_scheduler {
+		s.mutex.lock()
+		s.stopped = true
+		s.generations.clear()
+		s.resolve_pending.clear()
+		s.resolve_done.clear()
+		started := s.worker_started
+		done := s.worker_done
+		s.mutex.unlock()
+		s.wake.try_push(true)
+		if started {
+			_ := <-done or { false }
+		}
+	}
+}
+
+// run_sem_resolve_worker is the background app-aware resolve worker. It reuses
+// SemModelScheduler's cadence: take the newest ticket, wait out the debounce
+// (re-picking if a newer edit arrives), resolve against the ticket's private
+// snapshot, then publish the refined tokens. It blocks on the wake channel when
+// idle and returns only on `stopped`.
+fn run_sem_resolve_worker(mut s SemModelScheduler) {
+	s.mutex.lock()
+	done := s.worker_done
+	wake := s.wake
+	s.mutex.unlock()
+	defer {
+		done.close()
+	}
+	for {
+		mut uri := ''
+		req_ := s.sem_resolve_take_newest(&uri) or {
+			select {
+				_ := <-wake {
+				}
+				sem_model_debounce_ms * time.millisecond {
+				}
+			}
+			if s.is_stopped() {
+				return
+			}
+			continue
+		}
+		select {
+			_ := <-wake {
+			}
+			sem_model_debounce_ms * time.millisecond {
+			}
+		}
+		if !s.is_current(uri, req_.generation) {
+			continue
+		}
+		mut snap := req_.snapshot
+		tokens := resolve_local(mut snap, uri, req_.content, 'full', &req_.local)
+		s.resolve_publish(uri, req_, tokens)
 	}
 }
 
