@@ -157,6 +157,24 @@ mut:
 	// intentionally not included. A packed integer key avoids building a
 	// `"line:col"` string for every identifier the classifier visits.
 	decl_positions map[i64]bool
+	// scope_at_key is a frozen O(1) position -> innermost-scope index built once
+	// the facts build completes (see build_scope_index). It maps a token
+	// position (see `position_key`) to the index of the innermost scope covering
+	// it, so the classifier's per-token `binding_at`/`scope_at` lookups never
+	// reverse-walk the scope list. Queries at positions with no exact token
+	// (hover/highlight/rename) fall back to the reverse walk in `scope_at`, so
+	// behavior is unchanged.
+	scope_at_key map[i64]int
+}
+
+// ScopeStartKey orders scopes by their opening (start_line, start_col) point for
+// build_scope_index's sweep. Sorting by line, then column, then index gives a
+// stable push order where a deeper scope (pushed later, larger index) opens last
+// among scopes sharing a start point, so it lands on top of the covering stack.
+struct ScopeStartKey {
+	idx  int
+	line int
+	col  int
 }
 
 // position_key packs a (line, byte column) pair into one integer, so the
@@ -209,6 +227,15 @@ fn (facts &FileFacts) scope_interval_contains(idx int, line int, col int) bool {
 fn (facts &FileFacts) scope_at(line int, col int) int {
 	if facts.scopes.len == 0 {
 		return -1
+	}
+	// Fast path: a frozen position-keyed index built during the facts build. The
+	// classifier's hot loop queries only at exact token positions, so it always
+	// hits here (O(1)) instead of reverse-walking the scope list. Positions with
+	// no exact key (cursor queries for hover/highlight/rename) take the reverse
+	// walk below, which is unchanged, so behavior is identical.
+	key := position_key(line, col)
+	if key in facts.scope_at_key {
+		return facts.scope_at_key[key]
 	}
 	for i := facts.scopes.len - 1; i >= 0; i-- {
 		if facts.scope_interval_contains(i, line, col) {
@@ -284,6 +311,7 @@ pub fn build_file_facts(lines []string, tokens []LexToken) FileFacts {
 	b.run()
 	b.finalize()
 	b.collect_goto_labels()
+	b.build_scope_index()
 	return b.facts
 }
 
@@ -556,15 +584,148 @@ fn (mut b FactBuilder) run() {
 // it; the column-aware primitive is `scope_at`, which the binding lookups use so
 // a block that opens and closes on one line can host bindings at different
 // columns. The old union-find smallest-span sweep is gone: it worked around the
-// missing column dimension by collapsing each line to a single scope.
+// missing column dimension by collapsing each line to a single scope. This uses
+// an O(scopes + lines) sweep over scope coverage rather than `scope_at`'s
+// per-line reverse walk, so it does not contribute a quadratic term of its own.
 fn (mut b FactBuilder) finalize() {
 	n := b.facts.line_scope.len
 	if n == 0 || b.facts.scopes.len == 0 {
 		return
 	}
-	for line in 0 .. n {
-		b.facts.line_scope[line] = b.facts.scope_at(line, 0)
+	// A scope first covers column 0 of a line on its `start_line` when it opens
+	// at column 0, otherwise on `start_line + 1` (from its opening column it
+	// covers only to the right, not (line, 0)); it covers through `end_line`.
+	// Scopes are laminar, so the set covering (line, 0) is a nesting chain and
+	// the innermost is the top of an insertion-ordered stack.
+	mut order := []ScopeStartKey{cap: b.facts.scopes.len}
+	for s in 0 .. b.facts.scopes.len {
+		sc := b.facts.scopes[s]
+		cover_line := if sc.start_col == 0 { sc.start_line } else { sc.start_line + 1 }
+		order << ScopeStartKey{
+			idx:  s
+			line: cover_line
+			col:  0
+		}
 	}
+	order.sort_with_compare(fn (a &ScopeStartKey, b &ScopeStartKey) int {
+		if a.line < b.line {
+			return -1
+		}
+		if a.line > b.line {
+			return 1
+		}
+		// Tie: the deeper scope (larger index) opens last, landing on top.
+		if a.idx < b.idx {
+			return -1
+		}
+		if a.idx > b.idx {
+			return 1
+		}
+		return 0
+	})
+	mut oi := 0
+	mut active := []int{}
+	for line in 0 .. n {
+		for oi < order.len && order[oi].line <= line {
+			active << order[oi].idx
+			oi++
+		}
+		for active.len > 0 {
+			top := b.facts.scopes[active[active.len - 1]]
+			if top.end_line < line {
+				active.pop()
+			} else {
+				break
+			}
+		}
+		if active.len > 0 {
+			b.facts.line_scope[line] = active[active.len - 1]
+		} else {
+			b.facts.line_scope[line] = 0
+		}
+	}
+}
+
+// build_scope_index freezes the column-aware innermost-scope lookup (`scope_at`)
+// into an O(1) position-keyed map for every token position, so classify's
+// per-token binding lookup never reverse-walks the scope list. It sweeps the
+// token stream in document order, maintaining the stack of covering scopes from
+// each scope's final start/end span; the innermost scope covering a token is the
+// stack top. This is exactly equivalent to `scope_at`'s reverse walk (both are
+// the innermost-laminar-scope-covers-point), and it correctly handles the
+// backdated fn-body / control-header scopes whose open column precedes where the
+// builder pushed them. Queries at positions with no exact token keep the
+// reverse-walk fallback in `scope_at`, so no caller changes behaviour.
+fn (mut b FactBuilder) build_scope_index() {
+	if b.tokens.len == 0 || b.facts.scopes.len == 0 {
+		return
+	}
+	// Scopes sorted by opening point. The builder pushes them in document order,
+	// so start positions are non-decreasing; the explicit sort makes the tie
+	// handling below exact regardless of array order (deeper scopes open last
+	// among those sharing a start point, so they land on top of the stack).
+	mut order := []ScopeStartKey{cap: b.facts.scopes.len}
+	for s in 0 .. b.facts.scopes.len {
+		sc := b.facts.scopes[s]
+		order << ScopeStartKey{
+			idx:  s
+			line: sc.start_line
+			col:  sc.start_col
+		}
+	}
+	order.sort_with_compare(fn (a &ScopeStartKey, b &ScopeStartKey) int {
+		if a.line < b.line {
+			return -1
+		}
+		if a.line > b.line {
+			return 1
+		}
+		if a.col < b.col {
+			return -1
+		}
+		if a.col > b.col {
+			return 1
+		}
+		// Tie on the opening point: the deeper scope (larger index, pushed later)
+		// comes after its parent so it opens last, landing on top of the stack.
+		if a.idx < b.idx {
+			return -1
+		}
+		if a.idx > b.idx {
+			return 1
+		}
+		return 0
+	})
+	mut oi := 0
+	mut active := []int{}
+	mut keyed := map[i64]int{}
+	for t in b.tokens {
+		// Push every scope that has opened at or before this token's position.
+		for oi < order.len {
+			o := order[oi]
+			if o.line < t.line || (o.line == t.line && o.col <= t.start) {
+				active << o.idx
+				oi++
+			} else {
+				break
+			}
+		}
+		// Pop every scope whose closing span is strictly before this token's
+		// position. Scopes are laminar, so a scope whose end passed can only be
+		// at the top of the stack (its children have already closed).
+		for active.len > 0 {
+			last := b.facts.scopes[active[active.len - 1]]
+			if last.end_line < t.line || (last.end_line == t.line && last.end_col < t.start) {
+				active.pop()
+			} else {
+				break
+			}
+		}
+		if active.len > 0 {
+			keyed[position_key(t.line, t.start)] = active[active.len - 1]
+		}
+	}
+	b.facts.scope_at_key = keyed
 }
 
 fn (mut b FactBuilder) on_keyword(i int, tok LexToken, text string) {
