@@ -373,6 +373,11 @@ fn (mut app App) scoped_candidates_from_facts(symbol string, uri string, content
 		if first >= 0 && (p.line < first || p.line > last) {
 			continue
 		}
+		// Guard a lexer-derived occurrence whose line is outside [0, lines.len);
+		// a malformed input must degrade, not panic (review C12).
+		if p.line < 0 || p.line >= lines.len {
+			continue
+		}
 		b := facts.binding_at(symbol, p.line, encoded_col_to_byte(lines[p.line], p.start_char, app.position_encoding)) or { continue }
 		if b.decl_line == anchor_binding.decl_line && b.decl_col == anchor_binding.decl_col {
 			out << p

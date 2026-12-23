@@ -57,6 +57,15 @@ fn (entry IndexEntry) condition_at(line int) CompileTimeCondition {
 	return entry.conditional_lines[line] or { CompileTimeCondition.none }
 }
 
+// V's string.is_ascii() rejects tabs and line breaks. These still use one
+// unit in every LSP encoding, as do all other seven-bit bytes.
+fn source_has_single_unit_bytes(content string) bool {
+	for c in content {
+		if c >= 128 { return false }
+	}
+	return true
+}
+
 // build_index_entry parses `content` into an IndexEntry. Symbol ranges are
 // re-encoded into `enc` so document/workspace symbol positions match the
 // negotiated encoding for non-ASCII lines (P0-01).
@@ -65,9 +74,17 @@ fn build_index_entry(content string, enc PositionEncoding, fingerprint int) Inde
 	// Reuse one masked line scan for symbols and completions, instead of
 	// allocating two large arrays for every indexed source file.
 	code_lines := mask_source_lines(lines)
-	doc_syms := encode_document_symbols(parse_document_symbols_from_lines(lines, code_lines),
-		lines, enc)
-	conditional_lines := conditional_lines_from_masked(code_lines)
+	symbols := parse_document_symbols_from_lines(lines, code_lines)
+	doc_syms := if enc == .utf8 || source_has_single_unit_bytes(content) {
+		symbols
+	} else {
+		encode_document_symbols(symbols, lines, enc)
+	}
+	conditional_lines := if content.contains('$') || content.contains('@[') {
+		conditional_lines_from_masked(code_lines)
+	} else {
+		[]CompileTimeCondition{len: lines.len}
+	}
 	module_completion_index := parse_module_member_completions_from_lines(code_lines, conditional_lines, false)
 	mut docs := map[string]string{}
 	for sym in doc_syms {
@@ -337,10 +354,22 @@ struct OccEntry {
 	occ         map[string][]TokenOccurrence
 }
 
-// add_identifier_occurrence records one identifier occurrence spanned by the
-// byte range [start, end) on `line_text`, positioned in `enc` units. Number-
-// leading spans are ignored, mirroring the scanner this lexer token filter
-// replaces.
+struct OccurrenceInterpolationState {
+	quote u8
+mut:
+	brace_depth int
+}
+
+struct OccurrenceScanState {
+mut:
+	skip_identifiers    bool
+	block_comment_depth int
+	quote               u8
+	raw_string          bool
+	interpolations      []OccurrenceInterpolationState
+	prev_trailer        int
+}
+
 fn add_identifier_occurrence(line_text string, line_idx int, start int, end int, enc PositionEncoding, mut occ map[string][]TokenOccurrence) {
 	if start >= end {
 		return
@@ -376,6 +405,156 @@ fn add_attribute_occurrences(line_text string, line_idx int, start int, end int,
 	}
 }
 
+// scan_literal_identifier_occurrences skips string and rune literal text while
+// indexing V string interpolation expressions. It preserves an unterminated
+// quote across source lines and returns the byte after the closing quote or the
+// end of the line.
+fn scan_literal_identifier_occurrences(line_text string, line_idx int, start int, enc PositionEncoding, mut state OccurrenceScanState, mut occ map[string][]TokenOccurrence) int {
+	mut col := start
+	if state.quote == 0 {
+		state.quote = line_text[start]
+		col++
+	}
+	quote := state.quote
+	for col < line_text.len {
+		if line_text[col] == `\\` && !state.raw_string {
+			col += 2
+			continue
+		}
+		if line_text[col] == quote {
+			state.quote = 0
+			state.raw_string = false
+			return col + 1
+		}
+		if !state.raw_string && line_text[col] == `$` && col + 1 < line_text.len
+			&& line_text[col + 1] == `{` {
+			state.quote = 0
+			state.interpolations << OccurrenceInterpolationState{
+				quote: quote
+			}
+			return scan_code_identifier_occurrences(line_text, line_idx, col + 2, enc, mut state, mut occ)
+		}
+		col++
+	}
+	return col
+}
+
+// scan_code_identifier_occurrences indexes code between `start` and the end of
+// the line. Braced interpolation state is retained across lines, including its
+// nested brace depth, and the suspended literal resumes after the matching `}`.
+fn scan_code_identifier_occurrences(line_text string, line_idx int, start int, enc PositionEncoding, mut state OccurrenceScanState, mut occ map[string][]TokenOccurrence) int {
+	mut col := start
+	for col < line_text.len {
+		if state.quote != 0 {
+			col = scan_literal_identifier_occurrences(line_text, line_idx, col, enc, mut state, mut occ)
+			continue
+		}
+		c := line_text[col]
+		if state.block_comment_depth > 0 {
+			if col + 1 < line_text.len && c == `/` && line_text[col + 1] == `*` {
+				state.block_comment_depth++
+				col += 2
+				continue
+			}
+			if col + 1 < line_text.len && c == `*` && line_text[col + 1] == `/` {
+				state.block_comment_depth--
+				col += 2
+				continue
+			}
+			col++
+			continue
+		}
+		if col + 1 < line_text.len && c == `/` && line_text[col + 1] == `/` {
+			return line_text.len
+		}
+		if col + 1 < line_text.len && c == `/` && line_text[col + 1] == `*` {
+			state.block_comment_depth = 1
+			col += 2
+			continue
+		}
+		if c in [`r`, `c`] && col + 1 < line_text.len
+			&& (line_text[col + 1] == `"` || line_text[col + 1] == `'`) {
+			state.raw_string = c == `r`
+			col = scan_literal_identifier_occurrences(line_text, line_idx, col + 1, enc, mut state, mut occ)
+			continue
+		}
+		// A lifetime name is an identifier occurrence: rename and references
+		// must see it, while the marker itself is not a string quote. Only the
+		// current line is scanned, so a `'` opening a continuation line falls
+		// back to the previous line's trailing delimiter (`[` or `,` of a
+		// multiline generic list) instead of looking like a string opener.
+		if c == `'` {
+			mut prev_nonspace := previous_nonspace_byte(line_text, col)
+			if prev_nonspace == 0 {
+				prev_nonspace = state.prev_trailer
+			}
+			_, life_end := lifetime_at(line_text, col, prev_nonspace)
+			if life_end > col {
+				if !state.skip_identifiers {
+					add_identifier_occurrence(line_text, line_idx, col + 1, life_end, enc, mut occ)
+				}
+				col = life_end
+				continue
+			}
+		}
+		if c == `"` || c == `'` || c == 96 {
+			col =
+				scan_literal_identifier_occurrences(line_text, line_idx, col, enc, mut state, mut occ)
+			continue
+		}
+		if c == `{` {
+			if state.interpolations.len > 0 {
+				last := state.interpolations.len - 1
+				state.interpolations[last].brace_depth++
+			}
+			col++
+			continue
+		}
+		if c == `}` && state.interpolations.len > 0 {
+			last := state.interpolations.len - 1
+			if state.interpolations[last].brace_depth == 0 {
+				interpolation := state.interpolations.pop()
+				state.quote = interpolation.quote
+			} else {
+				state.interpolations[last].brace_depth--
+			}
+			col++
+			continue
+		}
+		if is_ident_char(c) {
+			ident_start := col
+			col++
+			for col < line_text.len && is_ident_char(line_text[col]) {
+				col++
+			}
+			if !state.skip_identifiers {
+				add_identifier_occurrence(line_text, line_idx, ident_start, col, enc, mut occ)
+			}
+			continue
+		}
+		col++
+	}
+	return col
+}
+
+// lines, but only allocate occurrences and convert columns on candidate lines.
+fn extract_declaration_occurrences(lines []string, candidates []DocumentSymbol, enc PositionEncoding) map[string][]TokenOccurrence {
+	mut occ := map[string][]TokenOccurrence{}
+	mut state := OccurrenceScanState{}
+	mut next := 0
+	for i, line in lines {
+		if next == candidates.len { break }
+		state.skip_identifiers = i != candidates[next].selection_range.start.line
+		scan_code_identifier_occurrences(line, i, 0, enc, mut state, mut occ)
+		trailer := line_trailer_byte(line)
+		if trailer >= 0 { state.prev_trailer = trailer }
+		for next < candidates.len && candidates[next].selection_range.start.line <= i {
+			next++
+		}
+	}
+	return occ
+}
+
 // extract_identifier_occurrences returns every identifier occurrence in `content`
 // grouped by name, positioned in `enc` units, derived from `lex_v_source`'s
 // token stream instead of a hand-rolled scanner. Identifiers and keywords keep
@@ -389,6 +568,11 @@ fn extract_identifier_occurrences(content string, enc PositionEncoding) map[stri
 	mut occ := map[string][]TokenOccurrence{}
 	tokens, _ := lex_v_source(content)
 	for t in tokens {
+		// A malformed/unterminated input can lex a token whose line is outside
+		// [0, lines.len); degrade gracefully rather than panic (review C12).
+		if t.line < 0 || t.line >= lines.len {
+			continue
+		}
 		line_text := lines[t.line]
 		tstart := t.start
 		tend := t.start + t.len
@@ -1325,11 +1509,16 @@ mut:
 	// finished and awaiting its merge. A directory leaves it when the request
 	// thread merges the refresh's result, which is what makes a directory's
 	// refresh happen once per stale generation however many requests asked.
-	outstanding     map[string]bool
-	results         []IndexRefreshResult
-	worker_running  bool
-	worker_started  bool
-	worker_done     chan bool
+	outstanding    map[string]bool
+	results        []IndexRefreshResult
+	worker_running bool
+	worker_started bool
+	worker_done    chan bool
+	// wake carries one token per batch of finished refreshes to the request
+	// thread, which is otherwise blocked reading the client: see
+	// wait_for_next_message. It is buffered so a worker that finishes while the
+	// request thread is busy leaves the notification for the next wait.
+	wake            chan bool = chan bool{cap: 1}
 	stopped         bool
 	workers_started u64
 	refreshes       u64
@@ -1404,6 +1593,9 @@ fn (mut scheduler IndexRefreshScheduler) publish_result(result IndexRefreshResul
 	scheduler.refreshes++
 	scheduler.reindexed_files += u64(result.reindexed)
 	scheduler.skipped_files += u64(result.skipped_files)
+	// Wake the request thread so it merges this result even when the client
+	// sends nothing else: an idle session must not keep a finished walk unmerged.
+	scheduler.wake.try_push(true)
 }
 
 // take_results hands the finished refreshes over, clears them, and releases the
@@ -1689,8 +1881,16 @@ fn (mut app App) run_recursive_index_refresh(job IndexRefreshJob) IndexRefreshRe
 // index, which is why the worker never writes the index itself.
 fn (mut app App) apply_index_refresh_results() {
 	mut scheduler := app.index_refresh or { return }
+	mut merged := false
 	for mut result in scheduler.take_results() {
 		app.merge_index_refresh(mut result)
+		merged = true
+	}
+	if merged {
+		// Lenses resolved before this walk merged read as "Find references";
+		// ask the editor to resolve them again now that the index can answer.
+		// One refresh per merged batch is enough.
+		app.request_code_lens_refresh()
 	}
 }
 
