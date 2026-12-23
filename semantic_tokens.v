@@ -171,15 +171,126 @@ fn (mut app App) handle_semantic_tokens(request Request) Response {
 	lines := content.split_into_lines()
 	raw_tokens := convert_tokens_to_encoding(tokenize_v_source_for_mode(mut app, uri, content, mode), lines, app.position_encoding)
 	encoded := encode_semantic_tokens(raw_tokens)
+	tokens := app.remember_semantic_tokens(uri, encoded)
+	if uri in app.open_files && u64(content.len) <= index_max_file_bytes && uri in app.semantic_token_snapshots {
+		app.last_token_source = SemanticTokenSource{
+			uri:       uri
+			content:   content
+			mode:      mode
+			encoding:  app.position_encoding
+			result_id: tokens.result_id or { '' }
+		}
+	}
 	return Response{
 		id:     request.id
-		result: app.remember_semantic_tokens(uri, encoded)
+		result: tokens
 	}
 }
 
+// Editors can request both a full update and the visible range of a buffer.
+// Borrow the last full result from the delta history, retaining at most one
+// bounded source for exact comparisons across edits and configuration changes.
+struct SemanticTokenSource {
+	uri       string
+	content   string
+	mode      string
+	encoding  PositionEncoding
+	result_id string
+}
+
+fn (mut app App) forget_semantic_tokens(uri string) {
+	app.semantic_token_snapshots.delete(uri)
+	if source := app.last_token_source {
+		if source.uri == uri {
+			app.last_token_source = none
+		}
+	}
+}
+
+fn (app &App) current_token_data(uri string, content string, mode string) ?[]int {
+	source := app.last_token_source or { return none }
+	if source.uri != uri || source.mode != mode || source.encoding != app.position_encoding
+		|| source.content != content {
+		return none
+	}
+	snapshot := app.semantic_token_snapshots[uri] or { return none }
+	if snapshot.result_id != source.result_id {
+		return none
+	}
+	return snapshot.data
+}
+
+// range_close_bound returns the inclusive index of the last line that must be fed
+// to lex+facts+classify so a textDocument/semanticTokens/range request never pays
+// for lines past its end line, while not mis-lexing an in-range token that sits
+// inside a multi-line construct (block comment, string, interpolation, attribute)
+// straddling the boundary. It lexes a growing prefix; whenever the resulting lexical
+// state still has a construct open at the boundary, it extends one line and re-lexes,
+// stopping once the construct closes (or the document ends). For the common case
+// (nothing straddles) it returns `end_line` unchanged, so only the requested prefix
+// is processed. Returning a bound past the file's last line means the construct never
+// closed there: the range then degrades to a full prefix, still no more than the file.
+fn range_close_bound(lines_all []string, end_line int) int {
+	mut bound := if end_line < 0 { 0 } else { end_line }
+	if bound >= lines_all.len {
+		return lines_all.len - 1
+	}
+	for {
+		_, st := lex_v_lines(lines_all[..bound + 1])
+		open := st.in_block_comment || st.string_quote != 0 || st.interpolations.len > 0
+			|| st.attribute_depth > 0
+		if open && bound + 1 < lines_all.len {
+			bound++
+			continue
+		}
+		return bound
+	}
+}
+
+// tokenize_v_source_for_range serves textDocument/semanticTokens/range by running the
+// heavy lex+facts+classify stages only over the document prefix through `last_line`
+// (plus any lines needed to close a boundary-straddling multi-line construct), so a
+// large-file viewport range request never pays full-document cost. Coordinates stay
+// ABSOLUTE: the fed line slice is a prefix of the document, so each token's `line`
+// equals its real line in the original buffer, and the caller encodes against the full
+// `lines`. This path deliberately bypasses `serve_merged_tokens` and `sem_doc_cache`,
+// which are keyed on the FULL content fingerprint and hold a full-document StageLocal:
+// a truncated model must not displace (and corrupt) that cache contract.
+fn (mut app App) tokenize_v_source_for_range(uri string, content string, mode string, last_line int) []SemToken {
+	lines := content.split_into_lines()
+	if last_line < 0 || last_line >= lines.len {
+		// Degenerate/malformed end line: fall back to the full pipeline (worst case).
+		return tokenize_v_source_for_mode(mut app, uri, content, mode)
+	}
+	bound := range_close_bound(lines, last_line)
+	bounded := lines[..bound + 1]
+	app.sem_range_lexed_lines += u64(bounded.len)
+	lexed, _ := lex_v_lines(bounded)
+	mut import_aliases := map[string]bool{}
+	import_items := parse_import_aliases(content)
+	for alias, _ in import_items {
+		import_aliases[alias] = true
+	}
+	facts := build_file_facts(bounded, lexed)
+	mut state := build_classify_state(facts, import_aliases, facts.labels)
+	mut local := classify_v_tokens(bounded, lexed, mut state)
+	if mode == 'syntax' {
+		local = local.filter(it.type_idx in [sem_tok_keyword, sem_tok_comment, sem_tok_string,
+			sem_tok_number, sem_tok_macro])
+	}
+	s := StageLocal{
+		lines:          bounded
+		facts:          facts
+		import_aliases: import_items
+		local:          local
+	}
+	return resolve_local(mut app, uri, content, mode, &s)
+}
+
 // handle_semantic_tokens_range handles textDocument/semanticTokens/range.
-// It tokenizes the full document but only encodes tokens within the requested range,
-// which reduces payload size for large files.
+// It tokenizes only through the range's end line (keeping absolute coordinates) and
+// encodes only tokens within the requested range, so both the processing cost and the
+// payload shrink for large files.
 fn (mut app App) handle_semantic_tokens_range(request Request) Response {
 	params := json2.decode[SemanticTokensRangeParams](request.params) or {
 		$if debug {
@@ -208,11 +319,15 @@ fn (mut app App) handle_semantic_tokens_range(request Request) Response {
 		}
 	}
 	lines := content.split_into_lines()
-	raw_tokens := convert_tokens_to_encoding(tokenize_v_source_for_mode(mut app, uri, content, mode), lines, app.position_encoding)
 	start_line := params.range.start.line
 	start_char := params.range.start.char
 	end_line := params.range.end.line
 	end_char := params.range.end.char
+	// Tokenize only through the range's end line (heavy lex+facts+classify stop
+	// at `end_line`; a boundary-straddling multi-line construct extends the bound
+	// just enough to close it), keeping every token's line absolute so encoding
+	// against the full `lines` and delta-encoding below match the full document.
+	raw_tokens := convert_tokens_to_encoding(app.tokenize_v_source_for_range(uri, content, mode, end_line), lines, app.position_encoding)
 	// semanticTokens/range must return only tokens inside the requested range, so
 	// bound by character on the boundary lines too — not just by line. A token at
 	// (line, start) is kept when its start position is >= the range start and <

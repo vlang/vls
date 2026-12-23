@@ -214,6 +214,7 @@ mut:
 	sem_cache_request_seq               u64                           // LRU recency for the semantic-token cache
 	sem_model_scheduler                 ?&SemModelScheduler           // Item 3 background model warmer (sem_model.v)
 	sem_request_path_builds             u64                           // Item 3 cold builds on the request path (observability/proof)
+	sem_range_lexed_lines               u64                           // lines lexed+facts+classified by semanticTokens/range (observability/proof)
 	sem_resolve_scheduler               ?&SemModelScheduler           // Item 4 background app-aware resolve ticket (sem_model.v)
 	sem_resolved_cache                  map[string]SemResolved        // Item 4 published app-aware resolve, keyed by uri (sem_model.v)
 	sem_resolve_requests                map[string]SemResolveRequest  // Item 4 pending resolve tickets, keyed by uri (sem_model.v)

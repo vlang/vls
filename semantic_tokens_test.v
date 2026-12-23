@@ -1453,3 +1453,207 @@ fn build_file_facts_for_tok(content string) FileFacts {
 	tokens, _ := lex_v_source(content)
 	return build_file_facts(lines, tokens)
 }
+
+// range_keep mirrors handle_semantic_tokens_range's character-boundary predicate so a
+// test can compare range output against the full-document output filtered the same way.
+fn range_keep(line int, start int, start_line int, start_char int, end_line int, end_char int) bool {
+	return (line > start_line || (line == start_line && start >= start_char))
+		&& (line < end_line || (line == end_line && start < end_char))
+}
+
+// RangeDecoded is one decoded semantic token from the LSP delta encoding, used only by
+// the range tests below (kept local to this file so it never collides with the other
+// test files' decoders when the whole module is compiled together).
+struct RangeDecoded {
+mut:
+	line   int
+	start  int
+	length int
+	type   int
+	mods   int
+}
+
+// range_decode expands the delta-encoded LSP token array into absolute (line, start,
+// length, type, mod) tuples, mirroring encode_semantic_tokens's delta math.
+fn range_decode(data []int) []RangeDecoded {
+	mut out := []RangeDecoded{}
+	mut line := 0
+	mut start := 0
+	for i := 0; i + 4 < data.len; i += 5 {
+		line += data[i]
+		start = if data[i] == 0 { start + data[i + 1] } else { data[i + 1] }
+		out << RangeDecoded{
+			line:   line
+			start:  start
+			length: data[i + 2]
+			type:   data[i + 3]
+			mods:   data[i + 4]
+		}
+	}
+	return out
+}
+
+// A large-file viewport range request must not run the heavy lex+facts+classify stages
+// over the whole document. `sem_range_lexed_lines` is incremented by
+// tokenize_v_source_for_range with the number of lines it actually fed to those stages,
+// so a small range over a big file must record far fewer lines than the document has.
+fn test_range_request_does_not_tokenize_the_whole_document() {
+	uri := 'file:///vls_range_zoom.v'
+	mut sb := 'module m\n'
+	// ~500 function bodies, so a full-document tokenize would classify thousands of lines.
+	for i in 0 .. 500 {
+		sb += 'fn f${i}(x int) int {\n\treturn x + ${i}\n}\n'
+	}
+	content := sb
+	lines := content.split_into_lines()
+	assert lines.len > 400, 'setup: big file expected, got ${lines.len} lines'
+
+	doc := TextDocumentIdentifier{ uri: uri }
+	span := LSPRange{
+		start: Position{ line: 0, char: 0 }
+		end:   Position{ line: 3, char: 0 }
+	}
+	mut app := App{
+		position_encoding: .utf8
+		open_files:        {
+			uri: content
+		}
+	}
+	req := Request{
+		params: json2.encode(SemanticTokensRangeParams{ text_document: doc, range: span })
+	}
+	resp := app.handle_semantic_tokens_range(req)
+	assert resp.result is SemanticTokens
+	range_tok := resp.result as SemanticTokens
+	range_decoded := range_decode(range_tok.data)
+	// The requested viewport is 4 lines, so the bounded pipeline must not have touched
+	// anywhere near the full document. A generous loose bound keeps this robust to the
+	// character-boundary filter while still proving it is not whole-document cost.
+	assert app.sem_range_lexed_lines < u64(lines.len) / 4, 'range lexed ${app.sem_range_lexed_lines} lines of ${lines.len}'
+	assert range_decoded.len > 0, 'small viewport still yields in-range tokens'
+	for t in range_decoded {
+		assert t.line >= 0 && t.line <= 3, 'range token line ${t.line} is within the 4-line viewport'
+	}
+}
+
+// Every IN-RANGE token from the range handler must match the full-document handler:
+// absolute coordinates (line/start/length) and classification identical to the full
+// document result filtered to the same range. This proves truncation neither shifts
+// coordinates (absolute) nor re-classifies an in-range token.
+fn test_range_tokens_match_full_document_for_in_range_lines() {
+	uri := 'file:///vls_range_stack.v'
+	content := 'module demo\n\n' +
+		'struct Point {\n\tx int\n\ty int\n}\n' +
+		'pub fn (p Point) norm() f64 {\n\treturn f64(p.x * p.x)\n}\n' +
+		'fn main() {\n\tmut p := Point{ x: 3, y: 4 }\n\thash := p.norm()\n}\n'
+	doc := TextDocumentIdentifier{ uri: uri }
+
+	mut app := App{
+		position_encoding: .utf8
+		open_files:        {
+			uri: content
+		}
+	}
+	full_resp := app.handle_semantic_tokens(Request{
+		params: json2.encode(SemanticTokensParams{ text_document: doc })
+	})
+	full := full_resp.result as SemanticTokens
+	full_decoded := range_decode(full.data)
+
+	for span in [LSPRange{Position{2, 0}, Position{6, 0}}, LSPRange{Position{6, 4}, Position{9, 0}},
+		LSPRange{Position{9, 0}, Position{11, 0}}, LSPRange{Position{8, 0}, Position{8, 20}}] {
+		range_resp := app.handle_semantic_tokens_range(Request{
+			params: json2.encode(SemanticTokensRangeParams{ text_document: doc, range: span })
+		})
+		range_tok := range_resp.result as SemanticTokens
+		range_decoded := range_decode(range_tok.data)
+		mut expected := []RangeDecoded{}
+		for t in full_decoded {
+			if range_keep(t.line, t.start, span.start.line, span.start.char, span.end.line,
+				span.end.char) {
+				expected << t
+			}
+		}
+		assert range_decoded.len == expected.len, 'span ${span}: got ${range_decoded.len}, want ${expected.len}'
+		for i in 0 .. range_decoded.len {
+			assert range_decoded[i].line == expected[i].line, 'span ${span}: line ${range_decoded[i]} vs ${expected[i]}'
+			assert range_decoded[i].start == expected[i].start, 'span ${span}: start ${range_decoded[i]} vs ${expected[i]}'
+			assert range_decoded[i].length == expected[i].length, 'span ${span}: len ${range_decoded[i]} vs ${expected[i]}'
+			assert range_decoded[i].type == expected[i].type, 'span ${span}: type ${range_decoded[i]} vs ${expected[i]}'
+			assert range_decoded[i].mods == expected[i].mods, 'span ${span}: mods ${range_decoded[i]} vs ${expected[i]}'
+		}
+	}
+}
+
+// A multi-line construct (block comment, then a multi-line string) straddling the
+// range's end line must keep its in-range tokens correctly classified, and keep
+// absolute coordinates, so truncation never mis-lexes an in-range token.
+fn test_range_boundary_straddling_multi_line_construct_classifies_in_range() {
+	uri := 'file:///vls_range_straddle.v'
+	content := 'module demo\n' +
+		'/* block comment\n' +
+		'   still a comment\n' +
+		'   */ comment ends\n' +
+		'fn main() {\n' +
+		'\ts := "multi\n' +
+		'\t still inside\n' +
+		'\t closes"\n' +
+		'\tprintln(s)\n' +
+		'}\n'
+	doc := TextDocumentIdentifier{ uri: uri }
+
+	mut app := App{
+		position_encoding: .utf8
+		open_files:        {
+			uri: content
+		}
+	}
+	full_resp := app.handle_semantic_tokens(Request{
+		params: json2.encode(SemanticTokensParams{ text_document: doc })
+	})
+	full := full_resp.result as SemanticTokens
+	full_decoded := range_decode(full.data)
+
+	// Both viewports end in the middle of a boundary-straddling construct: the block
+	// comment spans lines 1-3 (end of the range is line 2, the `*/` is on line 3), and
+	// the multi-line string spans lines 5-7 (end of the range is line 6, the closing
+	// `"` is on line 7). Truncation must extend through the closing line so an in-range
+	// token inside the construct keeps its comment/string classification.
+	for span in [LSPRange{Position{1, 0}, Position{3, 0}}, LSPRange{Position{6, 0}, Position{7, 0}}] {
+		range_resp := app.handle_semantic_tokens_range(Request{
+			params: json2.encode(SemanticTokensRangeParams{ text_document: doc, range: span })
+		})
+		range_tok := range_resp.result as SemanticTokens
+		range_decoded := range_decode(range_tok.data)
+		mut expected := []RangeDecoded{}
+		for t in full_decoded {
+			if range_keep(t.line, t.start, span.start.line, span.start.char, span.end.line,
+				span.end.char) {
+				expected << t
+			}
+		}
+		assert range_decoded.len == expected.len, 'span ${span}: got ${range_decoded.len}, want ${expected.len}'
+		for i in 0 .. range_decoded.len {
+			assert range_decoded[i].line == expected[i].line, 'span ${span} token ${i} line ${range_decoded[i].line} != ${expected[i].line}'
+			assert range_decoded[i].start == expected[i].start, 'span ${span} token ${i} start ${range_decoded[i].start} != ${expected[i].start}'
+			assert range_decoded[i].length == expected[i].length, 'span ${span} token ${i} len ${range_decoded[i].length} != ${expected[i].length}'
+			assert range_decoded[i].type == expected[i].type, 'span ${span} token ${i} type ${range_decoded[i].type} != ${expected[i].type}'
+			assert range_decoded[i].mods == expected[i].mods, 'span ${span} token ${i} mods ${range_decoded[i].mods} != ${expected[i].mods}'
+		}
+		// The first range covers only the block-comment content inside the viewport
+		// (lines 1-2, pure comment text); the second covers only the string continuation
+		// line 6 (a pure `string_text` run). Each must keep its construct classification.
+		if span.end.line == 3 {
+			assert range_decoded.len > 0
+			for t in range_decoded {
+				assert t.type == sem_tok_comment, 'in-range block-comment token classified ${t.type}, want comment'
+			}
+		}
+		if span.end.line == 7 {
+			assert range_decoded.len > 0
+			for t in range_decoded {
+				assert t.type == sem_tok_string, 'in-range string token classified ${t.type}, want string'
+			}
+		}
+	}
+}
