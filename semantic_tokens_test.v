@@ -1,5 +1,6 @@
 module main
 
+import json2
 import os
 
 // V interpolates only `${expr}` in strings; an unbraced `$name` is plain text
@@ -1326,4 +1327,129 @@ fn test_repro_imported_enum_member_is_enum_member() {
 		}
 	}
 	assert found, 'Ba.value occurred on line 5: ${tokens}'
+}
+
+fn test_cached_ranges_rebase_the_first_token_without_mutating_delta_history() {
+	uri := 'file:///vls_range_probe.v'
+	source := "module probe\nfn hello() {\n\tprintln('🚀') // comment\n\tprintln(123)\n}"
+	doc := TextDocumentIdentifier{ uri: uri }
+	full := Request{ params: json2.encode(SemanticTokensParams{ text_document: doc }) }
+	for enc in [PositionEncoding.utf8, .utf16, .utf32] {
+		mut app := App{
+			position_encoding: enc
+			open_files:        {
+				uri: source
+			}
+		}
+		mode := app.semantic_tokens_mode_for_uri(uri)
+		initial := app.handle_semantic_tokens(full).result as SemanticTokens
+		assert initial.data.len > 0
+		assert app.current_token_data(uri, source, mode) != none
+		assert app.current_token_data(uri, source, 'syntax') == none
+		for span in [LSPRange{Position{0, 0}, Position{5, 0}},
+			LSPRange{Position{2, 4}, Position{2, 14}}, LSPRange{Position{2, 8}, Position{3, 1}},
+			LSPRange{Position{1, 3}, Position{3, 4}}, LSPRange{Position{1, 3}, Position{1, 3}},
+			LSPRange{Position{7, 0}, Position{8, 0}}] {
+			request := Request{
+				params: json2.encode(SemanticTokensRangeParams{ text_document: doc, range: span })
+			}
+			mut fresh := App{
+				position_encoding: enc
+				open_files:        {
+					uri: source
+				}
+			}
+			got := app.handle_semantic_tokens_range(request).result as SemanticTokens
+			expected := fresh.handle_semantic_tokens_range(request).result as SemanticTokens
+			assert got.data == expected.data
+			assert app.semantic_token_snapshots[uri].data == initial.data
+		}
+		next := app.handle_semantic_tokens(full).result as SemanticTokens
+		assert next.data == initial.data
+		assert next.result_id != initial.result_id
+		app.open_files[uri] = source.replace('123', '123456')
+		assert app.current_token_data(uri, app.open_files[uri], mode) == none
+		app.position_encoding = if enc == .utf8 { .utf16 } else { .utf8 }
+		assert app.current_token_data(uri, source, mode) == none
+		app.forget_semantic_tokens(uri)
+		assert app.last_token_source == none
+		assert uri !in app.semantic_token_snapshots
+	}
+}
+
+// C2: `mut`, `pub`, `struct` and `union` used as a field NAME (a member literally
+// named the keyword, e.g. `struct S { mut int }`) are field declarations with the
+// <declaration> modifier — never the section label nor an anonymous inline type.
+// The `struct`/`union` field names live on a UNION/STRUCT body whose decl
+// keyword differs, so each field-name token is the single occurrence of its word
+// on its line.
+fn test_keyword_named_mut_pub_struct_union_fields_are_fields() {
+	content := 'struct S { mut int pub string union f64 }\n' +
+		'union U { struct bool }\n' +
+		'struct T { x struct { a int } }\n' +
+		'fn f(p struct { y int }) int { return p.y }\n' +
+		'fn g(p struct { z int }) int {\n\treturn p.z\n}\n' +
+		'fn main() {\n\ts := S{}\n\t_ = s.mut\n\tu := U{}\n\t_ = u.struct\n}\n'
+	lines := content.split_into_lines()
+	tokens := tokenize_v_source(content)
+	// Field NAME declarations: `mut`/`pub`/`union` on line 0, `struct` on line 1.
+	for name, line in {
+		'mut':    0
+		'pub':    0
+		'union':  0
+		'struct': 1
+	} {
+		toks := sem_em_find(tokens, lines, line, name)
+		assert toks.len == 1, '${name}@l${line} decl present, got ${toks.len}: ${tokens}'
+		assert toks[0].type_idx == sem_tok_field, 'keyword-named field ${name} is a field, got ${toks[0].type_idx}: ${tokens}'
+		assert toks[0].mod_bits & sem_mod_declaration != 0, '${name} carries <declaration>'
+	}
+	// The field TYPES are types, not fields (scoped to the declaration lines).
+	for tyname, line in {
+		'int':    0
+		'string': 0
+		'f64':    0
+		'bool':   1
+	} {
+		toks := tokens.filter(it.line == line && it.type_idx == sem_tok_type
+			&& lines[it.line][it.start..it.start + it.length] == tyname)
+		assert toks.len == 1, 'expected one ${tyname}@l${line} type token, got ${toks.len}: ${tokens}'
+	}
+	// The anonymous inline field TYPE (`x struct { a int }`) still highlights its
+	// `x` and inner `a` as fields, not as a struct/union keyword named field.
+	x := sem_em_find(tokens, lines, 2, 'x')
+	assert x.len == 1 && x[0].type_idx == sem_tok_field, 'anon field x is a field: ${x}'
+	a := sem_em_find(tokens, lines, 2, 'a')
+	assert a.len == 1 && a[0].type_idx == sem_tok_field, 'anon inner a is a field: ${a}'
+	// The signature-anon parameter body (`p struct { z int }`) keeps `z` a field.
+	z := sem_em_find(tokens, lines, 4, 'z')
+	assert z.len == 1 && z[0].type_idx == sem_tok_field, 'sig-anon z is a field: ${z}'
+	// Dotted uses of the keyword-named fields stay `field` after resolve.
+	resolved := sem_em_resolve(content)
+	mut su := sem_em_find(resolved, lines, 9, 'mut')
+	assert su.len == 1 && su[0].type_idx == sem_tok_field, 's.mut is field: ${su}'
+	su = sem_em_find(resolved, lines, 11, 'struct')
+	assert su.len == 1 && su[0].type_idx == sem_tok_field, 'u.struct is field: ${su}'
+}
+
+// C3: a loop over a typed array whose element type is module-qualified
+// (`for p in []g.Point{}`) binds `p` with the FULL dotted element type, so a
+// reader later types the receiver against `g.Point`, not the bare `g` module
+// segment. This is the file-facts-level guarantee behind the semantic-token
+// resolution; the module-qualified receiver resolution itself lives in the
+// resolver (covered by sem_resolve_test.v).
+fn test_for_in_dotted_element_type_use_is_field() {
+	facts := build_file_facts_for_tok('fn f() { for p in []g.Point{} {} }\n')
+	p := facts.binding_at('p', 0, 13) or {
+		assert false, 'loop element p not bound'
+		return
+	}
+	assert p.typ == 'g.Point', 'dotted element type is g.Point, got "${p.typ}"'
+}
+
+// Helper: build FileFacts from a source string (used by the C3 test above).
+fn build_file_facts_for_tok(content string) FileFacts {
+	lines := content.split_into_lines()
+	tokens, _ := lex_v_source(content)
+	return build_file_facts(lines, tokens)
 }

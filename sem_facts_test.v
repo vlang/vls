@@ -909,3 +909,89 @@ fn test_parenthesized_primitive_constructor_is_typed() {
 	}
 	assert x.typ == 'int', 'a primitive paren constructor is typed, got ${x.typ}'
 }
+
+// C2: keyword-named fields inside a named type body must be recorded as real
+// fields. `mut`, `pub`, `struct` and `union` at a field-name position (a member
+// literally named the keyword) are routed into member handling, while a
+// `mut:`/`pub mut:` section label and an anonymous inline `x struct { }` field
+// TYPE keep their structural meaning (the `mut:` section still records the
+// fields under it).
+fn test_build_file_facts_keyword_named_fields() {
+	content := 'struct S {\n\tmut int\n\tpub string\n\tstruct bool\n\tunion f64\n\tmut: x int\n\ty int\n}\n'
+	lines, tokens := facts_tokens(content)
+	facts := build_file_facts(lines, tokens)
+	mut tf := ?TypeFacts(none)
+	for t in facts.types {
+		if t.name == 'S' {
+			tf = t
+		}
+	}
+	s := tf or {
+		assert false, 'S type not found'
+		return
+	}
+	names := s.members.map(it.name)
+	assert 'mut' in names, 'field literally named mut recorded, members: ${names}'
+	assert 'pub' in names, 'field literally named pub recorded, members: ${names}'
+	assert 'struct' in names, 'field literally named struct recorded, members: ${names}'
+	assert 'union' in names, 'field literally named union recorded, members: ${names}'
+	// The mut:/x/y members are also present (x,y under the mut: section).
+	assert 'x' in names, 'mut: section field x recorded, members: ${names}'
+	assert 'y' in names, 'mut: section field y recorded, members: ${names}'
+}
+
+// C2 companion: each keyword-named field is a `.field` member (never an
+// anonymous inline type body or the section label).
+fn test_build_file_facts_keyword_named_fields_are_field_kind() {
+	content := 'struct S { mut int pub string struct bool union f64 }\n'
+	facts := sem_facts_for(content)
+	mut tf := ?TypeFacts(none)
+	for t in facts.types {
+		if t.name == 'S' {
+			tf = t
+		}
+	}
+	s := tf or {
+		assert false, 'S type not found'
+		return
+	}
+	for name in ['mut', 'pub', 'struct', 'union'] {
+		mut found := false
+		for m in s.members {
+			if m.name == name {
+				found = true
+				assert m.kind == .field, '${name} is a field, got ${m.kind}'
+			}
+		}
+		assert found, '${name} recorded as a field member'
+	}
+}
+
+// C5: a c-style / range-loop `for i := 0; i < n; i++` declares `i` as an
+// immutable local in the loop scope, even though the lexer splits `:=` into `:`
+// then `=`. Previously the single-token `':='` compare could never match, so `i`
+// was never bound.
+fn test_build_file_facts_for_init_declares_local() {
+	content := 'fn f() {\n\tfor i := 0; i < 10; i++ {\n\t\t_ = i\n\t}\n}\n'
+	facts := sem_facts_for(content)
+	i := facts.binding_at('i', 2, 6) or {
+		assert false, 'for-init i is not bound; the `:=` was not recognized as a decl'
+		return
+	}
+	assert i.kind == .local, 'for-init i is a local, got ${i.kind}'
+	assert !i.mutable, 'for-init i is immutable'
+	assert i.decl_line == 1, 'i declares at the for-init, got line ${i.decl_line}'
+}
+
+// C3: a typed-array RHS whose element type is module-qualified (`[]geom.Point{}`)
+// yields the full dotted element type, so a loop element's `.field` receiver
+// resolves against `geom.Point`, not just the `geom` module segment. The bound
+// element `p` carries `typ == "geom.Point"`.
+fn test_build_file_facts_for_in_dotted_element_type() {
+	facts := sem_facts_for('fn f() { for p in []geom.Point{} {} }\n')
+	p := facts.binding_at('p', 0, 13) or {
+		assert false, 'loop element p not bound'
+		return
+	}
+	assert p.typ == 'geom.Point', 'dotted element type is geom.Point, got "${p.typ}"'
+}

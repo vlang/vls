@@ -778,17 +778,44 @@ fn (mut b FactBuilder) on_keyword(i int, tok LexToken, text string) {
 	// `union U { match int }`) lexes as a keyword, so it never reaches
 	// `on_identifier`'s field-member path. Route such a keyword at a field-name
 	// position into the same member handling so the facts record it as a field,
-	// exactly like the enum-value branch above. Section labels (`mut`/`pub`) and
-	// an anonymous inline struct/union field TYPE are kept out so they keep their
-	// own meaning (see the match below); every other keyword at a field-name
-	// position is a genuinely keyword-named field.
+	// exactly like the enum-value branch above. `mut`/`pub`/`struct`/`union` are
+	// the harder cases: each can be a keyword-named FIELD (`struct S { mut int }`
+	// — a member literally named `mut`) OR keep its own structural meaning — a
+	// `:`/`pub mut:` section label (handled in handle_mut_keyword/handle_pub_keyword
+	// below) or an anonymous inline struct/union field TYPE (`x struct { ... }`,
+	// where `is_struct_field_name` is false because the preceding `x` was just
+	// registered as a field name). So a keyword is a field name here exactly when
+	// it sits at a field-name position AND (for `mut`/`pub`) is not a section
+	// label, or (for `struct`/`union`) is not the `{`-opening anon-type keyword.
 	if b.in_type_decl
 		&& b.type_kind in [.struct_, .interface_]
-		&& b.brace_depth == b.type_decl_brace + 1
-		&& text !in ['mut', 'pub', 'struct', 'union']
-		&& b.is_struct_field_name(i) {
-		b.handle_type_member(i, tok, text)
-		return
+		&& b.brace_depth == b.type_decl_brace + 1 {
+		mut keyword_field := false
+		if text in ['mut', 'pub'] {
+			// A `mut`/`pub` field name has a type after it (`{ mut int }`); a
+			// section label is followed by `:` (`mut:`, `pub:`, `pub mut:`). The
+			// label forms fall through to the match below which sets
+			// struct_mut_section; anything else at a field-name position is a
+			// field literally named the keyword.
+			n := b.next_non_comment_idx(i)
+			is_label := n >= 0 && b.tokens[n].kind == .punct && b.token_text(b.tokens[n]) == ':'
+			keyword_field = b.is_struct_field_name(i) && !is_label
+		} else if text in ['struct', 'union'] {
+			// A keyword-named field has a type after it (`{ union int }`); an
+			// anonymous inline field TYPE is the `x struct {`/`x union {` form,
+			// where this keyword is followed by `{` and is not a field-name
+			// position. The anon form keeps its meaning in the match below
+			// (start_anon_type / start_sig_anon_type).
+			n := b.next_non_comment_idx(i)
+			is_anon_type := n >= 0 && b.tokens[n].kind == .punct && b.token_text(b.tokens[n]) == '{'
+			keyword_field = b.is_struct_field_name(i) && !is_anon_type
+		} else if b.is_struct_field_name(i) {
+			keyword_field = true
+		}
+		if keyword_field {
+			b.handle_type_member(i, tok, text)
+			return
+		}
 	}
 	match text {
 		'module' {
@@ -1587,8 +1614,18 @@ fn (mut b FactBuilder) handle_type_member(i int, tok LexToken, text string) {
 		}
 	}
 	if text == 'pub' {
-		// pub mut: or pub:
-		return
+		// `pub:`/`pub mut:` are section labels and stop here; a `pub` followed by
+		// a type token is a field literally named `pub` (`struct S { pub int }`)
+		// and continues to the member match below.
+		if next := b.next_non_comment(i) {
+			ntxt := b.token_text(next)
+			if next.kind == .punct && ntxt == ':' {
+				return
+			}
+			if next.kind == .keyword && ntxt == 'mut' {
+				return
+			}
+		}
 	}
 
 	// skip section labels like `pub:` `mut:` `__global:` forms are not here
@@ -2717,7 +2754,9 @@ fn (mut b FactBuilder) add_for_bindings(for_idx int, brace_idx int, scope_idx in
 			// check for `ident :=` (c-style / range index) - add as local (immutable) only if in simple for-init
 			n := b.next_non_comment(j) or { break }
 			ntxt := b.token_text(n)
-			if n.kind == .punct && ntxt == ':=' {
+			// The lexer emits `:=` as `:` then `=` (two punct tokens), so a single
+			// `':='` token never appears; next_is_assign recognizes both forms.
+			if n.kind == .punct && ntxt in [':', ':='] && b.next_is_assign(j) {
 				// make sure this is a for-init decl (before ';' or 'in' or '{')
 				prev := b.prev_non_comment(j) or { t }
 				pptxt := b.token_text(prev)
@@ -2831,7 +2870,29 @@ fn (b &FactBuilder) for_in_element_type(in_idx int, brace_idx int) string {
 		// element type this cheap pass cannot know, so it resolves to ''.
 		if saw_typed_array {
 			if t.kind == .identifier {
-				return txt
+				// A typed-array element type can be module-qualified
+				// (`[]geom.Point{...}`). Consume the full dotted name so the
+				// loop element's receiver resolves against `geom.Point`, not
+				// just the `geom` module segment, mirroring how fn_param_type_after
+				// / import handling consume `.ident` segments.
+				mut name := txt
+				mut jj := j
+				mut l := 0
+				for jj + 1 < brace_idx && jj + 1 < b.tokens.len && l < 20 {
+					dt := b.tokens[jj + 1]
+					if dt.kind == .punct && b.token_text(dt) == '.' {
+						still := jj + 2
+						if still < brace_idx && still < b.tokens.len
+							&& b.tokens[still].kind == .identifier {
+							name += '.' + b.token_text(b.tokens[still])
+							jj = still
+							l++
+							continue
+						}
+					}
+					break
+				}
+				return name
 			}
 			if t.kind == .punct && (txt == '&' || txt == '?' || txt == '*') {
 				j++
