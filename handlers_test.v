@@ -16902,6 +16902,11 @@ fn test_cov_classify_identifier_and_dot_helpers() {
 	assert is_method_declaration_identifier('fn (u User) save()', 12), 'method name after receiver'
 	assert !is_method_declaration_identifier('fn (u User) save()', 0), 'fn keyword is not the method'
 	assert !is_method_declaration_identifier('fn main()', 3), 'plain fn has no receiver'
+	// C8: a `fn (` inside a string or `//` comment before the real declaration is
+	// skipped; the real `fn (receiver) name(` is still found.
+	assert index_fn_open_outside_quotes('"cb fn (a int)" fn (u User) save()') == 16, 'quoted fn ( is skipped (offset 16)'
+	assert index_fn_open_outside_quotes('// note fn (here) fn (u User) save()') == -1, 'comment fn ( is skipped'
+	assert is_method_declaration_identifier("'cb fn (a int)' fn (u User) save()", 28), 'method after earlier quoted fn ( still detected'
 	aliases := map[string]bool{}
 	assert classify_v_identifier_at('fn main() {}', 0, 2, 'fn', aliases) == sem_tok_keyword, 'keyword'
 	assert classify_v_identifier_at('x := User{}', 5, 9, 'User', aliases) == sem_tok_type, 'uppercase type'

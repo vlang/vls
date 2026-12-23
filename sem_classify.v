@@ -88,7 +88,14 @@ fn classify_v_tokens(lines []string, lexed []LexToken, mut state ClassifyState) 
 	// It is balanced across the whole token stream (not per line), mirrors how
 	// attribute_parens/interpolation_depth are tracked, and is independent of
 	// the `@[...]` attribute bookkeeping (which uses .attribute tokens).
+	//
+	// `open_struct` runs in lockstep with `opens`: it records, for each open
+	// delimiter, whether a `{` opens a struct/composite literal body (`User{`)
+	// rather than a function-body / control-flow brace (`fn ...() {`, `if c {`,
+	// `for {`). The field-label/binding logic uses it to tell a struct-literal
+	// field key from a statement-level goto label (see the `.identifier` branch).
 	mut opens := []u8{}
+	mut open_struct := []bool{}
 	for t in lexed {
 		line := lines[t.line]
 		end := t.start + t.len
@@ -114,7 +121,16 @@ fn classify_v_tokens(lines []string, lexed []LexToken, mut state ClassifyState) 
 				// a bare variable, and both must not inherit the token type or modifier of a
 				// same-named mutable/parameter/receiver binding.
 				is_field_label := occurrence_is_field_label(line, end) && word !in v_keywords
+				// A `{` that opens a struct/composite literal (it follows a type
+				// name) marks every `name:` inside its body as a struct-field key,
+				// never as a goto label. The goto-label set is collected
+				// file-globally and unqualified, so without this guard a struct
+				// field key that merely shares a name with some `goto <name>`
+				// elsewhere would be wrongly re-highlighted as a goto label.
+				innermost_is_struct_literal := opens.len > 0 && opens.last() == `{`
+					&& (open_struct[opens.len - 1] || false)
 				is_goto_label := is_field_label && word in state.goto_label_names
+					&& !innermost_is_struct_literal
 				// The binding in scope for this occurrence, used to decide parameter,
 				// receiver, mutable and constant annotations from the FileFacts model.
 				// Field/goto labels never resolve to a binding.
@@ -222,8 +238,14 @@ fn classify_v_tokens(lines []string, lexed []LexToken, mut state ClassifyState) 
 						}
 					}
 					// Builtin types and functions come from the default library
-					// unless they are used as a member (after a `.`).
+					// unless they are user declarations shadowing the builtin
+					// name or used as a member (after a `.`). A file that declares
+					// a top-level function/type of the same name owns that name:
+					// both its declaration and the uses of the user binding must
+					// not be annotated default_library. Only genuine unscoped
+					// builtin uses (`x := free` with no user `fn free`) keep it.
 					if previous_nonspace_byte(line, t.start) != `.`
+						&& !file_declares_top_level(state.facts, word)
 						&& ((tok_type == sem_tok_type && word in v_builtin_types)
 							|| (tok_type == sem_tok_function && word in v_builtins)) {
 						mod_bits |= sem_mod_default_library
@@ -337,10 +359,17 @@ fn classify_v_tokens(lines []string, lexed []LexToken, mut state ClassifyState) 
 					match line[t.start] {
 						`{`, `(` {
 							opens << line[t.start]
+							// Mark a `{` that opens a struct/composite literal body
+							// (`User{`, `&pkg.Type{`) so its `name:` keys are not
+							// mistaken for goto labels. `(` openers are never a
+							// struct literal.
+							open_struct << (line[t.start] == `{`
+								&& opener_is_struct_literal(line, t.start))
 						}
 						`}`, `)` {
 							if opens.len > 0 {
 								_ = opens.pop()
+								_ = open_struct.pop()
 							}
 						}
 						else {}
@@ -790,8 +819,100 @@ fn find_matching_paren(line string, open int) int {
 	return -1
 }
 
+// file_declares_top_level reports whether the classification file itself
+// declares a bare top-level function or a type named `word`. A user declaration
+// of a builtin name shadows the default-library builtin, so its declaration and
+// uses of that user binding must not carry the `default_library` modifier (which
+// is otherwise decided purely lexically by membership in v_builtins /
+// v_builtin_types). Methods (receiver-bound functions) are excluded, because a
+// bare builtin-named call still refers to the builtin when the name is only a
+// receiver method, not a top-level declaration.
+fn file_declares_top_level(facts FileFacts, word string) bool {
+	for f in facts.functions {
+		if f.name == word && f.receiver_type == '' {
+			return true
+		}
+	}
+	for t in facts.types {
+		if t.name == word {
+			return true
+		}
+	}
+	return false
+}
+
+// opener_is_struct_literal reports whether the `{` at byte column `col` of
+// `line` opens a struct/composite literal body (`User{`, `pkg.Type{`, `&User{`,
+// `[]Pixel{`) rather than a function-body or control-flow brace (`fn ...() {`,
+// `if c {`, `for {`, `else {`). It mirrors the struct_literal_type_before
+// convention: the brace is preceded by an identifier chain whose final segment
+// starts with a capital (V's type-name convention). Classification uses it so a
+// struct-field key inside the literal is never read as a statement-level goto
+// label, which was possible because the goto-label set is file-global and
+// unqualified.
+fn opener_is_struct_literal(line string, col int) bool {
+	if col <= 0 || col >= line.len || line[col] != `{` {
+		return false
+	}
+	mut txt := line[..col].trim_right(' \t')
+	if txt.len > 0 && txt[txt.len - 1] == `&` {
+		txt = txt[..txt.len - 1].trim_right(' \t')
+	}
+	name := trailing_selector(txt)
+	if name == '' {
+		return false
+	}
+	short := name.all_after_last('.')
+	return short.len > 0 && short[0].is_capital()
+}
+
+// index_fn_open_outside_quotes returns the byte index of the first `fn (` on
+// `line` that appears OUTSIDE a string/rune literal and OUTSIDE a `//` line
+// comment, or -1 when there is none. is_method_declaration_identifier used to
+// take `line.index('fn (')`, the first literal match regardless of quoting, so a
+// string or comment containing `fn (` before the real method declaration shifted
+// the offset and mis-detected the method (a method named after a builtin was
+// then read as a bare `function` with `default_library`). Scanning quote/comment
+// aware keeps the offset on the real declaration. Quote handling mirrors
+// find_matching_paren: double-quoted, single-quoted and backtick literals.
+fn index_fn_open_outside_quotes(line string) int {
+	mut i := 0
+	for i < line.len {
+		c := line[i]
+		if c == `\\` && i + 1 < line.len {
+			i += 2
+			continue
+		}
+		if c == `'` || c == `"` || c == 96 {
+			q := c
+			mut j := i + 1
+			for j < line.len && line[j] != q {
+				if line[j] == `\\` {
+					j++
+				}
+				j++
+			}
+			i = j + 1
+			continue
+		}
+		// Nothing after a `//` comment on the line is code.
+		if c == `/` && i + 1 < line.len && line[i + 1] == `/` {
+			return -1
+		}
+		if c == `f` && i + 3 < line.len && line[i + 1] == `n` && line[i + 2] == ` `
+			&& line[i + 3] == `(` {
+			return i
+		}
+		i++
+	}
+	return -1
+}
+
 fn is_method_declaration_identifier(line string, start int) bool {
-	fn_offset := line.index('fn (') or { return false }
+	fn_offset := index_fn_open_outside_quotes(line)
+	if fn_offset < 0 {
+		return false
+	}
 	receiver_open := fn_offset + 3
 	receiver_close := find_matching_paren(line, receiver_open)
 	if receiver_close < 0 {

@@ -503,6 +503,68 @@ fn test_field_struct_literal_key_is_field() {
 	}
 }
 
+// C6: a struct-literal field key that shares a name with a file-global goto
+// label stays a field; it must never be re-highlighted as a goto label. The
+// goto label set is collected file-globally and unqualified, so the classifier
+// recognises the enclosing `{` as a struct-literal brace (preceded by a type
+// name) and keeps the field key a `field`, while the neighbouring real goto
+// label and `goto` use are untouched.
+fn test_goto_label_name_is_not_stolen_from_struct_field_key() {
+	content := 'struct User {\n\tskip int\n}\nfn main() {\n\tgoto skip\n\tskip:\n\tu := User{ skip: 1 }\n}\n'
+	lines := content.split_into_lines()
+	tokens := tokenize_v_source(content)
+	// The struct-literal field key `skip` on line 6 stays a field.
+	field := sem_em_find(tokens, lines, 6, 'skip')
+	assert field.len == 1, 'struct-literal field key present, got ${field.len}: ${tokens}'
+	assert field[0].type_idx == sem_tok_field, 'field key is field, got ${field[0].type_idx}'
+	// The real goto label declaration on line 5 is still a bare variable.
+	label := sem_em_find(tokens, lines, 5, 'skip')
+	assert label.len == 1, 'goto label present, got ${label.len}'
+	assert label[0].type_idx == sem_tok_variable && label[0].mod_bits == 0, 'goto label is a bare variable'
+	// The `goto skip` use on line 4 stays a variable.
+	use := sem_em_find(tokens, lines, 4, 'skip')
+	assert use.len == 1 && use[0].type_idx == sem_tok_variable, 'goto use is a variable'
+}
+
+// C7: a plain user top-level function that shadows a builtin name (`fn free()`)
+// is not `default_library` at its declaration or at uses of the user binding,
+// while a genuine unscoped builtin use (`print`) still is.
+fn test_user_function_shadowing_builtin_is_not_default_library() {
+	content := 'fn free() {}\nfn main() {\n\tfree()\n\tx := print\n}\n'
+	lines := content.split_into_lines()
+	tokens := tokenize_v_source(content)
+	// The user `fn free` declaration on line 0 is not default_library.
+	decl := sem_em_find(tokens, lines, 0, 'free')
+	assert decl.len == 1, 'free decl present, got ${decl.len}'
+	assert decl[0].mod_bits & sem_mod_default_library == 0, 'user free decl is not default_library'
+	// The use of the user binding `free()` on line 2 is not default_library.
+	use := sem_em_find(tokens, lines, 2, 'free')
+	assert use.len == 1, 'free use present, got ${use.len}'
+	assert use[0].mod_bits & sem_mod_default_library == 0, 'user free use is not default_library'
+	// A genuine unscoped builtin use (`print`) keeps default_library.
+	bt := sem_em_find(tokens, lines, 3, 'print')
+	assert bt.len == 1 && bt[0].mod_bits & sem_mod_default_library != 0, 'unscoped builtin print keeps default_library'
+}
+
+// C8: a literal `fn (` inside a string or `//` comment that appears BEFORE the
+// real `fn (receiver Type) name(` on the method line must not redirect
+// is_method_declaration_identifier's offset. The method (named after a builtin,
+// `free`) stays a `method`, never a bare `function` + default_library.
+fn test_method_after_quoted_fn_paren_on_line_is_method() {
+	// The physical line has a string containing `fn (` before the real
+	// declaration. is_method_declaration_identifier reads the whole line for the
+	// method-name token, so this proves the quote-aware scan skips the string's
+	// `fn (` and still lands on the real `fn (f Foo) free(`.
+	content := "x := 'cb fn (a int)' fn (f Foo) free() {}\n"
+	lines := content.split_into_lines()
+	tokens := tokenize_v_source(content)
+	// `free` on line 0 is a method, not a bare function.
+	decl := sem_em_find(tokens, lines, 0, 'free')
+	assert decl.len == 1, 'free meth decl present, got ${decl.len}: ${tokens}'
+	assert decl[0].type_idx == sem_tok_method, 'free is a method, got ${decl[0].type_idx}'
+	assert decl[0].mod_bits & sem_mod_default_library == 0, 'method free is not default_library'
+}
+
 // A named-arg key in a `[params]`-struct call (`build(width: 4, height: 2)`) is
 // `parameter` — it maps to the struct's parameter — because the key lives inside
 // a `( ... )` group, unlike a struct-literal key.
