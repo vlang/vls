@@ -871,6 +871,38 @@ fn (mut app App) static_function_return_type(uri string, content string, type_na
 	return ''
 }
 
+// ImportedStaticFnSignatures is one declaring file's memoized fn→return-type
+// map, keyed by the file's content fingerprint. `imported_static_function_return_type`
+// consults it before re-parsing a file, so repeated static calls into the same
+// imported module that has not changed reuse the parsed signatures instead of
+// paying a full file parse each time.
+struct ImportedStaticFnSignatures {
+	fingerprint int
+mut:
+	by_name map[string]string
+}
+
+// static_signatures_for returns the fn→return-type map of `indexed_uri`,
+// memoizing it on the App keyed by the declaring file's content fingerprint. A
+// subsequent call for the same unchanged file returns the cached map without
+// re-parsing the source.
+fn (mut app App) static_signatures_for(indexed_uri string, fingerprint int) map[string]string {
+	if cached := app.imported_static_fn_signatures[indexed_uri] {
+		if cached.fingerprint == fingerprint {
+			return cached.by_name
+		}
+	}
+	mut by_name := map[string]string{}
+	if source := app.index_source_for(indexed_uri) {
+		parse_fn_signatures_into(source, '', mut by_name)
+	}
+	app.imported_static_fn_signatures[indexed_uri] = ImportedStaticFnSignatures{
+		fingerprint: fingerprint
+		by_name:     by_name
+	}
+	return by_name
+}
+
 // imported_static_function_return_type returns what `alias.Type.method(...)`
 // returns, resolved from the imported module's in-memory index. It mirrors
 // static_function_return_type for a type declared in another (imported) module:
@@ -885,25 +917,29 @@ fn (mut app App) imported_static_function_return_type(uri string, content string
 		return ''
 	}
 	app.ensure_dir_shallow_indexed(dir)
-	normalized_dir := normalized_index_path(dir)
 	expected_module := module_path.all_after_last('.')
 	prefix := '${type_name}.'
 	mut return_types := map[string]bool{}
-	for indexed_uri, entry in app.symbol_index {
-		if normalized_index_path(os.dir(uri_to_path(indexed_uri))) != normalized_dir
-			|| entry.module_name != expected_module {
+	// Only files in the imported module's directory can declare `Type.method`,
+	// so iterate that directory's index bucket (via `indexed_uris_in_dir`) rather
+	// than the whole `symbol_index`. Parse each declaring file's fn signatures
+	// once per call (`static_signatures_for` memoizes them by content fingerprint),
+	// so a static call into an imported module never scans the whole index, never
+	// re-parses the same file per candidate symbol, and re-parses a file only when
+	// its content actually changed.
+	for indexed_uri in app.indexed_uris_in_dir(dir) {
+		entry := app.symbol_index[indexed_uri] or { continue }
+		if entry.module_name != expected_module {
 			continue
 		}
+		signatures := app.static_signatures_for(indexed_uri, entry.fingerprint)
 		for symbol in entry.doc_symbols {
 			if symbol.kind != sym_kind_function || !symbol.name.starts_with(prefix)
 				|| symbol.name.all_after(prefix) != method_name
 				|| !source_declaration_is_public(indexed_uri, symbol, app) {
 				continue
 			}
-			source := app.index_source_for(indexed_uri) or { continue }
-			mut source_index := map[string]string{}
-			parse_fn_signatures_into(source, '', mut source_index)
-			if return_type := source_index[symbol.name] {
+			if return_type := signatures[symbol.name] {
 				return_types[return_type] = true
 			}
 		}
@@ -1286,6 +1322,31 @@ fn (mut app App) expression_type(uri string, content string, expr string, positi
 	return typ
 }
 
+// split_line_at returns the idx-th line of `content` exactly as
+// `content.split('\n')[idx]` would, but without allocating the full line array.
+// Callers that need a single line from a provisional member token use this so
+// the type-inference path never materializes every line just to read one.
+fn split_line_at(content string, idx int) ?string {
+	if idx < 0 {
+		return none
+	}
+	mut line := 0
+	mut start := 0
+	for i := 0; i < content.len; i++ {
+		if content[i] == `\n` {
+			if line == idx {
+				return content[start..i]
+			}
+			line++
+			start = i + 1
+		}
+	}
+	if line == idx {
+		return content[start..content.len]
+	}
+	return none
+}
+
 // operand_type reads the operand at the start of `text`, and returns its type and
 // what follows it.
 fn (mut app App) operand_type(uri string, content string, text string, position Position) (string, string) {
@@ -1391,70 +1452,70 @@ fn (mut app App) operand_type(uri string, content string, text string, position 
 		// position instead of re-scanning the file from line 0 per provisional
 		// member token. `bindings_visible_at` is an indexed `visible_bindings_at`
 		// walk on the warm FileFacts, so it never runs the O(n) line rescan.
-		pos_line := content.split('\n')[position.line] or { return app.infer_binding_type_at_position(uri, content, name, position), rest }
+		pos_line := split_line_at(content, position.line) or { return app.infer_binding_type_at_position(uri, content, name, position), rest }
 		byte_col := encoded_col_to_byte(pos_line, position.char, app.position_encoding)
 		if !app.bindings_visible_at(uri, content, position.line, byte_col).any(it.name == name) {
 			mut member_end := 1
-		for member_end < rest.len && is_ident_char(rest[member_end]) {
-			member_end++
-		}
-		member := rest[1..member_end]
-		after := rest[member_end..]
-		if member != '' && name in parse_import_aliases(content) {
-			// `time.now()`, `geo.Point{}`, `geo.Meters(2)`
-			qualified := '${name}.${member}'
-			if after.starts_with('(') || after.starts_with('{') {
-				closing := if after[0] == `(` { `)` } else { `}` }
-				close := matching_delimiter(after, 0, after[0], closing)
-				if close < 0 {
-					return '', text
-				}
-				if is_type_name(member) {
-					return qualified, after[close + 1..]
-				}
-				if after[0] == `(` {
-					return app.function_return_type_raw(uri, content, qualified), after[close + 1..]
-				}
+			for member_end < rest.len && is_ident_char(rest[member_end]) {
+				member_end++
 			}
-			// `geo.Point.origin()`, `ma.DeviceConfig.new()`: a static-method
-			// call on an imported type. Resolve the method's return type from the
-			// imported module's index so a `:=` bound local keeps the owner's
-			// type and its `mut:` fields stay mutable (`cfg.data_callback = 1` on
-			// a `ma.DeviceConfig.new()` local). Falls through unresolved when the
-			// method is not an indexed public static function of the type.
-			if after.starts_with('.') && is_type_name(member) {
-				mut m_end := 1
-				for m_end < after.len && is_ident_char(after[m_end]) {
-					m_end++
+			member := rest[1..member_end]
+			after := rest[member_end..]
+			if member != '' && name in parse_import_aliases(content) {
+				// `time.now()`, `geo.Point{}`, `geo.Meters(2)`
+				qualified := '${name}.${member}'
+				if after.starts_with('(') || after.starts_with('{') {
+					closing := if after[0] == `(` { `)` } else { `}` }
+					close := matching_delimiter(after, 0, after[0], closing)
+					if close < 0 {
+						return '', text
+					}
+					if is_type_name(member) {
+						return qualified, after[close + 1..]
+					}
+					if after[0] == `(` {
+						return app.function_return_type_raw(uri, content, qualified), after[close + 1..]
+					}
 				}
-				method := after[1..m_end]
-				rest_after := after[m_end..]
-				if method != '' && rest_after.starts_with('(') {
-					close := matching_delimiter(rest_after, 0, `(`, `)`)
-					if close >= 0 {
-						typ := app.imported_static_function_return_type(uri, content, name, member, method)
-						if typ != '' {
-							return typ, rest_after[close + 1..]
+				// `geo.Point.origin()`, `ma.DeviceConfig.new()`: a static-method
+				// call on an imported type. Resolve the method's return type from the
+				// imported module's index so a `:=` bound local keeps the owner's
+				// type and its `mut:` fields stay mutable (`cfg.data_callback = 1` on
+				// a `ma.DeviceConfig.new()` local). Falls through unresolved when the
+				// method is not an indexed public static function of the type.
+				if after.starts_with('.') && is_type_name(member) {
+					mut m_end := 1
+					for m_end < after.len && is_ident_char(after[m_end]) {
+						m_end++
+					}
+					method := after[1..m_end]
+					rest_after := after[m_end..]
+					if method != '' && rest_after.starts_with('(') {
+						close := matching_delimiter(rest_after, 0, `(`, `)`)
+						if close >= 0 {
+							typ := app.imported_static_function_return_type(uri, content, name, member, method)
+							if typ != '' {
+								return typ, rest_after[close + 1..]
+							}
 						}
 					}
 				}
+				return '', text
 			}
-			return '', text
-		}
-		if member != '' && is_type_name(name) {
-			// `Color.red`, `Color.first()`, `Point.origin()`
-			if after.starts_with('(') {
-				close := matching_delimiter(after, 0, `(`, `)`)
-				if close < 0 {
-					return '', text
+			if member != '' && is_type_name(name) {
+				// `Color.red`, `Color.first()`, `Point.origin()`
+				if after.starts_with('(') {
+					close := matching_delimiter(after, 0, `(`, `)`)
+					if close < 0 {
+						return '', text
+					}
+					return app.static_function_return_type(uri, content, name, member), after[close + 1..]
 				}
-				return app.static_function_return_type(uri, content, name, member), after[close + 1..]
+				if app.type_declaration(uri, content, name).kind == 'enum' {
+					return name, after
+				}
+				return '', text
 			}
-			if app.type_declaration(uri, content, name).kind == 'enum' {
-				return name, after
-			}
-			return '', text
-		}
 		}
 	}
 	lines := content.split_into_lines()

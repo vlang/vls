@@ -144,10 +144,11 @@ mut:
 	index_incomplete_scopes                     map[string]bool              // Index walks that could not finish
 	index_walk_budget                           int // Test seam: file ceiling for one project walk, 0 = index_max_files
 	index_walk_byte_budget                      u64 // Test seam: total disk bytes indexed per walk, 0 = platform budget
-	vlib_fn_cache                               map[string]map[string]string // Per-vlib-module fn→return-type index (immutable during a session)
-	vlib_doc_cache                              map[string]map[string]string // Per-vlib-dir symbol→doc index, built once per directory
-	vlib_doc_warm_result                        ?chan VlibDocMap             // Builtin doc index prepared during initialize
-	vlib_doc_warm_dir                           string                       // Directory the warm result belongs to
+	vlib_fn_cache                               map[string]map[string]string          // Per-vlib-module fn→return-type index (immutable during a session)
+	imported_static_fn_signatures               map[string]ImportedStaticFnSignatures // Per-declaring-file fn→return-type memo, fingerprint-keyed (see expression_types.v)
+	vlib_doc_cache                              map[string]map[string]string          // Per-vlib-dir symbol→doc index, built once per directory
+	vlib_doc_warm_result                        ?chan VlibDocMap                      // Builtin doc index prepared during initialize
+	vlib_doc_warm_dir                           string                      // Directory the warm result belongs to
 	expression_type_depth                       int                         // Nesting of expression_type, which a binding's declaration re-enters
 	line_info_mode                              LineInfoMode                // How the configured `v` reaches the `-line-info` checker (see interop.v)
 	line_info_probe_done                        bool                        // A line-info request completed, so later misses may run async

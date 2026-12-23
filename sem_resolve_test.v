@@ -3609,3 +3609,64 @@ fn test_semantic_tokens_static_method_ctor_mut() {
 	}
 	assert ok, 'static-method-ctor, literal, and conversion data_callback are all property+mutable'
 }
+
+// sem_tok_p4_static is an imported module declaring a public static function
+// `Point.origin()`, so `imported_static_function_return_type` can resolve a
+// `g.Point.origin()` call through the in-memory index.
+const sem_tok_p4_static = 'module geom
+
+pub struct Point {
+pub mut:
+	x int
+	y int
+}
+
+pub fn Point.origin() Point {
+	return Point{}
+}
+'
+
+// test_imported_static_function_return_type_memo_no_reparse proves the parsed
+// fn→return-type signatures of a declaring file are memoized by content
+// fingerprint, so a repeated static call into an already-parsed imported module
+// does NOT re-parse the file. After the first call memoizes the signatures, we
+// corrupt the cached return type; the second call must serve the corrupted value
+// unchanged, which can only happen if it hit the memo instead of re-parsing the
+// file (a re-parse would recompute the real return type and overwrite the
+// sentinel).
+fn test_imported_static_function_return_type_memo_no_reparse() {
+	root := sem_tok_p4_dir_for('imported_static')
+	defer {
+		os.rmdir_all(root) or {}
+	}
+	mut f := &App{
+		text:       ''
+		open_files: map[string]string{}
+	}
+	os.mkdir_all(root) or { panic('mkdir root: ${err}') }
+	os.write_file(os.join_path(root, 'v.mod'), "Module { name: 'sem_tok_p4_static' }\n") or {
+		panic('write v.mod: ${err}')
+	}
+	geom_dir := os.join_path(root, 'geom')
+	os.mkdir_all(geom_dir) or { panic('mkdir geom: ${err}') }
+	geom_path := os.join_path(geom_dir, 'geom.v')
+	os.write_file(geom_path, sem_tok_p4_static) or { panic('write geom.v: ${err}') }
+	geom_uri := path_to_uri(geom_path)
+	f.symbol_index[geom_uri] = build_index_entry(sem_tok_p4_static, f.position_encoding,
+		sem_tok_p4_static.hash())
+	main_uri := path_to_uri(os.join_path(root, 'main.v'))
+	main_content := 'module main\n\nimport geom as g\n\nfn main() {\n\tp := g.Point.origin()\n}\n'
+	// First call parses `geom.v` and memoizes its signatures.
+	r1 := f.imported_static_function_return_type(main_uri, main_content, 'g', 'Point', 'origin')
+	assert r1 == 'g.Point', 'static method resolves: ${r1}'
+	// The memo now holds the parsed signatures for the declaring file.
+	assert geom_uri in f.imported_static_fn_signatures, 'signatures memoized after first call'
+	// Corrupt the cached by_name map. If the second call re-parsed the file it
+	// would recompute the real return type and overwrite the sentinel; keeping
+	// it proves the memo was hit and the file was NOT re-parsed on the repeat.
+	mut cached := f.imported_static_fn_signatures[geom_uri]
+	cached.by_name['Point.origin'] = 'sentinel_marker'
+	f.imported_static_fn_signatures[geom_uri] = cached
+	r2 := f.imported_static_function_return_type(main_uri, main_content, 'g', 'Point', 'origin')
+	assert r2 == 'sentinel_marker', 'second call served from memo, no re-parse (got ${r2})'
+}
