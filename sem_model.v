@@ -43,15 +43,17 @@ struct SemModelRequest {
 }
 
 // SemResolved is one background-computed app-aware resolve of a document's
-// StageLocal, held against its source fingerprint and the index generation it
-// was computed for. The main thread copies it into sem_doc_cache only when both
-// still match, exactly like SemModelWarm — so the resolve worker never writes to
-// the request loop's own maps.
+// StageLocal, held against its source fingerprint, the per-URI buffer-edit
+// generation it was scheduled for, and the app's index generation its snapshot
+// was captured against. The main thread copies it into sem_doc_cache only when
+// all three still match, exactly like SemModelWarm — so the resolve worker never
+// writes to the request loop's own maps.
 struct SemResolved {
-	fingerprint int
-	generation  u64
-	ready_at    i64
-	tokens      []SemToken
+	fingerprint      int
+	generation       u64 // per-URI buffer-edit generation at schedule time
+	index_generation u64 // app.index_generation the snapshot was captured against
+	ready_at         i64
+	tokens           []SemToken
 }
 
 // SemResolveRequest is the newest pending app-aware resolve for one URI. It
@@ -384,17 +386,19 @@ fn (mut s SemModelScheduler) resolve_publish(uri string, request SemResolveReque
 	}
 	if s.generations[uri] == request.generation {
 		s.resolve_done[uri] = SemResolved{
-			fingerprint: request.fingerprint
-			generation:  request.generation
-			ready_at:    time.now().unix_milli()
-			tokens:      tokens
+			fingerprint:      request.fingerprint
+			generation:       request.generation
+			index_generation: request.snapshot.index_generation
+			ready_at:         time.now().unix_milli()
+			tokens:           tokens
 		}
 	}
 }
 
 // resolve_take_done consumes a finished app-aware resolve whose fingerprint and
-// generation still match, returning none when there is none or it is stale. It
-// is the main-thread get from the worker, mirroring `sem_model_take`.
+// generations (per-URI buffer-edit and snapshot index) still match, returning
+// none when there is none or it is stale. It is the main-thread get from the
+// worker, mirroring `sem_model_take`.
 fn (mut app App) resolve_take_done(uri string, content string) ?[]SemToken {
 	if mut s := app.sem_resolve_scheduler {
 		fingerprint := content.hash()
@@ -403,7 +407,14 @@ fn (mut app App) resolve_take_done(uri string, content string) ?[]SemToken {
 			s.mutex.unlock()
 			return none
 		}
-		if r.fingerprint != fingerprint || r.generation != app.index_generation {
+		// Fully-matching check: fingerprint unchanged, the per-URI buffer-edit
+		// generation is current (no edit or drop_sem_resolve bump moved on), and
+		// the index generation the worker's snapshot was captured against is still
+		// current (no index move while the resolve was in flight). Only then is
+		// the result consumed; otherwise it is dropped as stale.
+		if r.fingerprint != fingerprint
+			|| r.generation != s.generations[uri]
+			|| r.index_generation != app.index_generation {
 			s.mutex.unlock()
 			return none
 		}

@@ -367,3 +367,125 @@ fn test_sem_model_cancel_mid_debounce_does_not_hang() {
 	app.cancel_all_scheduled_models()
 	assert app.sem_model_scheduler or { &SemModelScheduler{} }.stopped, 'scheduler is marked stopped'
 }
+
+// sem_resolve_cache_app builds the minimal App the resolve-ticket seam needs:
+// a sem model scheduler, a sem resolve scheduler, and a fixed index generation.
+// Unlike `sem_cache_app`, it installs `sem_resolve_scheduler` so the
+// `schedule_sem_resolve` / `resolve_publish` / `resolve_take_done`/ handoff can
+// be exercised directly, deterministically under the mutex.
+fn sem_resolve_cache_app() &App {
+	mut app := sem_cache_app()
+	app.sem_resolve_scheduler = new_sem_model_scheduler()
+	return app
+}
+
+// seed_sem_resolve_done plants a finished resolve into the scheduler's done map
+// under the mutex (bypassing the async worker) so a test can call
+// `resolve_take_done` deterministically. It also sets the per-URI buffer-edit
+// generation to match the seeded token's `generation`, mirroring the live flow
+// where schedule_sem_resolve bumps the generation and resolve_publish stores a
+// token with that same generation.
+fn seed_sem_resolve_done(mut app App, uri string, content string, index_generation u64) {
+	mut s := app.sem_resolve_scheduler or {
+		assert false, 'sem_resolve_cache_app must install a resolve scheduler'
+		return
+	}
+	fingerprint := content.hash()
+	gen := u64(7)
+	s.mutex.lock()
+	s.generations[uri] = gen
+	s.resolve_done[uri] = SemResolved{
+		fingerprint:      fingerprint
+		generation:       gen
+		index_generation: index_generation
+		ready_at:         time.now().unix_milli()
+		tokens:           [SemToken{}]
+	}
+	s.mutex.unlock()
+}
+
+// test_sem_resolve_done_matching_generation_returned is the regression for the
+// Item 4 drop: `resolve_take_done` compared the per-URI buffer-edit generation
+// (`r.generation`) against the global `app.index_generation`, so in the common
+// single-edit-no-index-refresh flow the two independent monotonic counters
+// diverged and the finished app-aware refine was silently discarded. With the
+// fix, a resolve whose per-URI generation equals `s.generations[uri]` AND whose
+// snapshot index generation equals `app.index_generation` IS returned.
+fn test_sem_resolve_done_matching_generation_returned() {
+	mut app := sem_resolve_cache_app()
+	uri := sem_cache_uri('resolve_match')
+	content := sem_cache_contents()
+	// The counters deliberately diverge: per-URI generation is 7, while the
+	// global index generation is the startup value (1). Before the fix the
+	// result was dropped because 7 != 1; now the per-URI generation is checked
+	// against `s.generations[uri]` and the snapshot index generation against
+	// `app.index_generation`.
+	index_generation := app.index_generation
+	seed_sem_resolve_done(mut app, uri, content, index_generation)
+	tokens := app.resolve_take_done(uri, content) or {
+		assert false, 'a fully-matching finished resolve must be returned'
+		return
+	}
+	assert tokens.len == 1, 'the finished app-aware resolve is returned'
+	// The matching resolve is consumed exactly once (delete-on-match semantics).
+	dropped := app.resolve_take_done(uri, content) or { []SemToken{} }
+	assert dropped.len == 0, 'a consumed resolve must not be returned twice'
+}
+
+// test_sem_resolve_done_stale_buffer_edit_rejected proves a resolve whose
+// per-URI buffer-edit generation was superseded (by an edit, or an explicit
+// `drop_sem_resolve` bump) is discarded: `resolve_take_done` compares
+// `r.generation` against the current `s.generations[uri]`.
+fn test_sem_resolve_done_stale_buffer_edit_rejected() {
+	mut app := sem_resolve_cache_app()
+	uri := sem_cache_uri('resolve_stale_edit')
+	content := sem_cache_contents()
+	seed_sem_resolve_done(mut app, uri, content, app.index_generation)
+	// An edit (or drop_sem_resolve) bumps the per-URI generation past the
+	// generation the finished resolve was computed for.
+	if mut s := app.sem_resolve_scheduler {
+		s.mutex.lock()
+		s.generations[uri] = s.generations[uri] + 1
+		s.mutex.unlock()
+	}
+	tokens := app.resolve_take_done(uri, content) or { []SemToken{} }
+	assert tokens.len == 0, 'a resolve superseded by a newer buffer edit must be rejected'
+	// The stale entry is left in place (not consumed).
+	if s := app.sem_resolve_scheduler {
+		s.mutex.lock()
+		defer {
+			s.mutex.unlock()
+		}
+		assert s.resolve_done[uri].generation != 0, 'a stale result is not deleted on rejection'
+	}
+}
+
+// test_sem_resolve_done_stale_index_move_rejected proves a resolve whose
+// snapshot was captured against an older `app.index_generation` is discarded
+// once an index move (index refresh) bumps `app.index_generation` while the
+// resolve was in flight — the cross-file member/mutability refinement must never
+// be served from a stale index.
+fn test_sem_resolve_done_stale_index_move_rejected() {
+	mut app := sem_resolve_cache_app()
+	uri := sem_cache_uri('resolve_stale_index')
+	content := sem_cache_contents()
+	seed_sem_resolve_done(mut app, uri, content, app.index_generation)
+	// An index refresh moves the global generation while the resolve is in flight.
+	app.index_generation++
+	tokens := app.resolve_take_done(uri, content) or { []SemToken{} }
+	assert tokens.len == 0, 'a resolve computed against a stale index generation must be rejected'
+}
+
+// test_sem_resolve_done_stale_fingerprint_rejected keeps the existing
+// fingerprint gate: a finished resolve for different text never satisfies a
+// `resolve_take_done` for the current content, even when the generations match.
+fn test_sem_resolve_done_stale_fingerprint_rejected() {
+	mut app := sem_resolve_cache_app()
+	uri := sem_cache_uri('resolve_stale_fp')
+	content := sem_cache_contents()
+	seed_sem_resolve_done(mut app, uri, content, app.index_generation)
+	changed := content.replace('y := x + 2', 'y := x + 100')
+	assert changed != content
+	tokens := app.resolve_take_done(uri, changed) or { []SemToken{} }
+	assert tokens.len == 0, 'a resolve for different text must be rejected on fingerprint'
+}
