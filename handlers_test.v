@@ -16944,6 +16944,28 @@ fn test_cov_interpolation_end_and_string_tokens() {
 	assert interp_toks.len == before, 'empty span appends nothing'
 }
 
+fn test_cov_interpolation_end_skips_backtick_runes() {
+	// A byte-96 (backtick) rune whose content is `{` or `}` inside a ${...} body
+	// must be consumed as a single literal character, not read as an
+	// interpolation brace. Before the fix interpolation_end did not skip it, so
+	// the `}` of a `}` rune decremented depth and closed the interpolation early,
+	// mis-lexing the rest of the line (review finding C9).
+	line := "\${string(`}`)}"
+	close := interpolation_end(line, 1, line.len)
+	assert close == 13, 'the `}` rune content must not close the interpolation early, got $close'
+	open_line := "\${string(`{`)}"
+	assert interpolation_end(open_line, 1, open_line.len) == 13, 'the `{` rune content must not open a spurious nested depth'
+
+	// The interpolation-body scanner interp_brace_end already handled the same
+	// input; verify the two scanners now agree on the close column.
+	mut st := LexState{}
+	st.interpolations << LexInterp{
+		quote: 0
+	}
+	body := 'string(`}`)}'
+	assert interp_brace_end(body, 0, body.len, mut st) == 11, 'interp_brace_end closes at the real brace after the rune'
+}
+
 fn test_cov_multiline_string_lexing() {
 	// A '…' string that spans several lines: every continuation line must lex as
 	// literal text (string_text), not as identifiers/code. This is the regression

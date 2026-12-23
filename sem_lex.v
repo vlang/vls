@@ -1169,7 +1169,7 @@ fn interpolation_end(line string, open int, to int) int {
 				continue
 			}
 		}
-		if c == `'` || c == `"` {
+		if c == `'` || c == `"` || c == 96 {
 			i++
 			for i < to && line[i] != c {
 				if line[i] == `\\` {
