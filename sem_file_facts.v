@@ -2327,13 +2327,13 @@ fn (b &FactBuilder) should_push_block_scope(i int) bool {
 			'select', 'for', 'if', 'compiletime'] {
 			return true
 		}
-		// if true {, or true {-style: prev is a literal keyword; look back for control keyword.
+		// if true {, for true {-style: prev is a literal keyword; look back for control keyword.
 		if ptxt in ['true', 'false', 'none', 'nil'] {
 			return b.header_has_control_keyword(i)
 		}
 		return false
 	}
-	// identifier/number before '{': could be if cond { / or x in arr { or struct literal Foo{.
+	// identifier/number before '{': could be if cond { / for x in arr { or struct literal Foo{.
 	// Look back for an unmatched control-flow keyword on the header.
 	if prev.kind == .identifier || prev.kind == .number || prev.kind == .string_text || prev.kind == .rune {
 		return b.header_has_control_keyword(i)
