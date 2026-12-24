@@ -770,6 +770,44 @@ fn test_fn_type_alias_params_bind_as_parameter_declaration() {
 	assert !sem_facts_fn_name(facts, 'string'), 'no phantom function named string'
 }
 
+// Bare (anonymous) parameter TYPES in a function type stay `type`, not
+// `parameter`: `type A = fn (voidptr, string)` has no parameter name, so the
+// identifiers are types. The anon-signature binding must not capture them as
+// parameter names (which would promote `type` to `parameter` in classify).
+// Named inner params (`x int`) still bind as `parameter`.
+fn test_fn_type_bare_params_stay_type_not_parameter() {
+	content := 'type A = fn (voidptr, string) bool\n' +
+		'type B = fn (cb fn (n int) int) int\n'
+	// `voidptr`/`string` are bare types in A's signature: they stay `type`.
+	assert stok(content, 0, 'voidptr').all(it.type_idx == sem_tok_type), 'fn-type bare param voidptr stays a type'
+	assert stok(content, 0, 'string').all(it.type_idx == sem_tok_type), 'fn-type bare param string stays a type'
+	// Named params keep binding as `parameter` (the intended anon path).
+	assert stok(content, 1, 'cb').any(it.type_idx == sem_tok_parameter), 'fn-typed param cb is parameter'
+	assert stok(content, 1, 'n').any(it.type_idx == sem_tok_parameter), 'inner fn param n is parameter'
+	// Bare types must not be invented as phantom function records either.
+	facts := sem_facts_for(content)
+	assert !sem_facts_fn_name(facts, 'voidptr'), 'no phantom function named voidptr'
+	assert !sem_facts_fn_name(facts, 'string'), 'no phantom function named string'
+	// A bare type with a generic-arguments group (`Node[int]`) and a
+	// module-qualified bare type (`geom.Point`) also must not bind as a
+	// parameter name: their generic/qualifier segments belong to the type, not
+	// to a parameter. `geom` is an unresolved module in this standalone string,
+	// so the resolver routes `Point` to its generic member path (field) -- the
+	// point being asserted is only that neither token is promoted to `parameter`.
+	gen := 'type C = fn (Node[int], geom.Point) bool\n'
+	assert stok(gen, 0, 'Node').all(it.type_idx == sem_tok_type), 'fn-type generic bare param Node stays a type'
+	assert stok(gen, 0, 'Node').all(it.type_idx != sem_tok_parameter), 'fn-type generic bare param Node is not a parameter'
+	assert stok(gen, 0, 'geom').all(it.type_idx != sem_tok_parameter), 'fn-type module-qualified bare param geom is not a parameter'
+	assert stok(gen, 0, 'Point').all(it.type_idx != sem_tok_parameter), 'fn-type module-qualified bare param Point is not a parameter'
+	assert !sem_facts_fn_name(sem_facts_for(gen), 'Node'), 'no phantom function named Node'
+	// A named parameter whose type is an array/fixed-array still binds as a
+	// `parameter` (the broadened bare-type guard must not swallow its type's
+	// leading `[...]` and take the name for a bare type).
+	arv := 'type D = fn (arr []int, fixed [4]byte) int\n'
+	assert stok(arv, 0, 'arr').any(it.type_idx == sem_tok_parameter), 'array-typed param arr stays a parameter'
+	assert stok(arv, 0, 'fixed').any(it.type_idx == sem_tok_parameter), 'fixed-array-typed param fixed stays a parameter'
+}
+
 // The enclosing real function's own parameters must be untouched by anon/fn-type
 // param bindings: they stay parameter+declaration, and a name that appears only
 // as an anon param must not resolve into the enclosing function's body as that

@@ -3150,6 +3150,17 @@ fn (mut b FactBuilder) handle_anon_param_ident(i int, tok LexToken, text string)
 		if !is_name_pos {
 			return
 		}
+		// A function-type parameter list may hold bare (anonymous) types with no
+		// name: `type Cb = fn (voidptr, string)`, `fn (Node[int], string)`, or
+		// `fn (geom.Point, string)`. A bare type sits in name position and is
+		// *not* followed by a separate type (its generic-args and module-qualifier
+		// segments belong to the type), whereas a real parameter name is always
+		// followed by its type. Binding such a bare type as a parameter name makes
+		// `sem_classify` upgrade it from a `type` to a `parameter` (C10). Skip
+		// binding when there is no name to bind.
+		if b.is_bare_anon_type(i) {
+			return
+		}
 		mut mutable := false
 		if prev.kind == .keyword && ptxt == 'mut' {
 			mutable = true
@@ -3168,6 +3179,59 @@ fn (mut b FactBuilder) handle_anon_param_ident(i int, tok LexToken, text string)
 		// already exists on the stack. Binding twice is harmless (map keyed).
 		b.add_binding(b.anon_scope, b.anon_params[b.anon_params.len - 1])
 	}
+}
+
+// is_bare_anon_type reports whether the identifier at `i`, already known to sit
+// in name position inside an anonymous/function-type parameter group, is in fact
+// a bare (anonymous) parameter TYPE rather than a named parameter. It consumes
+// the identifier as the root of a type expression -- optional module-qualified
+// `.ident` segments (`geom.Point`) and `[...]` generic-args groups
+// (`Node[int]`, `map[string]int`) -- and returns true only if that whole
+// expression is then followed by the enclosing group's `,`/`)` delimiter. A real
+// parameter name is always followed by its type, so a trailing type token (an
+// identifier, a keyword, a sigil, another `[`) means `i` was a name, not a type.
+fn (b &FactBuilder) is_bare_anon_type(i int) bool {
+	mut j := i + 1
+	mut limit := 0
+	for j < b.tokens.len && limit < 20 {
+		t := b.tokens[j]
+		if t.kind == .comment {
+			j++
+			limit++
+			continue
+		}
+		txt := b.token_text(t)
+		if t.kind != .punct {
+			break
+		}
+		if txt == '.' {
+			// Module qualifier: `geom.Point`. Skip the `.` and the following
+			// identifier as part of this same type.
+			if j + 1 < b.tokens.len && b.tokens[j + 1].kind == .identifier {
+				j += 2
+				limit++
+				continue
+			}
+			break
+		}
+		if txt == '[' {
+			// Generic-args group: `Node[int]`. The whole group belongs to the type.
+			j = b.skip_until_bracket_close(j)
+			limit++
+			continue
+		}
+		// Any other punct (`&`, `?`, `!`, `{`, ...) is a type token that follows
+		// a name; a bare type's own trailing delimiter has not been seen yet.
+		break
+	}
+	// A `,` or `)` right after the consumed type expression means the identifier
+	// was the whole (bare) parameter type -- there is no parameter name to bind.
+	// `j` already points one past the consumed expression (past any comments).
+	if j >= b.tokens.len {
+		return false
+	}
+	nxt := b.tokens[j]
+	return nxt.kind == .punct && b.token_text(nxt) in [',', ')']
 }
 
 // fn_param_type_after returns the declared type that follows the parameter name
