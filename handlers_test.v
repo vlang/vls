@@ -19455,3 +19455,107 @@ fn test_module_declaration_location_resolves_import_from_project_vlib() {
 	assert location.uri == path_to_uri(rand_file), 'the jump lands on rand.v'
 	assert location.range.start.line == 0, 'the jump lands on the module line'
 }
+
+const format_fallback_stub_source = "module main\n\nimport os\n\nfn main() {\n\targs := os.args[1..]\n\tif '-inprocess' in args {\n\t\teprintln('inprocess unavailable')\n\t\texit(1)\n\t}\n\tif args.len >= 3 && args[0] == 'fmt' && args[1] == '-w' {\n\t\tos.write_file(args[2], 'fn main() {}\\n') or { exit(1) }\n\t}\n}\n"
+
+fn format_fallback_build_stub(root string) string {
+	name := $if windows {
+		'vls_fmt_stub.exe'
+	} $else {
+		'vls_fmt_stub'
+	}
+	built := os.join_path(root, name)
+	if os.exists(built) {
+		return built
+	}
+	src := os.join_path(root, 'vls_fmt_stub.v')
+	must_write_file(src, format_fallback_stub_source)
+	previous := os.getenv('VLS_V_COMMAND')
+	os.unsetenv('VLS_V_COMMAND')
+	result := run_v_argv(['-o', built, src], root)
+	format_fallback_restore_env('VLS_V_COMMAND', previous)
+	if result.exit_code != 0 || !os.exists(built) {
+		os.rm(built) or {}
+		assert false, 'could not build the fake compiler: ${result.output}'
+	}
+	$if !windows {
+		os.chmod(built, 0o755) or {}
+	}
+	return built
+}
+
+fn format_fallback_restore_env(key string, previous string) {
+	if previous == '' {
+		os.unsetenv(key)
+	} else {
+		os.setenv(key, previous, true)
+	}
+}
+
+fn format_fallback_request(uri string) Request {
+	return Request{
+		id:      1
+		method:  'textDocument/formatting'
+		jsonrpc: '2.0'
+		params:  json2.encode(Params{
+			text_document: TextDocumentIdentifier{
+				uri: uri
+			}
+		},
+			escape_unicode: true
+		)
+	}
+}
+
+fn test_handle_formatting_falls_back_without_inprocess() {
+	root := os.join_path(os.temp_dir(), 'vls_fmt_fallback_${os.getpid()}_${time.now().unix_nano()}')
+	must_mkdir_all(root)
+	defer {
+		os.rmdir_all(root) or {}
+	}
+	stub := format_fallback_build_stub(root)
+	previous := os.getenv('VLS_V_COMMAND')
+	os.setenv('VLS_V_COMMAND', stub, true)
+	defer {
+		format_fallback_restore_env('VLS_V_COMMAND', previous)
+	}
+	mut app := create_test_app()
+	defer {
+		cleanup_test_app(app)
+	}
+	test_file := os.join_path(root, 'sample.v')
+	uri := path_to_uri(test_file)
+	app.open_files[uri] = 'fn main(){println(1)}'
+	response := app.handle_formatting(format_fallback_request(uri))
+	assert response.result is []TextEdit
+	edits := response.result as []TextEdit
+	assert edits.len == 1
+	assert edits[0].new_text == 'fn main() {}\n'
+}
+
+fn test_handle_formatting_failure_reports_log_message() {
+	root := os.join_path(os.temp_dir(), 'vls_fmt_fail_${os.getpid()}_${time.now().unix_nano()}')
+	must_mkdir_all(root)
+	defer {
+		os.rmdir_all(root) or {}
+	}
+	previous := os.getenv('VLS_V_COMMAND')
+	os.setenv('VLS_V_COMMAND', os.join_path(root, 'no-such-v-compiler'), true)
+	defer {
+		format_fallback_restore_env('VLS_V_COMMAND', previous)
+	}
+	mut app := create_test_app()
+	app.capture_output = true
+	defer {
+		cleanup_test_app(app)
+	}
+	test_file := os.join_path(root, 'sample.v')
+	uri := path_to_uri(test_file)
+	app.open_files[uri] = 'fn main(){println(1)}'
+	response := app.handle_formatting(format_fallback_request(uri))
+	assert response.result is []TextEdit
+	assert (response.result as []TextEdit).len == 0
+	captured := app.captured_output.join('')
+	assert captured.contains('window/logMessage'), captured
+	assert captured.contains('formatting failed'), captured
+}

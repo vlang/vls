@@ -548,6 +548,25 @@ fn build_v_fmt_args(temp_file string) []string {
 	return ['fmt', '-inprocess', '-w', temp_file]
 }
 
+// run_v_fmt prefers the lower-latency `-inprocess` formatter and falls back to
+// the standalone `v fmt -w` invocation when it fails (for example on older V
+// releases without `-inprocess`, or when its first-run compilation times out).
+// Both attempts' diagnostics are returned if the fallback also fails.
+fn run_v_fmt(temp_file string) os.Result {
+	inprocess := run_v_argv(build_v_fmt_args(temp_file), '')
+	if inprocess.exit_code == 0 {
+		return inprocess
+	}
+	fallback := run_v_argv(['fmt', '-w', temp_file], '')
+	if fallback.exit_code == 0 {
+		return fallback
+	}
+	return os.Result{
+		exit_code: fallback.exit_code
+		output:    'inprocess: ${inprocess.output}\nfallback: ${fallback.output}'
+	}
+}
+
 // build_v_run_args builds the compiler arguments used by the Run Main code lens.
 // Run Main executes the whole containing module from its working directory.
 fn build_v_run_args() []string {
@@ -3544,10 +3563,10 @@ fn (mut app App) line_info_unavailable_result(method Method, path string, line_i
 // the loop never blocks on a compiler run.
 struct LineInfoJob {
 mut:
-	snapshot &App
-	method   Method
-	request  Request
-	cancel   &CancelFlag
+	snapshot   &App
+	method     Method
+	request    Request
+	cancel     &CancelFlag
 	completion ?PendingCompletion
 }
 
@@ -3691,8 +3710,8 @@ fn run_async_line_info_job(job LineInfoJob) {
 	snap.write_response(resp)
 	if trace {
 		elapsed_ms := time.now().unix_milli() - started_ms
-		snap.send_log_message('worker method=${job.method.str()} elapsed_ms=${elapsed_ms} '
-			+ 'id=${snap.current_request_raw_id}', 4)
+		snap.send_log_message('worker method=${job.method.str()} elapsed_ms=${elapsed_ms} ' +
+			'id=${snap.current_request_raw_id}', 4)
 	}
 }
 
