@@ -5,15 +5,16 @@ module main
 import os
 import time
 
-// Stage-timing regression guard for the semantic-token pipeline (plan §7 step 6,
-// the performance admission gate). The production stages are:
+// Stage-timing regression guard for the semantic-token pipeline (the performance
+// admission gate). The production stages are:
 //
 //   S1 lex      lex_v_lines
 //   S2 facts    build_file_facts
 //   S3 classify classify_v_tokens
 //   S4 resolve  file-local `correct` (served synchronously on the request path
-//               since Item 4) / app-aware `resolve_local` (deferred to a
-//               background ticket; measured here in a no-scheduler harness).
+//               when a background app-aware resolve is scheduled) / app-aware
+//               `resolve_local` (deferred to a background ticket; measured here
+//               in a no-scheduler harness).
 //
 // `perf_regression_test.v` guards completion/watcher/snapshot hot paths but does
 // NOT measure stage timing, so this file is the dedicated stage-split gate. It
@@ -21,12 +22,12 @@ import time
 // subprocess), and order-of-magnitude asserts with wide margins so ordinary CI
 // noise cannot flake it.
 //
-// The corpus is the plan's apples-to-apples set. When the vlib sources are
-// present at their documented install paths they are read and timed exactly as
-// in the plan baseline; a missing file falls back to a synthetic source of the
-// same line scale so the gate stays runnable without a vlib checkout. Both paths
-// must hold: a superlinear S2/S3 regression would push the large files to
-// hundreds of ms or seconds, far past the bounds below (the pre-Items code
+// The corpus is an apples-to-apples set. When the vlib sources are present at
+// their documented install paths they are read and timed exactly as in the
+// baseline; a missing file falls back to a synthetic source of the same line
+// scale so the gate stays runnable without a vlib checkout. Both paths must
+// hold: a superlinear S2/S3 regression would push the large files to hundreds
+// of ms or seconds, far past the bounds below (the pre-background-path code
 // measured ~1331/3268 ms on parser.v and ~2441/6030 ms on checker.v).
 
 // sem_stage_corpus is the plan's corpus: name -> vlib path.
@@ -59,7 +60,7 @@ mut:
 	s2_facts i64
 	s3_class i64
 	s13_loc  i64 // build_stage_local (S1+S2+S3), the resolver's text-only input
-	s4_local i64 // file-local correct() served synchronously since Item 4
+	s4_local i64 // file-local correct() served synchronously on the request path
 }
 
 // sem_stage_app returns a minimal App for the in-process resolve passes. The
@@ -79,7 +80,7 @@ fn sem_stage_app() &App {
 
 // sem_stage_source loads `path` when present, else synthesizes `lines` of dense
 // V so a missing vlib checkout still exercises the scopes/bindings/classify
-// density that made S2/S3 superlinear.
+// density that made the facts/classify stages superlinear.
 fn sem_stage_source(path string, lines int) (string, int) {
 	mut content := ''
 	if path != '' && os.exists(path) {
@@ -95,7 +96,8 @@ fn sem_stage_source(path string, lines int) (string, int) {
 
 // sem_synthetic_source builds realistic V code: many small functions with nested
 // scopes, struct declarations and member accesses, so the per-token scope_at /
-// binding_at cost (the credible O(n^2) in the pre-Items code) is reproduced.
+// binding_at cost (the credible O(n^2) in the earlier, pre-background-path code)
+// is reproduced.
 fn sem_synthetic_source(lines int) string {
 	mut sb := []string{}
 	sb << 'module synth\n\n'
@@ -139,9 +141,10 @@ fn sem_stage_rounds(lines int) int {
 // sem_stage_timing_one single-shot, warm-corpus timing of the request-path
 // stages over one file: S1 lex, S2 facts, S3 classify, S1-3 local
 // (build_stage_local), and S4 file-local correct(). These are exactly the stages
-// `serve_merged_tokens` runs synchronously on the request path since Item 4 —
-// the app-aware correct_app is measured separately (it is deferred to a
-// background ticket, so it is bounded, not on the request path).
+// `serve_merged_tokens` runs synchronously on the request path when a background
+// app-aware resolve is scheduled — the app-aware correct_app is measured
+// separately (it is deferred to a background ticket, so it is bounded, not on
+// the request path).
 fn sem_stage_timing_one(name string, content string) SemStageTiming {
 	lines := content.split_into_lines()
 	mut t := SemStageTiming{
@@ -182,7 +185,7 @@ fn sem_stage_timing_one(name string, content string) SemStageTiming {
 	t.s13_loc = s13 / rounds / 1000
 
 	// S4 (file-local): the synchronous pass serve_merged_tokens runs on every
-	// request path. Pure and cheap, so it is averaged like the other stages.
+	// request path. It is pure and cheap, so it is averaged like the other stages.
 	mut app := sem_stage_app()
 	s := build_stage_local(content)
 	mut s4l := i64(0)
@@ -198,8 +201,9 @@ fn sem_stage_timing_one(name string, content string) SemStageTiming {
 // test_sem_token_stage_timing_gate runs the stage split over the corpus and
 // asserts order-of-magnitude bounds on the file-local pipeline, which is what
 // every request path serves. The app-aware S4 pass is reported and asserted to
-// terminate within a generous bound (it is deferred since Item 4, so it never
-// blocks a request; the gate's real job is holding the S2/S3 collapse).
+// terminate within a generous bound (it is deferred off the request path, so it
+// never blocks a request; the gate's real job is holding the facts/classify
+// stages to linear time).
 fn test_sem_token_stage_timing_gate() {
 	mut report := []string{}
 	report << 'STAGE-PROFILE-HEAD semantic-token pipeline by stage (single shot, warm corpus)'
@@ -211,14 +215,14 @@ fn test_sem_token_stage_timing_gate() {
 		t := sem_stage_timing_one(name, content)
 		report << '${name}  ${actual}L  S1=${t.s1_lex}  S2=${t.s2_facts}  S3=${t.s3_class}  ' +
 			'S13=${t.s13_loc}  S4local=${t.s4_local}'
-		// Admission targets (plan §7 step 1 / step 6):
+		// Admission targets:
 		//  - S1 lex stays linear and small; the bound is generous even for the
 		//    24k-line checker.
 		assert t.s1_lex <= 1500, '${name}: S1 lex took ${t.s1_lex}ms (superlinear lexer?)'
 		//  - S2+S3 must be tens of ms on the 20-30k files, not seconds. The
-		//    pre-Items code measured 1331/3268 (parser) and 2441/6030 (checker)
-		//    here; the bound sits far above the tens-of-ms target so CI noise
-		//    cannot flake while a return toward quadratic still fails.
+		//    pre-background-path code measured 1331/3268 (parser) and 2441/6030
+		//    (checker) here; the bound sits far above the tens-of-ms target so CI
+		//    noise cannot flake while a return toward quadratic still fails.
 		local := t.s2_facts + t.s3_class
 		if actual >= 10000 {
 			assert local <= 1200, '${name}: S2+S3 took ${local}ms on a ${actual}-line file (superlinear regression)'
@@ -230,12 +234,12 @@ fn test_sem_token_stage_timing_gate() {
 }
 
 // test_sem_token_stage_app_aware_bounded proves the deferred app-aware resolve
-// (correct_app, what Item 4 moved to a background ticket) still terminates and
-// stays bounded. It runs on a small synthetic source so the gate stays fast in
-// CI (a full-corpus app-aware resolve is O(n^2)-slow by design — precisely why
-// Item 4 defers it off the request path — so it must not run on 20k-line files
-// in every test cycle). The request-path number is the file-local S4 measured
-// by the gate test above.
+// (correct_app, which runs on a background ticket in production) still terminates
+// and stays bounded. It runs on a small synthetic source so the gate stays fast
+// in CI (a full-corpus app-aware resolve is O(n^2)-slow by design — precisely why
+// it is deferred off the request path — so it must not run on 20k-line files in
+// every test cycle). The request-path number is the file-local S4 measured by
+// the gate test above.
 fn test_sem_token_stage_app_aware_bounded() {
 	mut app := sem_stage_app()
 	src := sem_synthetic_source(1000)
@@ -258,11 +262,11 @@ fn test_sem_token_stage_app_aware_bounded() {
 }
 
 // test_sem_token_stage_growth_is_near_linear catches a pure superlinear
-// regression directly: on synthetic sources, S2+S3 for a ~20k-line file must
-// stay within a wide margin of the line-proportional cost of a ~2k-line file. A
-// return to O(n^2) makes the large file ~100x the small one, blowing the bound
-// even under the 3x CI slack. Runs on generated code only, so it is fully
-// toolchain-independent.
+// regression directly: on synthetic sources, the facts+classify stages
+// (S2+S3) for a ~20k-line file must stay within a wide margin of the
+// line-proportional cost of a ~2k-line file. A return to O(n^2) makes the
+// large file ~100x the small one, blowing the bound even under the 3x CI
+// slack. Runs on generated code only, so it is fully toolchain-independent.
 fn test_sem_token_stage_growth_is_near_linear() {
 	small := sem_synthetic_source(2000)
 	large := sem_synthetic_source(20000)
@@ -271,7 +275,8 @@ fn test_sem_token_stage_growth_is_near_linear() {
 	assert small_lines >= 1500, 'small synthetic source too small: ${small_lines}'
 	assert large_lines >= 15000, 'large synthetic source too small: ${large_lines}'
 
-	// S2+S3 as a whole (lexed once, then facts + classify timed together).
+	// The facts+classify stages as a whole (S2+S3; lexed once, then facts and
+	// classify timed together).
 	measure := fn (content string) i64 {
 		lines := content.split_into_lines()
 		rounds := sem_stage_rounds(lines.len)

@@ -5,9 +5,9 @@ module main
 import sync
 import time
 
-// Item 3 (ownership/cadence seam). The document model (Stage C: lex+facts+classify,
-// see sem_resolve.v / sem_file_facts.v) is OWNED per-uri by sem_doc_cache, but it
-// is no longer re-derived on every request. `didChange` schedules a debounced,
+// The document model (the file-local layer: lex+facts+classify, see
+// sem_resolve.v / sem_file_facts.v) is OWNED per-uri by sem_doc_cache, but it is
+// no longer re-derived on every request. `didChange` schedules a debounced,
 // background model warm via SemModelScheduler (mirroring the diagnostics
 // scheduler's ticket/generation/debounce pattern); the request-path consumers
 // (`semantic_tokens_for` / `facts_for_open`) read the warm model through a
@@ -25,9 +25,10 @@ import time
 // before rebuilding, coalescing a burst of keystrokes into one model patch.
 const sem_model_debounce_ms = 75
 
-// SemModelWarm is one background-computed StageLocal held against its source
-// fingerprint and the generation it was built for. The main thread copies it
-// into sem_doc_cache only when the requested text still matches.
+// SemModelWarm is one background-computed file-local model (StageLocal) held
+// against its source fingerprint and the generation it was built for. The main
+// thread copies it into sem_doc_cache only when the requested text still
+// matches.
 struct SemModelWarm {
 	fingerprint int
 	generation  u64
@@ -43,7 +44,7 @@ struct SemModelRequest {
 }
 
 // SemResolved is one background-computed app-aware resolve of a document's
-// StageLocal, held against its source fingerprint, the per-URI buffer-edit
+// file-local model, held against its source fingerprint, the per-URI buffer-edit
 // generation it was scheduled for, and the app's index generation its snapshot
 // was captured against. The main thread copies it into sem_doc_cache only when
 // all three still match, exactly like SemModelWarm — so the resolve worker never
@@ -57,10 +58,11 @@ struct SemResolved {
 }
 
 // SemResolveRequest is the newest pending app-aware resolve for one URI. It
-// carries the document's StageLocal (lex+facts+classify) so the worker does not
-// rebuild it, and the App snapshot it should resolve against. The snapshot is
-// created on the scheduling (request) thread, which is the only thread allowed
-// to read the shared App maps; the worker only ever mutates the private snapshot.
+// carries the document's file-local model (lex+facts+classify) so the worker
+// does not rebuild it, and the App snapshot it should resolve against. The
+// snapshot is created on the scheduling (request) thread, which is the only
+// thread allowed to read the shared App maps; the worker only ever mutates the
+// private snapshot.
 struct SemResolveRequest {
 	content     string
 	local       StageLocal
@@ -137,11 +139,11 @@ fn (mut app App) schedule_sem_model(uri string, content string) {
 
 // sem_model_take consumes a warm model for `uri` whose fingerprint still
 // matches `content`. It is the request-path get that never builds: on a hit it
-// returns the warm StageLocal and removes it so a later plain edit does not
-// re-serve it. On a miss it returns none and the caller falls back to building.
-// (When the caller is about to build anyway, consuming the warm model is exactly
-// free; when the caller is a cold `semantic_tokens_for`/`facts_for_open`, it
-// avoids the synchronous lex+facts+classify.)
+// returns the warm file-local model and removes it so a later plain edit does
+// not re-serve it. On a miss it returns none and the caller falls back to
+// building. (When the caller is about to build anyway, consuming the warm model
+// is exactly free; when the caller is a cold `semantic_tokens_for`/
+// `facts_for_open`, it avoids the synchronous lex+facts+classify.)
 fn (mut app App) sem_model_take(uri string, content string) ?StageLocal {
 	if mut s := app.sem_model_scheduler {
 		fingerprint := content.hash()
@@ -175,10 +177,10 @@ fn (mut app App) drop_sem_model(uri string) {
 }
 
 // run_sem_model_worker is the background model warmer. It reuses the diagnostics
-// worker's cadence: take the newest pending rebuild, wait out the debounce
-// (re-picking if a newer edit arrives), then build and publish. When idle it
-// blocks on the wake channel rather than exiting, so one worker serves the
-// scheduler for life. Only a `stopped` scheduler makes it return (teardown).
+// worker's scheduling rhythm: take the newest pending rebuild, wait out the
+// debounce (re-picking if a newer edit arrives), then build and publish. When
+// idle it blocks on the wake channel rather than exiting, so one worker serves
+// the scheduler for life. Only a `stopped` scheduler makes it return (teardown).
 fn run_sem_model_worker(mut s SemModelScheduler) {
 	s.mutex.lock()
 	done := s.worker_done
@@ -290,18 +292,19 @@ fn (mut app App) cancel_all_scheduled_models() {
 	app.cancel_all_scheduled_resolves()
 }
 
-// ---- Item 4: budgeted app-aware resolve ticket ----
+// ---- budgeted app-aware resolve ticket ----
 
 // schedule_sem_resolve marks `content` of `uri` dirty for the expensive,
-// app-aware correction pass (`correct_app`). It is the Stage-D half of the
+// app-aware correction pass (`correct_app`). It is the app-aware half of the
 // resolve split: `handle_semantic_tokens` serves the cheap file-local `correct`
 // synchronously and calls this to push the app-aware refine onto a cancellable,
-// debounced background ticket that reuses SemModelScheduler's worker cadence.
-// Like `schedule_sem_model`, it is a no-op when no scheduler is present, so
-// apps/tests that never install one keep today's fully-synchronous resolve. The
-// resolve worker runs on a private snapshot created here (the only thread that
-// may read the shared App maps), seeded with the warm StageLocal so the
-// resolver's warm-model reads hit instead of falling back to the text scanner.
+// debounced background ticket that reuses SemModelScheduler's worker scheduling
+// rhythm. Like `schedule_sem_model`, it is a no-op when no scheduler is present,
+// so apps/tests that never install one keep today's fully-synchronous resolve.
+// The resolve worker runs on a private snapshot created here (the only thread
+// that may read the shared App maps), seeded with the warm file-local model so
+// the resolver's warm-model reads hit instead of falling back to the text
+// scanner.
 fn (mut app App) schedule_sem_resolve(uri string, content string, local StageLocal) {
 	if mut s := app.sem_resolve_scheduler {
 		fingerprint := content.hash()
@@ -458,10 +461,10 @@ fn (mut app App) cancel_all_scheduled_resolves() {
 }
 
 // run_sem_resolve_worker is the background app-aware resolve worker. It reuses
-// SemModelScheduler's cadence: take the newest ticket, wait out the debounce
-// (re-picking if a newer edit arrives), resolve against the ticket's private
-// snapshot, then publish the refined tokens. It blocks on the wake channel when
-// idle and returns only on `stopped`.
+// SemModelScheduler's scheduling rhythm: take the newest ticket, wait out the
+// debounce (re-picking if a newer edit arrives), resolve against the ticket's
+// private snapshot, then publish the refined tokens. It blocks on the wake
+// channel when idle and returns only on `stopped`.
 fn run_sem_resolve_worker(mut s SemModelScheduler) {
 	s.mutex.lock()
 	done := s.worker_done

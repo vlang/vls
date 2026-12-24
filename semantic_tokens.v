@@ -26,9 +26,10 @@ mut:
 	type_idx int
 	mod_bits int
 	// provisional marks a token the local classifier resolved by heuristic
-	// (step 4 of section 5.2) rather than by a binding, member or declaration,
-	// so the resolver may correct it from the module table. It is internal:
-	// encode_semantic_tokens ignores it, so the wire shape is unchanged.
+	// (a fallback classification) rather than by a binding, member or
+	// declaration, so the resolver may correct it later from the module table.
+	// It is internal: encode_semantic_tokens ignores it, so the wire shape is
+	// unchanged.
 	provisional bool
 }
 
@@ -40,8 +41,8 @@ struct ByteSpan {
 }
 
 // tokenize_v_source returns all semantic tokens for the given V source text.
-// It is the thin pipeline facade: lex (stage 1), collect this file's facts,
-// classify (stage 2).
+// It is the thin entry point over the token pipeline: lex the source into a
+// token stream, collect the file's local facts, then classify each token.
 fn tokenize_v_source(content string) []SemToken {
 	lines := content.split_into_lines()
 	lexed, _ := lex_v_lines(lines)
@@ -57,8 +58,8 @@ fn tokenize_v_source(content string) []SemToken {
 // Syntax mode keeps classifications known without interpreting identifiers.
 // The legend stays stable across modes, so an existing delta can clear or
 // replace tokens after a configuration change. `semantic_tokens_for` is the
-// cache-aware pipeline (phase 5); syntax mode drops the non-lexical kinds from
-// its result so repeated requests answer from the cache.
+// cache-aware pipeline; syntax mode drops the non-lexical kinds from its
+// result so repeated requests answer from the cache.
 fn tokenize_v_source_for_mode(mut app App, uri string, content string, mode string) []SemToken {
 	if mode == 'none' {
 		return []SemToken{}
@@ -71,17 +72,17 @@ fn tokenize_v_source_for_mode(mut app App, uri string, content string, mode stri
 	return tokens
 }
 
-// serve_merged_tokens is the production semantic-token serving seam (Item 4). It
-// splits resolve into a cheap synchronous file-local pass and an expensive
+// serve_merged_tokens is the production entry point for serving semantic tokens.
+// It splits resolution into a cheap synchronous file-local pass and an expensive
 // app-aware pass, running the expensive part on a cancellable, debounced
-// background ticket when a resolve scheduler is installed — so Stage D is never
-// computed synchronously on the request path. Concretely it serves, in order:
-// any already-published app-aware result for this text+generation, then any
-// still-cached result, then (scheduler present) the file-local `correct()`
-// answer while scheduling the background refine, and only in apps without a
-// scheduler (the unit-test harness) does it fall back to today's fully
-// synchronous resolve. `semantic_tokens_for` remains the full-synchronous,
-// directly-tested pipeline.
+// background ticket when a resolve scheduler is installed — so the app-aware
+// pass is never computed synchronously on the request path. Concretely it
+// serves, in order: any already-published app-aware result for this
+// text+generation, then any still-cached result, then (scheduler present) the
+// file-local `correct()` answer while scheduling the background refine, and
+// only in apps without a scheduler (the unit-test harness) does it fall back
+// to today's fully synchronous resolve. `semantic_tokens_for` remains the
+// full-synchronous, directly-tested pipeline.
 fn (mut app App) serve_merged_tokens(uri string, content string, mode string) []SemToken {
 	if mode == 'none' {
 		return []SemToken{}
@@ -254,7 +255,7 @@ fn range_close_bound(lines_all []string, end_line int) int {
 // ABSOLUTE: the fed line slice is a prefix of the document, so each token's `line`
 // equals its real line in the original buffer, and the caller encodes against the full
 // `lines`. This path deliberately bypasses `serve_merged_tokens` and `sem_doc_cache`,
-// which are keyed on the FULL content fingerprint and hold a full-document StageLocal:
+// which are keyed on the FULL content fingerprint and hold a full-document model:
 // a truncated model must not displace (and corrupt) that cache contract.
 fn (mut app App) tokenize_v_source_for_range(uri string, content string, mode string, last_line int) []SemToken {
 	lines := content.split_into_lines()

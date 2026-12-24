@@ -7872,9 +7872,9 @@ fn test_chained_member_completion_resolves_field_after_local_struct_field() {
 	must_write_file(main_file, content)
 	uri := path_to_uri(main_file)
 	app.open_files[uri] = content
-	// Item 2: hover/type-inference reads a cursor-local projection of a warm
-	// background document model (maintained by plan item 4.1), never a build on
-	// the request path. Warm it to model that steady state, so the assertions
+	// Hover/type-inference reads a cursor-local projection of a warm background
+	// document model (maintained off the request path), never a build on the
+	// request path. Warm it to model that steady state, so the assertions
 	// below see FileFacts accuracy rather than the cold-cache scanner fallback.
 	_ = app.facts_for_open(uri, content)
 	lines := content.split_into_lines()
@@ -7905,9 +7905,10 @@ fn test_hover_prefers_shadowing_closure_parameter_type() {
 	must_write_file(main_file, content)
 	uri := path_to_uri(main_file)
 	app.open_files[uri] = content
-	// Item 2: hover reads a cursor-local projection of a warm background document
-	// model (maintained by 4.1), never a build on the request path. Warm it so
-	// the assertions see FileFacts accuracy rather than the scanner fallback.
+	// Hover reads a cursor-local projection of a warm background document model
+	// (maintained off the request path), never a build on the request path. Warm
+	// it so the assertions see FileFacts accuracy rather than the scanner
+	// fallback.
 	_ = app.facts_for_open(uri, content)
 	lines := content.split_into_lines()
 	line := lines.index('\t\treturn x.')
@@ -8006,9 +8007,10 @@ fn test_hover_does_not_treat_member_selector_as_local_binding() {
 	must_write_file(main_file, content)
 	uri := path_to_uri(main_file)
 	app.open_files[uri] = content
-	// Item 2: hover reads a cursor-local projection of a warm background document
-	// model (maintained by 4.1), never a build on the request path. Warm it so
-	// the assertions see FileFacts accuracy rather than the scanner fallback.
+	// Hover reads a cursor-local projection of a warm background document model
+	// (maintained off the request path), never a build on the request path. Warm
+	// it so the assertions see FileFacts accuracy rather than the scanner
+	// fallback.
 	_ = app.facts_for_open(uri, content)
 	lines := content.split_into_lines()
 	line := lines.index('\t\treturn x.x')
@@ -8106,9 +8108,10 @@ fn test_hover_keeps_a_closure_parameter_reference_type() {
 	must_write_file(main_file, content)
 	uri := path_to_uri(main_file)
 	app.open_files[uri] = content
-	// Item 2: hover reads a cursor-local projection of a warm background document
-	// model (maintained by 4.1), never a build on the request path. Warm it so
-	// the assertions see FileFacts accuracy rather than the scanner fallback.
+	// Hover reads a cursor-local projection of a warm background document model
+	// (maintained off the request path), never a build on the request path. Warm
+	// it so the assertions see FileFacts accuracy rather than the scanner
+	// fallback.
 	_ = app.facts_for_open(uri, content)
 	lines := content.split_into_lines()
 	line := lines.index('\t\tprintln(ptr)')
@@ -8562,9 +8565,10 @@ fn test_hover_on_a_closure_parameter_uses_the_type_written_beside_it() {
 	must_write_file(main_file, content)
 	uri := path_to_uri(main_file)
 	app.open_files[uri] = content
-	// Item 2: hover reads a cursor-local projection of a warm background document
-	// model (maintained by 4.1), never a build on the request path. Warm it so
-	// the assertions see FileFacts accuracy rather than the scanner fallback.
+	// Hover reads a cursor-local projection of a warm background document model
+	// (maintained off the request path), never a build on the request path. Warm
+	// it so the assertions see FileFacts accuracy rather than the scanner
+	// fallback.
 	_ = app.facts_for_open(uri, content)
 	lines := content.split_into_lines()
 	// The parameter is being declared here, so the binding of the same name from
@@ -8610,9 +8614,10 @@ fn test_hover_on_nested_closure_parameters_keeps_each_type() {
 	must_write_file(main_file, content)
 	uri := path_to_uri(main_file)
 	app.open_files[uri] = content
-	// Item 2: hover reads a cursor-local projection of a warm background document
-	// model (maintained by 4.1), never a build on the request path. Warm it so
-	// the assertions see FileFacts accuracy rather than the scanner fallback.
+	// Hover reads a cursor-local projection of a warm background document model
+	// (maintained off the request path), never a build on the request path. Warm
+	// it so the assertions see FileFacts accuracy rather than the scanner
+	// fallback.
 	_ = app.facts_for_open(uri, content)
 	lines := content.split_into_lines()
 	// Three parameters of the same name, one inside the other: each hover has to
@@ -8895,9 +8900,10 @@ fn test_hover_leaves_struct_literal_field_labels_to_field_hover() {
 	must_write_file(main_file, content)
 	uri := path_to_uri(main_file)
 	app.open_files[uri] = content
-	// Item 2: hover reads a cursor-local projection of a warm background document
-	// model (maintained by 4.1), never a build on the request path. Warm it so
-	// the assertions see FileFacts accuracy rather than the scanner fallback.
+	// Hover reads a cursor-local projection of a warm background document model
+	// (maintained off the request path), never a build on the request path. Warm
+	// it so the assertions see FileFacts accuracy rather than the scanner
+	// fallback.
 	_ = app.facts_for_open(uri, content)
 	lines := content.split_into_lines()
 	label_line := lines.index("\t\t\tvalue: 'hello'")
@@ -8932,9 +8938,10 @@ fn test_hover_and_inference_use_innermost_nested_binding() {
 	must_write_file(main_file, content)
 	uri := path_to_uri(main_file)
 	app.open_files[uri] = content
-	// Item 2: hover/inference reads a cursor-local projection of a warm background
-	// document model (maintained by 4.1), never a build on the request path. Warm
-	// it so the assertions see FileFacts accuracy rather than the scanner fallback.
+	// Hover/inference reads a cursor-local projection of a warm background
+	// document model (maintained off the request path), never a build on the
+	// request path. Warm it so the assertions see FileFacts accuracy rather
+	// than the scanner fallback.
 	_ = app.facts_for_open(uri, content)
 	lines := content.split_into_lines()
 	line := lines.index('\t\t\tprintln(x)')
@@ -19912,7 +19919,7 @@ fn test_operation_at_pos_indexed_defers_is_narrowed_hover_to_compiler() {
 }
 
 fn test_operation_at_pos_indexed_never_spawns_the_compiler() {
-	// The preflight phase is index-only: when the index cannot resolve a
+	// The preflight step is index-only: when the index cannot resolve a
 	// hover or signature, it defers to the async worker instead of blocking
 	// the request loop on a compiler lookup the worker would repeat. A
 	// compiler probe would move the session out of `.unknown`; staying there

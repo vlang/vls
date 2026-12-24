@@ -954,7 +954,8 @@ fn (mut r SemResolver) shorthand_enum_owner(ctx &AppResolveCtx, mut app App, uri
 // StageLocal is the text-derived output a document cache can reuse: the split
 // lines, the FileFacts built from them, and the local (unresolved) token
 // stream. It depends only on the text, so when the index moves (a sibling-file
-// edit) resolution can re-run without re-lexing.
+// edit) resolution can re-run without re-lexing. It is the local, pre-resolution
+// layer of the document model.
 struct StageLocal {
 mut:
 	lines []string
@@ -962,7 +963,7 @@ mut:
 	// import_aliases is the alias -> module path map for `content`, parsed once
 	// in build_stage_local and reused by resolution so the expensive line
 	// scanner is not run twice for the same document. It is carried by the
-	// sem-tok cache (SemDocCache keys StageLocal by the content fingerprint),
+	// document cache (SemDocCache keys this struct by the content fingerprint),
 	// so no global state is involved.
 	import_aliases map[string]string
 	local          []SemToken
@@ -971,7 +972,8 @@ mut:
 // build_stage_local runs lex, facts-build and classify over `content` and
 // returns the StageLocal the resolver and the document cache reuse. It is the
 // text-only part of the resolver; correctness depends on nothing the index
-// knows, so the cache can hold it across index-generation changes.
+// knows, so the cache can hold it across index-generation changes. It computes
+// the file-local (pre-resolution) layer of the pipeline.
 fn build_stage_local(content string) StageLocal {
 	lines := content.split_into_lines()
 	lexed, _ := lex_v_lines(lines)
@@ -991,8 +993,8 @@ fn build_stage_local(content string) StageLocal {
 	}
 }
 
-// resolve_local runs the full correction pass over a document's StageLocal:
-// correct provisional tokens from the file's own module table plus
+// resolve_local runs the full correction pass over a document's file-local
+// model: it corrects provisional tokens from the file's own module table plus
 // imported-module and index answers. Mode 'none' yields nothing.
 fn resolve_local(mut app App, uri string, content string, mode string, s &StageLocal) []SemToken {
 	if mode == 'none' {
@@ -1015,12 +1017,12 @@ fn resolve_local(mut app App, uri string, content string, mode string, s &StageL
 }
 
 // file_local_correct runs only the cheap, file-local correction pass over a
-// document's StageLocal: it types member receivers and bare names from the
-// file's own module table, with no index, app-aware `expression_type`, or IO.
-// This is what `handle_semantic_tokens` serves synchronously when a background
-// app-aware resolve is scheduled (Item 4), so Stage D never blocks the request;
-// the resolver here writes nothing to App maps, so it is safe on the request
-// thread.
+// document's file-local model: it types member receivers and bare names from
+// the file's own module table, with no index, app-aware `expression_type`, or
+// IO. This is what `handle_semantic_tokens` serves synchronously when a
+// background app-aware resolve is scheduled, so the app-aware pass never blocks
+// the request; the resolver here writes nothing to App maps, so it is safe on
+// the request thread.
 fn (mut app App) file_local_correct(_uri string, _content string, s &StageLocal) []SemToken {
 	mod_table := build_module_table(&s.facts)
 	mut r := new_resolver(mod_table, s.lines)

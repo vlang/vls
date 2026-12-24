@@ -211,16 +211,16 @@ mut:
 	semantic_token_snapshots            map[string]SemanticTokenSnapshot
 	last_token_source                   ?SemanticTokenSource
 	semantic_token_sequence             u64
-	sem_doc_cache                       map[string]SemDocCache        // per-document stage 1-4 cache (section 8)
+	sem_doc_cache                       map[string]SemDocCache        // per-document semantic-token cache (full pipeline output)
 	sem_cache_request_seq               u64                           // LRU recency for the semantic-token cache
-	sem_model_scheduler                 ?&SemModelScheduler           // Item 3 background model warmer (sem_model.v)
-	sem_request_path_builds             u64                           // Item 3 cold builds on the request path (observability/proof)
-	sem_range_lexed_lines               u64                           // lines lexed+facts+classified by semanticTokens/range (observability/proof)
-	sem_resolve_scheduler               ?&SemModelScheduler           // Item 4 background app-aware resolve ticket (sem_model.v)
-	sem_resolved_cache                  map[string]SemResolved        // Item 4 published app-aware resolve, keyed by uri (sem_model.v)
-	sem_resolve_requests                map[string]SemResolveRequest  // Item 4 pending resolve tickets, keyed by uri (sem_model.v)
-	expression_type_memo                map[string]ExpressionTypeMemo // Item 4 per-uri expression_type memo (sem_resolve.v)
-	sem_request_path_resolves           u64 // Item 4 app-aware resolves on the request path (observability/proof)
+	sem_model_scheduler                 ?&SemModelScheduler           // background per-uri document-model warmer (sem_model.v)
+	sem_request_path_builds             u64                           // synchronous document-model cold builds on the request path (observability)
+	sem_range_lexed_lines               u64                           // lines lexed+facts+classified by semanticTokens/range (observability)
+	sem_resolve_scheduler               ?&SemModelScheduler           // background app-aware resolve ticket (sem_model.v)
+	sem_resolved_cache                  map[string]SemResolved        // published app-aware resolve result, keyed by uri (sem_model.v)
+	sem_resolve_requests                map[string]SemResolveRequest  // pending app-aware resolve tickets, keyed by uri (sem_model.v)
+	expression_type_memo                map[string]ExpressionTypeMemo // per-uri expression_type memo (sem_resolve.v)
+	sem_request_path_resolves           u64 // app-aware resolves on the request path (observability)
 	member_facts_cache                  map[string]MemberFactsCacheEntry   // per-uri materialized member facts for compact entries (outline.v)
 	app_resolve_ctx_cache               map[string]AppResolveCtxCacheEntry // per-uri memoized resolve context, validated by a dependency signature (sem_resolve.v)
 	presentation_options                PresentationOptions

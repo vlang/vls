@@ -1448,10 +1448,10 @@ fn (mut app App) operand_type(uri string, content string, text string, position 
 		return app.function_return_type_raw(uri, content, name), rest[close + 1..]
 	}
 	if rest.starts_with('.') {
-		// Item 4: ask the warm document model for the bindings visible at this
-		// position instead of re-scanning the file from line 0 per provisional
-		// member token. `bindings_visible_at` is an indexed `visible_bindings_at`
-		// walk on the warm FileFacts, so it never runs the O(n) line rescan.
+		// Ask the warm document model for the bindings visible at this position
+		// instead of re-scanning the file from line 0 per provisional member
+		// token. `bindings_visible_at` is an indexed `visible_bindings_at` walk on
+		// the warm FileFacts, so it never runs the O(n) line rescan.
 		pos_line := split_line_at(content, position.line) or { return app.infer_binding_type_at_position(uri, content, name, position), rest }
 		byte_col := encoded_col_to_byte(pos_line, position.char, app.position_encoding)
 		if !app.bindings_visible_at(uri, content, position.line, byte_col).any(it.name == name) {

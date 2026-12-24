@@ -243,14 +243,14 @@ fn test_sem_cache_ab_latency() {
 	assert p95_cached <= 2.0, 'warm cached p95 stays within the 2 ms budget'
 }
 
-// ---- Item 3: document-model ownership/cadence seam ----
+// ---- document-model ownership & non-building consumer reads ----
 
-// test_sem_model_warmed_fresh_request_does_not_build is the Item-3 proof:
-// after the document model for a URI has been warmed in the background, a cold
-// (first) `semantic_tokens_for` on a fresh cache consumes the warm model and
-// does NOT run lex+facts+classify on the request path (`sem_request_path_builds`
-// stays 0 across the request-path cold branches), yet yields the same tokens as
-// the cold build. This is the "consumers read via a non-building get" seam.
+// test_sem_model_warmed_fresh_request_does_not_build proves that after the
+// document model for a URI has been warmed in the background, a cold (first)
+// `semantic_tokens_for` on a fresh cache consumes the warm model and does NOT
+// run lex+facts+classify on the request path (`sem_request_path_builds` stays 0
+// across the request-path cold branches), yet yields the same tokens as the
+// cold build. Consumers read the warm model through a non-building get.
 fn test_sem_model_warmed_fresh_request_does_not_build() {
 	mut app := sem_cache_app()
 	uri := sem_cache_uri('warm_fresh')
@@ -258,7 +258,7 @@ fn test_sem_model_warmed_fresh_request_does_not_build() {
 	// Simulate a completed background warm: the model is already in the
 	// scheduler's warmed map, keyed to this text's fingerprint. (Production
 	// reaches this via schedule_sem_model() -> worker; the deterministic seed
-	// below isolates the consumer side of the seam.)
+	// below isolates the consumer side of that path.)
 	if mut s := app.sem_model_scheduler {
 		s.mutex.lock()
 		s.warmed[uri] = SemModelWarm{
@@ -270,14 +270,14 @@ fn test_sem_model_warmed_fresh_request_does_not_build() {
 	}
 	before := app.sem_request_path_builds
 	resolved := app.semantic_tokens_for(uri, content, 'full')
-	assert app.sem_request_path_builds == before, 'warmed fresh request must not build S1+S2+S3 on the request path'
-	// It must equal a real cold build (resolution still runs here in Item 3).
+	assert app.sem_request_path_builds == before, 'warmed fresh request must not run lex+facts+classify on the request path'
+	// It must equal a real cold build (resolution still runs here).
 	expected := sem_test_cache_app_resolve(mut app, uri, content, 'full')
 	assert resolved == expected, 'warmed-served tokens equal the cold pipeline result'
 }
 
 // test_sem_model_warmed_facts_fresh_request_does_not_build proves the same
-// non-building seam for the facts consumer (`facts_for_open`), which hover,
+// non-building behavior for the facts consumer (`facts_for_open`), which hover,
 // highlight and rename read through. `facts_for_open` on a fresh cache with a
 // warm model must not re-derive the facts on its path.
 fn test_sem_model_warmed_facts_fresh_request_does_not_build() {
@@ -302,7 +302,7 @@ fn test_sem_model_warmed_facts_fresh_request_does_not_build() {
 
 // test_sem_model_cold_still_builds is the control: without a warm model a cold
 // request still builds synchronously, so the counter is only suppressed by the
-// warm seam, not by the request being skipped.
+// warm model, not by the request being skipped.
 fn test_sem_model_cold_still_builds() {
 	mut app := sem_cache_app()
 	uri := sem_cache_uri('warm_cold')
@@ -312,7 +312,7 @@ fn test_sem_model_cold_still_builds() {
 	assert app.sem_request_path_builds == before + 1, 'a truly cold request must build once'
 }
 
-// test_sem_model_schedule_warms_background exercises the full didChange seam:
+// test_sem_model_schedule_warms_background exercises the full didChange path:
 // schedule_sem_model -> debounced worker -> warm map, then a fresh request uses
 // it (no request-path build); didChange's `schedule_sem_model` is the real hook
 // this mirrors. Coordinated through sem_model_wait_warm so it is deterministic
@@ -332,9 +332,10 @@ fn test_sem_model_schedule_warms_background() {
 	app.cancel_all_scheduled_models()
 }
 
-// test_sem_model_newer_edit_cancels verifies the cadence seam deterministically
-// (paused): a newer edit for the same URI replaces the pending request and bumps
-// the generation, so the stale build is cancelled rather than double-scheduled.
+// test_sem_model_newer_edit_cancels verifies the scheduling behavior
+// deterministically (paused): a newer edit for the same URI replaces the
+// pending request and bumps the generation, so the stale build is cancelled
+// rather than double-scheduled.
 fn test_sem_model_newer_edit_cancels() {
 	mut app := sem_cache_app()
 	if mut s := app.sem_model_scheduler {
@@ -368,7 +369,7 @@ fn test_sem_model_cancel_mid_debounce_does_not_hang() {
 	assert app.sem_model_scheduler or { &SemModelScheduler{} }.stopped, 'scheduler is marked stopped'
 }
 
-// sem_resolve_cache_app builds the minimal App the resolve-ticket seam needs:
+// sem_resolve_cache_app builds the minimal App the resolve-ticket path needs:
 // a sem model scheduler, a sem resolve scheduler, and a fixed index generation.
 // Unlike `sem_cache_app`, it installs `sem_resolve_scheduler` so the
 // `schedule_sem_resolve` / `resolve_publish` / `resolve_take_done`/ handoff can
@@ -405,12 +406,12 @@ fn seed_sem_resolve_done(mut app App, uri string, content string, index_generati
 }
 
 // test_sem_resolve_done_matching_generation_returned is the regression for the
-// Item 4 drop: `resolve_take_done` compared the per-URI buffer-edit generation
-// (`r.generation`) against the global `app.index_generation`, so in the common
-// single-edit-no-index-refresh flow the two independent monotonic counters
-// diverged and the finished app-aware refine was silently discarded. With the
-// fix, a resolve whose per-URI generation equals `s.generations[uri]` AND whose
-// snapshot index generation equals `app.index_generation` IS returned.
+// app-aware resolve handoff: `resolve_take_done` compared the per-URI buffer-edit
+// generation (`r.generation`) against the global `app.index_generation`, so in
+// the common single-edit-no-index-refresh flow the two independent monotonic
+// counters diverged and the finished app-aware refine was silently discarded.
+// With the fix, a resolve whose per-URI generation equals `s.generations[uri]`
+// AND whose snapshot index generation equals `app.index_generation` IS returned.
 fn test_sem_resolve_done_matching_generation_returned() {
 	mut app := sem_resolve_cache_app()
 	uri := sem_cache_uri('resolve_match')

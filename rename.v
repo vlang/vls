@@ -348,9 +348,9 @@ fn (mut app App) collect_scoped_symbol_candidates(symbol string, scope IndexScop
 // exactly when their column-aware scope resolution yields the same binding.
 fn (mut app App) scoped_candidates_from_facts(symbol string, uri string, content string, positions []TokenOccurrence, anchor Location) ?[]TokenOccurrence {
 	lines := content.split_into_lines()
-	// Item 2: read the facts model warm-only. On a cold cache this returns none
-	// and the caller falls back to the cheap index/text path; a rename request
-	// must never force a full-document build on its own path (see facts_cached).
+	// Read the facts model warm-only. On a cold cache this returns none and the
+	// caller falls back to the cheap index/text path; a rename request must never
+	// force a full-document build on its own path (see facts_cached).
 	facts := app.facts_cached(uri, content) or { return none }
 	anchor_line := anchor.range.start.line
 	if anchor_line < 0 || anchor_line >= lines.len {

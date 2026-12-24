@@ -649,7 +649,7 @@ fn (mut app App) source_hover_fallback(uri string, position Position) ?Hover {
 }
 
 // source_hover_fallback_indexed is the index-only half of
-// source_hover_fallback for the preflight phase: it never spawns the
+// source_hover_fallback as a lightweight pre-flight: it never spawns the
 // compiler. When the index cannot resolve the name, the caller defers to the
 // async worker instead of blocking the request loop and repeating the lookup
 // there.
@@ -1553,7 +1553,7 @@ fn (mut app App) source_signature_fallback(uri string, position Position) ?Signa
 }
 
 // source_signature_fallback_indexed is the index-only half of
-// source_signature_fallback for the preflight phase: it never spawns the
+// source_signature_fallback as a lightweight pre-flight: it never spawns the
 // compiler. Unresolved calls defer to the async worker instead of blocking
 // the request loop on a compiler lookup the worker would repeat.
 fn (mut app App) source_signature_fallback_indexed(uri string, position Position) ?SignatureHelp {
@@ -3518,8 +3518,8 @@ fn (mut app App) infer_binding_type_at_position(uri string, content string, rece
 	mut active_binding := LocalBinding{}
 	mut active_declaration_columns := map[int][]int{}
 	facts_byte_col := encoded_col_to_byte(lines[use_line], use_position.char, app.position_encoding)
-	// Item 2: cursor-local read (warm FileFacts or cheap text-scanner fallback)
-	// so a hover / type-inference request never forces a full-document build.
+	// Cursor-local read (warm FileFacts or cheap text-scanner fallback) so a
+	// hover / type-inference request never forces a full-document build.
 	if b := app.cursor_binding_at(uri, content, receiver, use_line, facts_byte_col) {
 		has_active_binding = true
 		active_binding = LocalBinding{
@@ -3560,7 +3560,7 @@ fn (mut app App) infer_binding_type_at_position(uri string, content string, rece
 	mut latest_declaration_line := -1
 	mut latest_binding_index := 0
 	mut latest_binding_count := 1
-	// Item 4: the loop only ever sets `latest_*` on the active binding's own
+	// The loop only ever sets `latest_*` on the active binding's own
 	// declaration line, and `header_start` is the enclosing function of that
 	// declaration. Bounding the scan to `active_binding.line` (instead of the
 	// far-ahead `use_line`) removes the O(use_line) sweep while keeping every
@@ -5806,10 +5806,10 @@ fn (mut app App) apply_document_changes(params DidChangeTextDocumentParams) ?Not
 	}
 	app.bump_generation(uri)
 	app.invalidate_index_uri(uri) // symbols re-parsed lazily on next query
-	// Item 3: maintain the document model off the request path. `content` is the
+	// Maintain the document model off the request path. `content` is the
 	// post-edit buffer; schedule a debounced background lex+facts+classify so the
 	// next semantic-token/facts request reads a warm model instead of re-deriving
-	// it synchronously. It mirrors the diagnostics scheduler's cadence (debounce
+	// it synchronously. It mirrors the diagnostics scheduler's scheduling (debounce
 	// + generation cancel) and is a no-op when no scheduler is installed.
 	app.schedule_sem_model(uri, content)
 	if app.finish_diagnostics_project_schedule(diagnostics_mutation, uri, content) {

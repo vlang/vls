@@ -1,7 +1,7 @@
 module main
 
-// Phase 2 (semantic-tokens refactor): local, resolution-free facts built from
-// the lexical token stream. Replaces the line-based collectors (formerly in
+// Local, resolution-free facts built from the lexical token stream for the
+// semantic-tokens feature. Replaces the line-based collectors (formerly in
 // sem_facts.v, folded here): collect_bindings_and_scopes, collect_struct_mut_fields,
 // collect_parameter_and_receiver_bindings, collect_for_loop_mut_bindings,
 // collect_if_mut_bindings and collect_goto_label_names. See Ferret's report §5.

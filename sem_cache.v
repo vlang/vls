@@ -71,8 +71,8 @@ fn (mut app App) semantic_tokens_for(uri string, content string, mode string) []
 	// the cache is over-bounded. The local model (lex+facts+classify) is taken
 	// from the background-warmed model when one is already available for this
 	// text (`warm_or_build_local`), so a fresh request right after `didChange`
-	// does not pay S1+S2+S3 synchronously; resolution still runs here against the
-	// current index.
+	// does not pay for lexing, fact collection and classification synchronously;
+	// resolution still runs here against the current index.
 	app.sem_cache_request_seq++
 	local := app.warm_or_build_local(uri, content)
 	resolved := resolve_local(mut app, uri, content, mode, &local)
@@ -96,8 +96,8 @@ fn (mut app App) semantic_tokens_for(uri string, content string, mode string) []
 // cache entry (V copies the entry out of the map), so callers must treat them
 // as read-only. They describe the buffer at the moment of the call, which is
 // all the hover/document-highlight/rename features need. This is the single
-// seam those features use to read local bindings from FileFacts instead of text
-// heuristics.
+// integration point those features use to read local bindings from FileFacts
+// instead of text heuristics.
 fn (mut app App) facts_for_open(uri string, content string) &FileFacts {
 	fingerprint := content.hash()
 	app.sem_cache_request_seq++
@@ -139,15 +139,15 @@ fn (mut app App) facts_for_open(uri string, content string) &FileFacts {
 	return &entry.local.facts
 }
 
-// warm_or_build_local returns the StageLocal document model for `content` of
+// warm_or_build_local returns the file-local document model for `content` of
 // `uri`, taking the background-warmed copy when one is already available for
 // this fingerprint (a non-building read) and building it synchronously only when
-// there is none. This is the seam that gives the document model its per-uri
-// ownership: after `didChange` warms the model in the background, a cold
-// `semantic_tokens_for` / `facts_for_open` consumes it here instead of
+// there is none. This is the integration point that gives the document model
+// its per-uri ownership: after `didChange` warms the model in the background, a
+// cold `semantic_tokens_for` / `facts_for_open` consumes it here instead of
 // re-deriving lex+facts+classify on the request path. Apps lacking a scheduler
 // keep today's synchronous cold build, counted by `sem_request_path_builds` for
-// observability and the Item-3 regression proof.
+// observability and as a regression guard.
 fn (mut app App) warm_or_build_local(uri string, content string) StageLocal {
 	if local := app.sem_model_take(uri, content) {
 		return local
@@ -162,9 +162,9 @@ fn (mut app App) warm_or_build_local(uri string, content string) StageLocal {
 // by name with the innermost scope winning. Every binding carries a uniform
 // (name, line, column) identity, so callers can rely on consistent positions.
 //
-// Item 2: this is a cursor-local read. On the warm document model it is an
-// indexed `visible_bindings_at` walk; when the model is stale it falls back to
-// the cheap text scanner rather than forcing a full-document build. A
+// This is a cursor-local read. On the warm document model it is an indexed
+// `visible_bindings_at` walk; when the model is stale it falls back to the
+// cheap text scanner rather than forcing a full-document build. A
 // hover/highlight/rename request never builds the model on its own path.
 fn (mut app App) bindings_visible_at(uri string, content string, line int, byte_col int) []LocalBinding {
 	if facts := app.facts_cached(uri, content) {
