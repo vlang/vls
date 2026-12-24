@@ -509,7 +509,7 @@ fn (mut app App) app_resolve_ctx_signature(uri string, work_dir string, iter_pat
 // module_completion_symbol maps an indexed public-completion item's kind to a
 // resolver symbol class. V top-level declarations are types, functions, consts
 // or (`__global`) globals; kind 6 is therefore a global.
-fn module_completion_symbol(item Detail) SemSymbol {
+fn module_completion_symbol(item IndexedCompletion) SemSymbol {
 	match item.kind {
 		21 { // CompletionItemKind.Constant
 			return SemSymbol{ class: .constant }
@@ -595,7 +595,7 @@ fn build_app_resolve_ctx(mut app App, uri string, import_paths map[string]string
 				if os.file_name(uri_to_path(indexed_uri)) !in active_names {
 					continue
 				}
-				fold_member_facts(mut ctx, &entry)
+				fold_member_facts(mut ctx, app.member_facts(indexed_uri, entry))
 			}
 		}
 	}
@@ -634,7 +634,7 @@ fn build_app_resolve_ctx(mut app App, uri string, import_paths map[string]string
 				if entry.module_name != module_path {
 					continue
 				}
-				for item in entry.public_module_completions {
+				for item in entry.module_completions {
 					if item.label != '' {
 						sym := module_completion_symbol(item)
 						ctx.import_symbols['${alias}.${item.label}'] = sym
@@ -643,7 +643,7 @@ fn build_app_resolve_ctx(mut app App, uri string, import_paths map[string]string
 						}
 					}
 				}
-				fold_member_facts(mut ctx, &entry)
+				fold_member_facts(mut ctx, app.member_facts(indexed_uri, entry))
 			}
 		} else {
 			// Ensure the imported module is shallowly indexed so its
@@ -663,7 +663,7 @@ fn build_app_resolve_ctx(mut app App, uri string, import_paths map[string]string
 			}
 			for indexed_uri in dir_uris {
 				entry := app.symbol_index[indexed_uri] or { continue }
-				for item in entry.public_module_completions {
+				for item in entry.module_completions {
 					if item.label != '' {
 						sym := module_completion_symbol(item)
 						ctx.import_symbols['${alias}.${item.label}'] = sym
@@ -672,7 +672,7 @@ fn build_app_resolve_ctx(mut app App, uri string, import_paths map[string]string
 						}
 					}
 				}
-				fold_member_facts(mut ctx, &entry)
+				fold_member_facts(mut ctx, app.member_facts(indexed_uri, entry))
 			}
 		}
 		// Targeted (symbol) import names: register each bare name (keyed WITHOUT
@@ -717,16 +717,16 @@ fn build_app_resolve_ctx(mut app App, uri string, import_paths map[string]string
 // source of field mutability (built once in build_index_entry: every struct and
 // interface field, mutable or not, plus the anon fold), so it is copied wholesale
 // rather than re-derived from the doc_symbols children.
-fn fold_member_facts(mut ctx AppResolveCtx, entry &IndexEntry) {
+fn fold_member_facts(mut ctx AppResolveCtx, view MemberFactsView) {
 	// member_mutability is the single per-file source of field mutability (3c):
 	// build_member_mutability plus the anon fold already record every struct and
 	// interface field, mutable or not, so a straight copy needs no re-derivation
 	// from the doc_symbols children (the copy below and a child re-scan used to
 	// both walk the same symbols and disagree on nothing but cost).
-	for k, v in entry.member_mutability {
+	for k, v in view.member_mutability {
 		ctx.member_mutability[k] = v
 	}
-	for k, v in entry.anon_field_types {
+	for k, v in view.anon_field_types {
 		ctx.anon_field_types[k] = v
 	}
 	// Fold enum members declared in this entry into the cross-file enum-owner
@@ -735,7 +735,7 @@ fn fold_member_facts(mut ctx AppResolveCtx, entry &IndexEntry) {
 	// same-file module table stays the sole owner for the current document's own
 	// enums; the keys are only for members a sibling's (or imported module's)
 	// `sym_kind_enum` declares.
-	for sym in entry.doc_symbols {
+	for sym in view.doc_symbols {
 		if sym.kind != sym_kind_enum {
 			continue
 		}
@@ -755,7 +755,7 @@ fn fold_member_facts(mut ctx AppResolveCtx, entry &IndexEntry) {
 	}
 	// Method symbols are named `(recv &Type) name`; recover the receiver's bare
 	// type and the method name, and record it as a known method on that type.
-	for sym in entry.doc_symbols {
+	for sym in view.doc_symbols {
 		if sym.kind != sym_kind_method {
 			continue
 		}
