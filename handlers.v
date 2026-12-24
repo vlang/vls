@@ -41,10 +41,10 @@ const definition_cache_max_entries = 512
 
 struct IndexedCompletionResult {
 	conditional_labels []GuardedCompletion
-	imports_pending bool
-	items           []Detail
-	use_compiler    bool
-	embedded_types  []string
+	imports_pending    bool
+	items              []Detail
+	use_compiler       bool
+	embedded_types     []string
 	// field_types holds each field's type as member lookup needs it, without
 	// `&`, `?` or `!`; field_declared_types keeps it as the source writes it.
 	field_types          map[string]string
@@ -60,8 +60,8 @@ struct IndexedMethodSymbolResult {
 
 struct IndexedModuleCompletionResult {
 	conditional_labels []GuardedCompletion
-	items        []Detail
-	use_compiler bool
+	items              []Detail
+	use_compiler       bool
 }
 
 // Keep only declaration data in the index. Expand optional LSP fields on demand.
@@ -87,7 +87,7 @@ fn (item IndexedCompletion) to_detail() Detail {
 }
 
 struct ParsedModuleCompletionIndex {
-	conditional_labels []GuardedCompletion
+	conditional_labels     []GuardedCompletion
 	items                  []IndexedCompletion
 	has_conditional        bool
 	has_conditional_public bool
@@ -1559,8 +1559,8 @@ fn (mut app App) signature_for_indexed_location(location Location, name string, 
 // done reports whether the index fully answered the request; resp is only
 // meaningful when done is true.
 struct IndexedPhase {
-	done bool
-	resp Response
+	done       bool
+	resp       Response
 	completion ?PendingCompletion
 }
 
@@ -1776,7 +1776,6 @@ fn (mut app App) operation_at_pos_native(method Method, request Request) Respons
 		}
 	}
 
-
 	// Resolve declarations from VLS's authoritative source index before reaching
 	// for a compiler `-line-info` query. Free functions and top-level declarations
 	// do not require receiver type inference, so this path is both deterministic
@@ -1975,10 +1974,10 @@ fn (plan &PendingCompletion) response(id int, extra []Detail) Response {
 	matches := if plan.query == '' { items } else { completion_matches(items, plan.query) }
 	budgeted, truncated := apply_completion_budget(matches)
 	return Response{
-		id: id
+		id:     id
 		result: CompletionList{
 			is_incomplete: truncated || plan.imports_pending
-			items: completion_items_with_resolve_data(plan.uri, plan.position, budgeted)
+			items:         completion_items_with_resolve_data(plan.uri, plan.position, budgeted)
 		}
 	}
 }
@@ -2105,8 +2104,8 @@ fn (mut app App) indexed_completions(uri string, position Position, queries ...s
 						module_result := app.get_imported_module_member_completions(module_path, os.dir(uri_to_path(uri)))
 						return IndexedCompletionResult{
 							conditional_labels: module_result.conditional_labels
-							items:        module_result.items
-							use_compiler: module_result.use_compiler
+							items:              module_result.items
+							use_compiler:       module_result.use_compiler
 						}
 					}
 				}
@@ -2209,10 +2208,10 @@ fn (mut app App) indexed_completions(uri string, position Position, queries ...s
 		}
 	}
 	return IndexedCompletionResult{
-		items:           details
+		items:              details
 		conditional_labels: module_result.conditional_labels
-		use_compiler:    module_result.use_compiler
-		imports_pending: imports_pending
+		use_compiler:       module_result.use_compiler
+		imports_pending:    imports_pending
 	}
 }
 
@@ -3936,6 +3935,25 @@ fn struct_field_is_public(lines []string, struct_symbol DocumentSymbol, field_sy
 	return is_public
 }
 
+// struct_field_name_from_line strips inline field modifiers (`mut`, `pub`,
+// `pub mut`) and leading attributes before reading the field identifier.
+fn struct_field_name_from_line(line string) string {
+	mut rest := line.trim_space()
+	for {
+		if rest.starts_with('@[') {
+			close_idx := rest.index(']') or { return '' }
+			rest = rest[close_idx + 1..].trim_space()
+			continue
+		}
+		word := first_word(rest)
+		if word in ['mut', 'pub'] {
+			rest = rest[word.len..].trim_space()
+			continue
+		}
+		return word
+	}
+}
+
 fn field_completion_from_symbol(lines []string, code_lines []string, symbol DocumentSymbol) ?Detail {
 	line_idx := symbol.range.start.line
 	if line_idx < 0 || line_idx >= lines.len || line_idx >= code_lines.len {
@@ -3945,7 +3963,7 @@ fn field_completion_from_symbol(lines []string, code_lines []string, symbol Docu
 		return none
 	}
 	code := code_lines[line_idx].trim_space()
-	if code.starts_with('@[') || first_word(code) != symbol.name {
+	if code.starts_with('@[') || struct_field_name_from_line(code) != symbol.name {
 		return none
 	}
 	return Detail{
@@ -3981,7 +3999,7 @@ fn qualify_embedded_receiver_type(receiver_type string, embedded_type string) st
 
 fn struct_field_source_type(code_line string, field_name string) string {
 	code := code_line.trim_space()
-	if field_name == '' || first_word(code) != field_name {
+	if field_name == '' || struct_field_name_from_line(code) != field_name {
 		return ''
 	}
 	return type_after_identifier(code, field_name)
@@ -5013,9 +5031,9 @@ fn (mut app App) get_imported_module_member_completions(module_path string, work
 		}
 	}
 	return IndexedModuleCompletionResult{
-		items:        items
+		items:              items
 		conditional_labels: conditional_labels
-		use_compiler: conditional_labels.len > 0 || items.len == 0
+		use_compiler:       conditional_labels.len > 0 || items.len == 0
 	}
 }
 
@@ -5291,9 +5309,9 @@ fn parse_module_member_completions_from_lines(lines []string, conditional_lines 
 				name := first_word(trimmed)
 				if is_valid_v_identifier_name(name) {
 					items << IndexedCompletion{
-						kind:      6 // CompletionItemKind.Variable
-						label:     name
-						detail:    '__global'
+						kind:   6 // CompletionItemKind.Variable
+						label:  name
+						detail: '__global'
 					}
 				}
 			}
@@ -5427,7 +5445,7 @@ fn parse_module_member_completions_from_lines(lines []string, conditional_lines 
 		}
 	}
 	return ParsedModuleCompletionIndex{
-		conditional_labels: conditional_labels
+		conditional_labels:     conditional_labels
 		items:                  items
 		has_conditional:        has_conditional
 		has_conditional_public: has_conditional_public
@@ -5965,7 +5983,7 @@ fn (mut app App) handle_workspace_symbol(request Request) Response {
 		if cached.generation == app.index_generation {
 			if matches := cached.refine(query) {
 				app.end_progress(token, '')
-				return Response{id: request.id, result: matches}
+				return Response{ id: request.id, result: matches }
 			}
 		}
 	}
@@ -7314,7 +7332,9 @@ fn (mut app App) find_indexed_source_definition(dir string, symbol string, activ
 	for open_uri, _ in app.open_files {
 		path := uri_to_path(open_uri)
 		if os.file_name(path) !in active_file_names
-			|| !same_index_dir(os.dir(path), lexical_index_path(dir), normalized_dir) { continue }
+			|| !same_index_dir(os.dir(path), lexical_index_path(dir), normalized_dir) {
+			continue
+		}
 		entry := app.symbol_index[open_uri] or { continue }
 		if entry.module_name != expected_module { continue }
 		for sym in entry.symbols() {
@@ -7459,7 +7479,7 @@ fn (mut app App) cached_definition_symbols(key string, dir string, expected_modu
 	}
 	app.evict_definition_cache()
 	app.definition_cache[key] = DefinitionCache{
-		open_uris: app.open_files.keys()
+		open_uris:  app.open_files.keys()
 		generation: generation
 		by_symbol:  by_symbol
 	}
@@ -7491,10 +7511,10 @@ fn (app &App) local_navigation_target(uri string, lines []string, position Posit
 		return none
 	}
 	return Location{
-		uri: uri
+		uri:   uri
 		range: LSPRange{
 			start: Position{binding.line, start_col}
-			end: Position{binding.line, end_col}
+			end:   Position{binding.line, end_col}
 		}
 	}
 }
@@ -9160,8 +9180,8 @@ fn scan_declarations(code_lines []string) []SourceDeclaration {
 			if line == 'mut:' || line == 'pub:' || line == 'pub mut:' || line == '__global:' {
 				continue
 			}
-			// First token before whitespace is the field name
-			field_name := first_word(line)
+			// The identifier after any inline `mut`/`pub` modifier is the field name.
+			field_name := struct_field_name_from_line(line)
 			if field_name != '' && !field_name.starts_with('//') {
 				symbols << SourceDeclaration{field_name, sym_kind_field, i}
 			}
@@ -10181,8 +10201,8 @@ fn (mut app App) collect_module_completions(current_file_uri string, working_dir
 	}
 	result := IndexedModuleCompletionResult{
 		conditional_labels: conditional_labels
-		items:        items
-		use_compiler: has_conditional
+		items:              items
+		use_compiler:       has_conditional
 	}
 	app.evict_module_completions_cache()
 	app.module_completions_cache[cache_key] = ModuleCompletionsCache{

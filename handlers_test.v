@@ -19455,3 +19455,31 @@ fn test_module_declaration_location_resolves_import_from_project_vlib() {
 	assert location.uri == path_to_uri(rand_file), 'the jump lands on rand.v'
 	assert location.range.start.line == 0, 'the jump lands on the module line'
 }
+
+fn test_struct_field_completion_inline_mut_modifier() {
+	mut app := create_test_app()
+	defer {
+		cleanup_test_app(app)
+	}
+	test_dir := os.join_path(app.temp_dir, 'inline_mut_struct_field_completion')
+	must_mkdir_all(test_dir)
+	main_file := os.join_path(test_dir, 'main.v')
+	content := 'module test_module\n\nstruct MyStruct {\n\tmut     my_field int\n}\n\nfn my_method(s MyStruct) {\n\ts.\n}\n'
+	must_write_file(main_file, content)
+	uri := path_to_uri(main_file)
+	app.open_files[uri] = content
+	lines := content.split_into_lines()
+	completion_line := lines.index('\ts.')
+	assert completion_line >= 0
+	indexed := app.indexed_completions(uri, Position{
+		line: completion_line
+		char: lines[completion_line].len
+	})
+	labels := indexed.items.map(it.label)
+	assert 'my_field' in labels, labels.str()
+	assert 'mut' !in labels, labels.str()
+	decls := scan_declarations(source_code_lines(content))
+	assert decls.any(it.kind == sym_kind_field && it.name == 'my_field')
+	assert !decls.any(it.kind == sym_kind_field && it.name == 'mut')
+	assert struct_field_source_type('mut my_field int', 'my_field') == 'int'
+}
