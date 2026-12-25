@@ -30,11 +30,13 @@ struct Binding {
 	// never re-labels the return types of a real function as parameters.
 	anon bool
 	// synthetic marks a binding that FactBuilder synthesized (an implicit `it`,
-	// `a`/`b` for a higher-order method call, or an `err` in an `or`/guard `else`)
-	// rather than one written in the source's declaration. Synthetic bindings are
-	// scope/classification-model entries only: they never surface in identifier
-	// occurrence or index content. The semantic-token layer distinguishes them
-	// with a dedicated modifier.
+	// `a`/`b` for a higher-order method call, an `err` in an `or`/guard `else`,
+	// or the `index` of an array `init:` field) rather than one written in the
+	// source's declaration. These are always predefined names the user never
+	// declares in source; a user-typed guard variable (`if n := ...`) is NOT
+	// synthetic. Synthetic bindings are scope/classification-model entries only:
+	// they never surface in identifier occurrence or index content. The
+	// semantic-token layer distinguishes them with a dedicated modifier.
 	synthetic bool
 }
 
@@ -2922,7 +2924,10 @@ fn (b &FactBuilder) for_header_contains_in(from_idx int, brace_idx int) bool {
 
 fn (mut b FactBuilder) add_if_guard_bindings(if_idx int, brace_idx int, scope_idx int) bool {
 	// Pattern: if mut name := expr {  / if name := expr {. Returns whether a
-	// `err`. The guard name itself is synthesized into the block scope.
+	// `err`. The guard name is bound into the block scope, but with `synthetic`
+	// unset: unlike the predefined closure names (`it`/`a`/`b`/`err`/`index`),
+	// the guard variable is user-typed, so it is a real (read-/mutable) local
+	// binding, not a synthesized one.
 	mut guard := false
 	mut j := if_idx + 1
 	for j < brace_idx && j < b.tokens.len {
@@ -2940,7 +2945,6 @@ fn (mut b FactBuilder) add_if_guard_bindings(if_idx int, brace_idx int, scope_id
 						mutable:   true
 						decl_line: nt.line
 						decl_col:  nt.start
-						synthetic: true
 					})
 				}
 			}
@@ -2955,7 +2959,6 @@ fn (mut b FactBuilder) add_if_guard_bindings(if_idx int, brace_idx int, scope_id
 					mutable:   false
 					decl_line: t.line
 					decl_col:  t.start
-					synthetic: true
 				})
 			}
 		}

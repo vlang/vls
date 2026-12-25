@@ -272,12 +272,12 @@ fn classify_v_tokens(lines []string, lexed []LexToken, mut state ClassifyState) 
 						mod_bits |= sem_mod_default_library
 					}
 					// A binding FactBuilder synthesized — an implicit `it`/`a`/`b`
-					// for a higher-order method trailing closure, the `x` of an
-					// `if x := ...` guard, or `err` in an `or`/guard `else` — is a
-					// read-only, source-never-declared variable. Mark it `synthetic`
-					// so clients can tell it from a source-written variable. A `mut`
-					// guard (`if mut n := ...`) is excepted: its `n` is reassigned,
-					// so it carries `mutable`, never `synthetic`.
+					// for a higher-order method trailing closure, the `index` of an
+					// array `init:` field, or `err` in an `or`/guard `else` — is a
+					// read-only, source-never-declared (and always predefined-named)
+					// variable. Mark it `synthetic` so clients can tell it from a
+					// source-written variable. An `if x := ...` guard's `x` is
+					// user-typed, so it is NOT synthetic.
 					if bound_ok && (tok_type == sem_tok_variable || tok_type == sem_tok_parameter
 						|| tok_type == sem_tok_receiver_parameter)
 						&& mod_bits & sem_mod_mutable == 0 {

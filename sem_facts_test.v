@@ -222,7 +222,8 @@ fn test_build_file_facts_struct_mut_section_scoping() {
 // makes available: `it` for a `.map/.filter/.all/.any/.count` chain, `a`/`b` for
 // `.sort/.sorted`, `err` for `or { }` and for `else { }` after a closed guard,
 // and the `x` of an `if x := ... {` guard. Each is a scope-only entry (never an
-// identifier/index member) marked `synthetic`.
+// identifier/index member); the predefined closure names carry `synthetic`, while
+// the user-typed guard `x` does not.
 fn test_build_file_facts_synthesizes_implicit_bindings() {
 	content := 'fn main() {\n\tnums := [3, 1, 2]\n\tnums.sort(a, b) { return a < b }\n\tcount := nums.filter(it > 0).len\n\tread := os.read_file("f") or { eprintln(err)\n\t\t""\n\t}\n\tif v := check() { println(v)\n\t} else { println(err) }\n}\n'
 	lines, tokens := facts_tokens(content)
@@ -246,12 +247,13 @@ fn test_build_file_facts_synthesizes_implicit_bindings() {
 		return
 	}
 	assert err.kind == .local && err.synthetic, 'err is a synthetic local'
-	// `if v := ... { ... } else { ... }`: the guard binds v, the else binds err.
+	// `if v := ... { ... } else { ... }`: the guard binds a user-typed local v
+	// (NOT synthetic), and the else binds the synthetic err.
 	v := facts.binding_at('v', 7, 4) or {
 		assert false, 'guard v binding missing'
 		return
 	}
-	assert v.kind == .local && v.synthetic, 'guard v is a synthetic local'
+	assert v.kind == .local && !v.synthetic, 'guard v is a real (non-synthetic) local'
 	else_err := facts.binding_at('err', 8, 18) or {
 		assert false, 'guard else err missing'
 		return

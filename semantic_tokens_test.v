@@ -1257,11 +1257,11 @@ fn test_classify_targeted_import_items_all_kinds_not_namespace() {
 }
 
 // The synthetic bindings FactBuilder generates (Part 3) — `it`/`a`/`b` for a
-// chain-method trailing closure, the `x` of an `if x := ...` guard, and `err`
-// in an `or`/guard `else` — are read-only source-never-declared variables. The
-// classifier marks them with a `synthetic` modifier (bit 4), wired into the
+// chain-method trailing closure and `err` in an `or`/guard `else` — are read-only
+// source-never-declared variables. The classifier marks them with a `synthetic`
+// modifier (bit 4), wired into the
 // legend so the wire shape grows by exactly one entry at the documented
-// 4-modifier baseline.
+// 4-modifier baseline. A user-typed `if x := ...` guard `x` is NOT synthetic.
 fn test_synthetic_bindings_carry_synthetic_modifier() {
 	assert semantic_token_modifiers() == ['declaration', 'constant', 'mutable', 'defaultLibrary',
 		'synthetic']
@@ -1286,11 +1286,14 @@ fn test_synthetic_bindings_carry_synthetic_modifier() {
 			assert t.mod_bits & sem_mod_synthetic != 0, 'err carries synthetic, got ${t.mod_bits}'
 		}
 	}
-	// The `v` of the `if v := ... { }` guard is synthetic and read-only; its uses
-	// inside the block inherit the binding, so every `v` token carries it.
+	// The `v` of the `if v := ... { }` guard is a user-typed local: it is read-only
+	// (non-mutable) but NOT synthetic (the guard name is user-written, unlike the
+	// predefined `it`/`a`/`b`/`err`/`index`). Its uses inside the block inherit the
+	// binding, so no `v` token carries the synthetic modifier.
 	for t in tokens {
 		if t.line == 4 && lines[4][t.start..t.start + t.length] == 'v' {
-			assert t.mod_bits & sem_mod_synthetic != 0, 'guard v carries synthetic, got ${t.mod_bits}'
+			assert t.mod_bits & sem_mod_synthetic == 0, 'guard v is NOT synthetic, got ${t.mod_bits}'
+			assert t.mod_bits & sem_mod_mutable == 0, 'guard v stays read-only, got ${t.mod_bits}'
 		}
 	}
 }
