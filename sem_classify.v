@@ -48,6 +48,13 @@ struct ClassifyState {
 	// declaration and its mutability without re-scanning type bodies. The packed
 	// integer key keeps the per-identifier lookup allocation free.
 	member_at map[i64]MemberFacts
+	// top_level_decls is a name index of the declarations that shadow a default
+	// library builtin: bare (non-receiver) top-level functions and every type.
+	// Built once at state-build time so the per-identifier "does this file
+	// declare a top-level `word`?" probe is O(1) instead of a linear scan of
+	// `facts.functions` + `facts.types` on every identifier (which made the
+	// classify stage O(tokens x declarations) on large files).
+	top_level_decls map[string]bool
 }
 
 // build_classify_state assembles a ClassifyState from a FileFacts plus the
@@ -62,11 +69,25 @@ fn build_classify_state(facts FileFacts, import_aliases map[string]bool, goto_la
 	for mb in facts.anon_members {
 		member_at[position_key(mb.line, mb.col)] = mb
 	}
+	// Index top-level declaration names once (see `top_level_decls`): a bare
+	// top-level function or any type shadowing a builtin name must not carry the
+	// `default_library` modifier. Methods (receiver-bound) are excluded, matching
+	// `file_declares_top_level`.
+	mut top_level_decls := map[string]bool{}
+	for f in facts.functions {
+		if f.receiver_type == '' {
+			top_level_decls[f.name] = true
+		}
+	}
+	for t in facts.types {
+		top_level_decls[t.name] = true
+	}
 	return ClassifyState{
 		import_aliases:   import_aliases
 		goto_label_names: goto_labels
 		facts:            facts
 		member_at:        member_at
+		top_level_decls:  top_level_decls
 	}
 }
 
@@ -245,7 +266,7 @@ fn classify_v_tokens(lines []string, lexed []LexToken, mut state ClassifyState) 
 					// not be annotated default_library. Only genuine unscoped
 					// builtin uses (`x := free` with no user `fn free`) keep it.
 					if previous_nonspace_byte(line, t.start) != `.`
-						&& !file_declares_top_level(state.facts, word)
+						&& !(word in state.top_level_decls)
 						&& ((tok_type == sem_tok_type && word in v_builtin_types)
 							|| (tok_type == sem_tok_function && word in v_builtins)) {
 						mod_bits |= sem_mod_default_library
@@ -817,28 +838,6 @@ fn find_matching_paren(line string, open int) int {
 		i++
 	}
 	return -1
-}
-
-// file_declares_top_level reports whether the classification file itself
-// declares a bare top-level function or a type named `word`. A user declaration
-// of a builtin name shadows the default-library builtin, so its declaration and
-// uses of that user binding must not carry the `default_library` modifier (which
-// is otherwise decided purely lexically by membership in v_builtins /
-// v_builtin_types). Methods (receiver-bound functions) are excluded, because a
-// bare builtin-named call still refers to the builtin when the name is only a
-// receiver method, not a top-level declaration.
-fn file_declares_top_level(facts FileFacts, word string) bool {
-	for f in facts.functions {
-		if f.name == word && f.receiver_type == '' {
-			return true
-		}
-	}
-	for t in facts.types {
-		if t.name == word {
-			return true
-		}
-	}
-	return false
 }
 
 // opener_is_struct_literal reports whether the `{` at byte column `col` of

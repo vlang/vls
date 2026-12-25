@@ -172,6 +172,7 @@ fn (mut app App) drop_sem_model(uri string) {
 		s.generations[uri] = s.generations[uri] + 1
 		s.pending.delete(uri)
 		s.warmed.delete(uri)
+		s.generations.delete(uri)
 		s.mutex.unlock()
 	}
 }
@@ -436,6 +437,7 @@ fn (mut app App) drop_sem_resolve(uri string) {
 		s.generations[uri] = s.generations[uri] + 1
 		s.resolve_pending.delete(uri)
 		s.resolve_done.delete(uri)
+		s.generations.delete(uri)
 		s.mutex.unlock()
 	}
 }
