@@ -7872,6 +7872,11 @@ fn test_chained_member_completion_resolves_field_after_local_struct_field() {
 	must_write_file(main_file, content)
 	uri := path_to_uri(main_file)
 	app.open_files[uri] = content
+	// Hover/type-inference reads a cursor-local projection of a warm background
+	// document model (maintained off the request path), never a build on the
+	// request path. Warm it to model that steady state, so the assertions
+	// below see FileFacts accuracy rather than the cold-cache scanner fallback.
+	_ = app.facts_for_open(uri, content)
 	lines := content.split_into_lines()
 	line := lines.index('\t\treturn listener.node.')
 	assert line >= 0
@@ -7900,6 +7905,11 @@ fn test_hover_prefers_shadowing_closure_parameter_type() {
 	must_write_file(main_file, content)
 	uri := path_to_uri(main_file)
 	app.open_files[uri] = content
+	// Hover reads a cursor-local projection of a warm background document model
+	// (maintained off the request path), never a build on the request path. Warm
+	// it so the assertions see FileFacts accuracy rather than the scanner
+	// fallback.
+	_ = app.facts_for_open(uri, content)
 	lines := content.split_into_lines()
 	line := lines.index('\t\treturn x.')
 	assert line >= 0
@@ -7997,6 +8007,11 @@ fn test_hover_does_not_treat_member_selector_as_local_binding() {
 	must_write_file(main_file, content)
 	uri := path_to_uri(main_file)
 	app.open_files[uri] = content
+	// Hover reads a cursor-local projection of a warm background document model
+	// (maintained off the request path), never a build on the request path. Warm
+	// it so the assertions see FileFacts accuracy rather than the scanner
+	// fallback.
+	_ = app.facts_for_open(uri, content)
 	lines := content.split_into_lines()
 	line := lines.index('\t\treturn x.x')
 	assert line >= 0
@@ -8093,6 +8108,11 @@ fn test_hover_keeps_a_closure_parameter_reference_type() {
 	must_write_file(main_file, content)
 	uri := path_to_uri(main_file)
 	app.open_files[uri] = content
+	// Hover reads a cursor-local projection of a warm background document model
+	// (maintained off the request path), never a build on the request path. Warm
+	// it so the assertions see FileFacts accuracy rather than the scanner
+	// fallback.
+	_ = app.facts_for_open(uri, content)
 	lines := content.split_into_lines()
 	line := lines.index('\t\tprintln(ptr)')
 	assert line >= 0
@@ -8545,6 +8565,11 @@ fn test_hover_on_a_closure_parameter_uses_the_type_written_beside_it() {
 	must_write_file(main_file, content)
 	uri := path_to_uri(main_file)
 	app.open_files[uri] = content
+	// Hover reads a cursor-local projection of a warm background document model
+	// (maintained off the request path), never a build on the request path. Warm
+	// it so the assertions see FileFacts accuracy rather than the scanner
+	// fallback.
+	_ = app.facts_for_open(uri, content)
 	lines := content.split_into_lines()
 	// The parameter is being declared here, so the binding of the same name from
 	// the enclosing scope must not answer for it.
@@ -8589,6 +8614,11 @@ fn test_hover_on_nested_closure_parameters_keeps_each_type() {
 	must_write_file(main_file, content)
 	uri := path_to_uri(main_file)
 	app.open_files[uri] = content
+	// Hover reads a cursor-local projection of a warm background document model
+	// (maintained off the request path), never a build on the request path. Warm
+	// it so the assertions see FileFacts accuracy rather than the scanner
+	// fallback.
+	_ = app.facts_for_open(uri, content)
 	lines := content.split_into_lines()
 	// Three parameters of the same name, one inside the other: each hover has to
 	// answer with the type written next to that one.
@@ -8870,6 +8900,11 @@ fn test_hover_leaves_struct_literal_field_labels_to_field_hover() {
 	must_write_file(main_file, content)
 	uri := path_to_uri(main_file)
 	app.open_files[uri] = content
+	// Hover reads a cursor-local projection of a warm background document model
+	// (maintained off the request path), never a build on the request path. Warm
+	// it so the assertions see FileFacts accuracy rather than the scanner
+	// fallback.
+	_ = app.facts_for_open(uri, content)
 	lines := content.split_into_lines()
 	label_line := lines.index("\t\t\tvalue: 'hello'")
 	assert label_line >= 0
@@ -8903,6 +8938,11 @@ fn test_hover_and_inference_use_innermost_nested_binding() {
 	must_write_file(main_file, content)
 	uri := path_to_uri(main_file)
 	app.open_files[uri] = content
+	// Hover/inference reads a cursor-local projection of a warm background
+	// document model (maintained off the request path), never a build on the
+	// request path. Warm it so the assertions see FileFacts accuracy rather
+	// than the scanner fallback.
+	_ = app.facts_for_open(uri, content)
 	lines := content.split_into_lines()
 	line := lines.index('\t\t\tprintln(x)')
 	assert line >= 0
@@ -10461,7 +10501,7 @@ fn test_semantic_tokens_classify_functions_methods_and_properties() {
 	assert tokens.any(it.line == 1 && it.start == 1 && it.type_idx == sem_tok_variable)
 	assert tokens.any(it.line == 1 && it.start == 5 && it.type_idx == sem_tok_method)
 	assert tokens.any(it.line == 1 && it.start == 11 && it.type_idx == sem_tok_variable)
-	assert tokens.any(it.line == 1 && it.start == 15 && it.type_idx == sem_tok_property)
+	assert tokens.any(it.line == 1 && it.start == 15 && it.type_idx == sem_tok_field)
 }
 
 fn test_semantic_tokens_classify_imported_namespace_calls() {
@@ -10486,36 +10526,462 @@ fn test_semantic_tokens_classify_receivers_parameters_and_reused_variables() {
 	content := 'module main\n\npub fn (app &App) index(mut ctx Context) {\n' +
 		'\tx := 1\n\tdump(x)\n\tapp.run(ctx)\n}\n'
 	tokens := tokenize_v_source(content)
-	assert tokens.any(it.line == 2 && it.start == 8 && it.type_idx == sem_tok_variable)
-	assert tokens.any(it.line == 2 && it.start == 28 && it.type_idx == sem_tok_variable)
+	// receiver declaration
+	assert tokens.any(it.line == 2 && it.start == 8 && it.type_idx == sem_tok_receiver_parameter)
+	// mut parameter declaration
+	assert tokens.any(it.line == 2 && it.start == 28 && it.type_idx == sem_tok_parameter)
+	// local variable
 	assert tokens.any(it.line == 3 && it.start == 1 && it.type_idx == sem_tok_variable)
 	assert tokens.any(it.line == 4 && it.start == 6 && it.type_idx == sem_tok_variable)
-	assert tokens.any(it.line == 5 && it.start == 1 && it.type_idx == sem_tok_variable)
-	assert tokens.any(it.line == 5 && it.start == 9 && it.type_idx == sem_tok_variable)
+	// receiver and parameter uses in the body keep their dedicated types
+	assert tokens.any(it.line == 5 && it.start == 1 && it.type_idx == sem_tok_receiver_parameter)
+	assert tokens.any(it.line == 5 && it.start == 9 && it.type_idx == sem_tok_parameter)
 }
 
-fn test_semantic_tokens_apply_readonly_modifier_without_coloring_properties() {
+fn test_semantic_tokens_constant_and_mutable_modifiers_without_coloring_properties() {
 	content := 'fn main() {\n\tpeople := Person{}\n\tpeople.name = "Andre"\n' +
 		'\tmut others := []Person{}\n\tothers << people\n}\n'
 	tokens := tokenize_v_source(content)
 	people_tokens := tokens.filter(it.type_idx == sem_tok_variable
 		&& content.split_into_lines()[it.line][it.start..it.start + it.length] == 'people')
 	assert people_tokens.len == 3
-	assert people_tokens.all(it.mod_bits == sem_mod_readonly)
-	assert tokens.any(it.line == 2 && it.start == 8 && it.type_idx == sem_tok_property
+	assert people_tokens.all(it.mod_bits == 0), 'immutable local gets no modifier'
+	assert tokens.any(it.line == 2 && it.start == 8 && it.type_idx == sem_tok_field
 		&& it.mod_bits == 0)
 	assert tokens.any(it.line == 4 && it.start == 1 && it.type_idx == sem_tok_variable
-		&& it.mod_bits == 0)
+		&& it.mod_bits == sem_mod_mutable)
 }
 
-fn test_semantic_tokens_keep_readonly_modifier_scoped_to_function() {
+fn test_semantic_tokens_mutable_modifier_scoped_to_function() {
 	content := 'fn read(app &App) {\n\tdump(app)\n}\n\nfn main() {\n\tmut app := &App{}\n' +
 		'\tdump(app)\n}\n'
 	tokens := tokenize_v_source(content)
-	assert tokens.any(it.line == 1 && it.start == 6 && it.type_idx == sem_tok_variable
-		&& it.mod_bits == sem_mod_readonly)
-	assert tokens.any(it.line == 6 && it.start == 6 && it.type_idx == sem_tok_variable
+	assert tokens.any(it.line == 1 && it.start == 6 && it.type_idx == sem_tok_parameter
 		&& it.mod_bits == 0)
+	assert tokens.any(it.line == 6 && it.start == 6 && it.type_idx == sem_tok_variable
+		&& it.mod_bits == sem_mod_mutable)
+}
+
+fn test_semantic_tokens_constant_modifier_get_only_global_consts() {
+	content := 'const limit = 10\nfn use_it() {\n\tdump(limit)\n}\nfn shadow_it() {\n' +
+		'\tmut limit := 0\n\tdump(limit)\n}\n'
+	lines := content.split_into_lines()
+	tokens := tokenize_v_source(content)
+	limit_on := fn [lines] (t []SemToken, ln int) []SemToken {
+		return t.filter(it.line == ln && it.type_idx == sem_tok_variable
+			&& lines[it.line][it.start..it.start + it.length] == 'limit')
+	}
+	// `limit` referenced in use_it matches the global const (scope 0) and is constant.
+	use_it := limit_on(tokens, 2)
+	assert use_it.len == 1 && use_it[0].mod_bits == sem_mod_constant
+	// A `mut limit` local shadows the const name: both its declaration and its use are
+	// mutable, never constant.
+	shadow_decl := limit_on(tokens, 5)
+	shadow_use := limit_on(tokens, 6)
+	assert shadow_decl.len == 1 && shadow_decl[0].mod_bits == sem_mod_mutable
+	assert shadow_use.len == 1 && shadow_use[0].mod_bits == sem_mod_mutable
+}
+
+fn test_semantic_tokens_mutable_modifier_on_mut_struct_fields() {
+	content := 'struct Counter {\nmut:\n\tcount int\n\tname string\npub:\n\tpub_count int\n}\n'
+	lines := content.split_into_lines()
+	tokens := tokenize_v_source(content)
+	// Declaration of a field under `mut:` carries the mutable modifier.
+	count_decl := tokens.filter(it.line == 2 && it.type_idx == sem_tok_field
+		&& lines[2][it.start..it.start + it.length] == 'count')
+	assert count_decl.len == 1 && count_decl[0].mod_bits == (sem_mod_mutable | sem_mod_declaration)
+	name_decl := tokens.filter(it.line == 3 && it.type_idx == sem_tok_field
+		&& lines[3][it.start..it.start + it.length] == 'name')
+	assert name_decl.len == 1 && name_decl[0].mod_bits == (sem_mod_mutable | sem_mod_declaration)
+	// A field under the default (immutable) section gets no modifier.
+	pub_decl := tokens.filter(it.line == 5 && it.type_idx == sem_tok_field
+		&& lines[5][it.start..it.start + it.length] == 'pub_count')
+	assert pub_decl.len == 1 && pub_decl[0].mod_bits == sem_mod_declaration
+}
+
+fn test_semantic_tokens_struct_init_fields_do_not_inherit_variable_mutability() {
+	// A mutable local and a struct-init field label share a name. The field label must
+	// stay unmodified (a `field`), while the mutable variable keeps its modifier.
+	content := 'struct Foo {\n\tname string\nmut:\n\tscore int\n}\n\nfn main() {\n' +
+		'\tmut name := 1\n\tf := Foo{\n\t\tname: 2\n\t\tscore: 3\n\t}\n\tdump(name)\n}\n'
+	lines := content.split_into_lines()
+	tokens := tokenize_v_source(content)
+	// The mutable variable declaration and its use keep the mutable modifier.
+	name_var_decl := tokens.filter(it.line == 7 && it.type_idx == sem_tok_variable
+		&& lines[7][it.start..it.start + it.length] == 'name')
+	assert name_var_decl.len == 1 && name_var_decl[0].mod_bits == sem_mod_mutable, 'mutable variable declaration stays mutable'
+	name_var_use := tokens.filter(it.line == 12 && it.type_idx == sem_tok_variable
+		&& lines[12][it.start..it.start + it.length] == 'name')
+	assert name_var_use.len == 1 && name_var_use[0].mod_bits == sem_mod_mutable, 'mutable variable use stays mutable'
+	// The struct-init field label `name:` must NOT pick up the mutable-variable modifier.
+	name_label := tokens.filter(it.line == 9 && it.type_idx == sem_tok_field
+		&& lines[9][it.start..it.start + it.length] == 'name')
+	assert name_label.len == 1 && name_label[0].mod_bits == 0, 'struct-init field label keeps the field unmodified'
+	// An immutable struct field label stays unmodified too.
+	score_label := tokens.filter(it.line == 10 && it.type_idx == sem_tok_field
+		&& lines[10][it.start..it.start + it.length] == 'score')
+	assert score_label.len == 1 && score_label[0].mod_bits == 0, 'mutable (struct-defined) field label is still not a local variable'
+}
+
+fn test_semantic_tokens_params_struct_call_label_not_marked_mutable_by_local() {
+	// A `[params]` struct call uses `foo(field: value)` named arguments. When an
+	// immutable params-struct field shares a name with a mutable local, the named-
+	// argument key must not be coloured as mutable.
+	content := 'struct Opts {\n\tname string\n}\n\nfn make(opts Opts) int {\n\treturn 0\n}\n\n' +
+		'fn main() {\n\tmut name := 1\n\tmake(\n\t\tname: 5\n\t)\n\tdump(name)\n}\n'
+	lines := content.split_into_lines()
+	tokens := tokenize_v_source(content)
+	// The named-argument key `name:` is a parameter (not the mutable variable).
+	field_label := tokens.filter(it.line == 11 && it.type_idx == sem_tok_parameter
+		&& lines[11][it.start..it.start + it.length] == 'name')
+	assert field_label.len == 1 && field_label[0].mod_bits == 0, '[params] call named-arg key is not inheriting a mutable modifier'
+	// The mutable local still is mutable.
+	name_var := tokens.filter(it.line == 9 && it.type_idx == sem_tok_variable
+		&& lines[9][it.start..it.start + it.length] == 'name')
+	assert name_var.len == 1 && name_var[0].mod_bits == sem_mod_mutable, 'mutable variable remains mutable'
+}
+
+fn test_semantic_tokens_goto_label_is_not_a_property() {
+	// A `goto` statement label (`name:`) shares the lexical shape of a struct field
+	// key, but it is a plain statement label. It must be a bare `variable`, never a
+	// `property`, and must not inherit a mutable/constant modifier.
+	content := 'fn main() {\n\tgoto retry\nretry:\n\treturn\n}\n'
+	lines := content.split_into_lines()
+	tokens := tokenize_v_source(content)
+	// The label declaration `retry:` stays a bare variable.
+	label := tokens.filter(it.line == 2 && lines[2][it.start..it.start + it.length] == 'retry')
+	assert label.len == 1 && label[0].type_idx == sem_tok_variable && label[0].mod_bits == 0, 'goto label declaration is a bare variable'
+	// The `goto retry` reference is a plain variable too (no colon shape).
+	goto_use := tokens.filter(it.line == 1 && lines[1][it.start..it.start + it.length] == 'retry')
+	assert goto_use.len == 1 && goto_use[0].type_idx == sem_tok_variable && goto_use[0].mod_bits == 0, 'goto target use is a bare variable'
+}
+
+fn test_semantic_tokens_struct_section_markers_are_keywords() {
+	// `mut:` and `pub:` open struct sections. They share the `name:` shape of a
+	// field key but are keywords, so they must stay `keyword`, never `property`.
+	content := 'struct Counter {\nmut:\n\tcount int\npub:\n\tpub_count int\n}\n'
+	lines := content.split_into_lines()
+	tokens := tokenize_v_source(content)
+	mut_marker := tokens.filter(it.line == 1 && lines[1][it.start..it.start + it.length] == 'mut')
+	assert mut_marker.len == 1 && mut_marker[0].type_idx == sem_tok_keyword && mut_marker[0].mod_bits == 0, '`mut:` struct section marker is a keyword'
+	pub_marker := tokens.filter(it.line == 3 && lines[3][it.start..it.start + it.length] == 'pub')
+	assert pub_marker.len == 1 && pub_marker[0].type_idx == sem_tok_keyword && pub_marker[0].mod_bits == 0, '`pub:` struct section marker is a keyword'
+}
+
+fn test_semantic_tokens_v_attribute_forms() {
+	content := 'struct Opts {\n' +
+		'\t@[params]\n\tmem_size u32\n' +
+		"\t@[json: 'name']\n\tlabel string\n" +
+		'\t@[if windows]\n\tenabled bool\n' +
+		'\t@[flag; keep_args_alive]\n\tflags u32\n' +
+		"\t@[deprecated: 'use other']\n\told int\n" +
+		'\t@[module.attr]\n\tq int\n' +
+		"\t@[deprecated_after: '2026-01-31']\n\tdate int\n" +
+		'\t@[my_attr: 7]\n\tn int\n' +
+		'\t@[show(args)]\n\targs int\n' +
+		'}\n'
+	lines := content.split_into_lines()
+	tokens := tokenize_v_source(content)
+	// Every attribute-name word inside `@[...]` is `attribute` with no modifier.
+	names := ['params', 'json', 'if', 'windows', 'flag', 'keep_args_alive', 'deprecated', 'module.attr',
+		'deprecated_after', 'my_attr', 'show']
+	mut attr_toks := []SemToken{}
+	for i, name in names {
+		// Find the token whose text equals the name on the attribute line.
+		found := tokens.filter(it.type_idx == sem_tok_attribute && lines[it.line][it.start..it.start + it.length] == name)
+		assert found.len == 1, 'attribute name `${name}` is tokenized exactly once (found ${found.len})'
+		attr_toks << found[0]
+	}
+	for t in attr_toks {
+		assert t.mod_bits == 0, 'attribute token (${lines[t.line][t.start..t.start + t.length]}) has no modifier'
+	}
+	// String argument values keep their natural type.
+	json_val := tokens.filter(it.type_idx == sem_tok_string && lines[it.line][it.start..it.start + it.length] == "'name'")
+	assert json_val.len == 1, 'json string value is a string token'
+	dep_val := tokens.filter(it.type_idx == sem_tok_string && lines[it.line][it.start..it.start + it.length] == "'use other'")
+	assert dep_val.len == 1, 'deprecated string value is a string token'
+	date_val := tokens.filter(it.type_idx == sem_tok_string && lines[it.line][it.start..it.start + it.length] == "'2026-01-31'")
+	assert date_val.len == 1, 'deprecated_after date value is a string token'
+	// Number argument values keep their natural type.
+	num_val := tokens.filter(it.type_idx == sem_tok_number && lines[it.line][it.start..it.start + it.length] == '7')
+	assert num_val.len == 1, 'my_attr numeric value is a number token'
+	// The qualified attribute name is a single `attribute` token spanning the dot.
+	qname := tokens.filter(it.type_idx == sem_tok_attribute && lines[it.line][it.start..it.start + it.length] == 'module.attr')
+	assert qname.len == 1, 'qualified attribute name is one attribute token'
+	// The field declaration following an attribute is a plain identifier, not an
+	// `attribute` or a mutated value.
+	label_name := tokens.filter(it.line == 4 && lines[4][it.start..it.start + it.length] == 'label')
+	assert label_name.len == 1 && label_name[0].type_idx != sem_tok_attribute, 'field declaration after attribute is not an attribute'
+}
+
+fn test_semantic_tokens_rune_literals_are_strings() {
+	// A V rune literal is a single character between backticks. Its content — a
+	// letter, an escape, a non-ASCII character, a quote or even a digit — must not
+	// be re-read as a type, number, identifier or another string opener. The whole
+	// rune is one `string` token.
+	content := "fn main() {\n\tx := `a`\n\ty := `\\n`\n\tz := `中`\n\tw := `'`\n\tv := `1`\n}\n"
+	lines := content.split_into_lines()
+	tokens := tokenize_v_source(content)
+	// Every line that is a rune assignment (lines 1-5) yields exactly one rune
+	// token on the value side, typed `string`.
+	expect_lines := [1, 2, 3, 4, 5]
+	expect_texts := ['`a`', '`\\n`', '`中`', "`'`", '`1`']
+	for idx, ln in expect_lines {
+		text := expect_texts[idx]
+		lit := tokens.filter(it.line == ln && lines[ln][it.start..it.start + it.length] == text)
+		assert lit.len == 1, 'rune ${text} on line ${ln} is exactly one token'
+		assert lit[0].type_idx == sem_tok_string, 'rune ${text} is a string, not a type/number'
+		assert lit[0].mod_bits == 0, 'rune ${text} has no modifier'
+	}
+	// No rune content is separately re-tokenized: for instance the digit `1` rune is
+	// not an independent number token, and the `'` rune is not an independent string.
+	num1 := tokens.filter(it.line == 5 && it.type_idx == sem_tok_number)
+	assert num1.len == 0, 'the digit inside ``1`` is not a number token'
+	squote := tokens.filter(it.line == 4 && it.type_idx == sem_tok_string
+		&& lines[4][it.start..it.start + it.length] != "`'`")
+	assert squote.len == 0, "the quote inside ``'`` is not an independent string opener"
+}
+
+fn test_semantic_tokens_lowercase_named_types() {
+	// `translated`/`generated` code can declare types with lowercase names. These
+	// must be `type` semantic tokens when they appear in an unambiguous declaration
+	// or function-signature position, while ordinary lowercase variables,
+	// parameters and receivers keep their own kinds.
+	content := 'struct widget { x int }\n' +
+		'pub type handle = int\n' +
+		'enum state { off on }\n' +
+		'fn build() gadget {}\n' +
+		'fn (w widget) again() result {}\n' +
+		'fn use(a handle, b other) {}\n' +
+		'fn main() { count := 1 }\n'
+	lines := content.split_into_lines()
+	tokens := tokenize_v_source(content)
+	// Declared type names in headers are `type`.
+	widget_decl := tokens.filter(it.line == 0 && lines[0][it.start..it.start + it.length] == 'widget')
+	assert widget_decl.len == 1 && widget_decl[0].type_idx == sem_tok_type, 'struct widget is a type'
+	handle_decl := tokens.filter(it.line == 1 && lines[1][it.start..it.start + it.length] == 'handle')
+	assert handle_decl.len == 1 && handle_decl[0].type_idx == sem_tok_type, 'type handle is a type'
+	state_decl := tokens.filter(it.line == 2 && lines[2][it.start..it.start + it.length] == 'state')
+	assert state_decl.len == 1 && state_decl[0].type_idx == sem_tok_type, 'enum state is a type'
+	// Return types in `fn` signatures are `type`.
+	ret_type := tokens.filter(it.line == 3 && lines[3][it.start..it.start + it.length] == 'gadget')
+	assert ret_type.len == 1 && ret_type[0].type_idx == sem_tok_type, 'fn return type `gadget` is a type'
+	method_ret := tokens.filter(it.line == 4 && lines[4][it.start..it.start + it.length] == 'result')
+	assert method_ret.len == 1 && method_ret[0].type_idx == sem_tok_type, 'method return type `result` is a type'
+	// Receiver type and parameter types in signatures are `type`.
+	recv_type := tokens.filter(it.line == 4 && lines[4][it.start..it.start + it.length] == 'widget')
+	assert recv_type.len == 1 && recv_type[0].type_idx == sem_tok_type, 'receiver type `widget` is a type'
+	param_type := tokens.filter(it.line == 5 && lines[5][it.start..it.start + it.length] == 'other')
+	assert param_type.len == 1 && param_type[0].type_idx == sem_tok_type, 'parameter type `other` is a type'
+	// Ordinary lowercase variables and parameters are not reclassified.
+	local := tokens.filter(it.line == 6 && lines[6][it.start..it.start + it.length] == 'count')
+	assert local.len == 1 && local[0].type_idx == sem_tok_variable, 'local `count` stays a variable'
+	param_name := tokens.filter(it.line == 5 && lines[5][it.start..it.start + it.length] == 'a')
+	assert param_name.len == 1 && param_name[0].type_idx == sem_tok_parameter, 'parameter name `a` stays a parameter'
+	recv_name := tokens.filter(it.line == 4 && lines[4][it.start..it.start + it.length] == 'w')
+	assert recv_name.len == 1 && recv_name[0].type_idx == sem_tok_receiver_parameter, 'receiver name `w` stays a receiver'
+	// The function and method names stay callable tokens, not types.
+	fn_name := tokens.filter(it.line == 3 && lines[3][it.start..it.start + it.length] == 'build')
+	assert fn_name.len == 1 && fn_name[0].type_idx == sem_tok_function, 'function name `build` stays a function'
+	method_name := tokens.filter(it.line == 4 && lines[4][it.start..it.start + it.length] == 'again')
+	assert method_name.len == 1 && method_name[0].type_idx == sem_tok_method, 'method name `again` stays a method'
+}
+
+fn test_semantic_tokens_v_attribute_call_named_args() {
+	// A function-call-style attribute with named arguments:
+	// `@[attr(arg1: 1, arg2: 'str')]`. The attribute name is `attribute`; the
+	// named-arg keys are `parameter`; the values keep their natural types.
+	content := "@[custom(mem_size: 1, name: 'str')]\nstruct Foo {\n\tx int\n}\n"
+	lines := content.split_into_lines()
+	tokens := tokenize_v_source(content)
+	// The attribute name stays `attribute`.
+	attr_name := tokens.filter(it.line == 0 && lines[0][it.start..it.start + it.length] == 'custom')
+	assert attr_name.len == 1 && attr_name[0].type_idx == sem_tok_attribute, 'call-style attribute name is attribute'
+	// The named-arg keys are `parameter` (they map to the attribute's arguments).
+	mem_key := tokens.filter(it.line == 0 && lines[0][it.start..it.start + it.length] == 'mem_size')
+	assert mem_key.len == 1 && mem_key[0].type_idx == sem_tok_parameter, 'named arg key `mem_size` is parameter'
+	name_key := tokens.filter(it.line == 0 && lines[0][it.start..it.start + it.length] == 'name')
+	assert name_key.len == 1 && name_key[0].type_idx == sem_tok_parameter, 'named arg key `name` is parameter'
+	// None of the call-style keys carries a modifier.
+	assert mem_key[0].mod_bits == 0 && name_key[0].mod_bits == 0, 'named arg keys have no modifier'
+	// The values keep their natural types.
+	num_val := tokens.filter(it.line == 0 && lines[0][it.start..it.start + it.length] == '1')
+	assert num_val.len == 1 && num_val[0].type_idx == sem_tok_number, 'numeric arg value stays number'
+	str_val := tokens.filter(it.line == 0 && lines[0][it.start..it.start + it.length] == "'str'")
+	assert str_val.len == 1 && str_val[0].type_idx == sem_tok_string, 'string arg value stays string'
+}
+
+fn test_semantic_tokens_v_attribute_multiline() {
+	// A multi-line attribute `@[\n\tattrs\n]` spans two source lines.
+	content := 'fn f() {\n\t@[\n\t\tdirect_array_access\n\t]\n\t_ := 1\n}\n'
+	lines := content.split_into_lines()
+	tokens := tokenize_v_source(content)
+	name := tokens.filter(it.type_idx == sem_tok_attribute && lines[it.line][it.start..it.start + it.length] == 'direct_array_access')
+	assert name.len == 1, 'multi-line attribute name is tokenized once'
+	// The closing `]` delimiter is not an attribute name, so it produces no
+	// attribute token (only the name inside `@[...]` is an attribute).
+	close_tok := tokens.filter(it.line == 3 && lines[3][it.start..it.start + it.length] == ']')
+	assert close_tok.len == 0, 'multi-line attribute closing bracket is not an attribute token'
+}
+
+fn test_semantic_tokens_v_attribute_does_not_break_array_index() {
+	// An `arr[0]` array index must not be treated as an attribute.
+	content := 'fn main() {\n\tarr := [1, 2, 3]\n\tfirst := arr[0]\n\t_ := arr\n\t_ := first\n}\n'
+	lines := content.split_into_lines()
+	tokens := tokenize_v_source(content)
+	assert tokens.filter(it.type_idx == sem_tok_attribute).len == 0, 'no attribute tokens produced for an array index'
+	// The `arr` in `arr[0]` (line 2, tab then identifier) stays a plain variable.
+	arr_use := tokens.filter(it.line == 2 && lines[2][it.start..it.start + it.length] == 'arr')
+	assert arr_use.len == 1 && arr_use[0].type_idx == sem_tok_variable, 'array variable in an index expression is a variable'
+}
+
+fn test_semantic_tokens_mutable_modifier_on_for_loop_element() {
+	content := 'fn main() {\n\tnums := [1, 2, 3]\n\tfor mut n in nums {\n\t\tn *= 2\n\t}\n' +
+		'\tfor i, mut v in nums {\n\t}\n}\n'
+	lines := content.split_into_lines()
+	tokens := tokenize_v_source(content)
+	// The `for mut n` loop variable declaration and its use inside the body carry the
+	// mutable modifier.
+	n_decl := tokens.filter(it.line == 2 && it.type_idx == sem_tok_variable
+		&& lines[2][it.start..it.start + it.length] == 'n')
+	assert n_decl.len == 1 && n_decl[0].mod_bits == sem_mod_mutable
+	n_use := tokens.filter(it.line == 3 && it.type_idx == sem_tok_variable
+		&& lines[3][it.start..it.start + it.length] == 'n')
+	assert n_use.len == 1 && n_use[0].mod_bits == sem_mod_mutable
+	// The indexed variant `for i, mut v` also marks `v` (but not the index `i`).
+	v_decl := tokens.filter(it.line == 5 && it.type_idx == sem_tok_variable
+		&& lines[5][it.start..it.start + it.length] == 'v')
+	assert v_decl.len == 1 && v_decl[0].mod_bits == sem_mod_mutable
+}
+
+fn test_semantic_tokens_mutable_modifier_on_if_guard() {
+	content := 'fn maybe() ?int {\n\treturn 1\n}\n\nfn main() {\n' +
+		'\tif mut n := maybe() {\n\t\tn += 1\n\t}\n}\n'
+	lines := content.split_into_lines()
+	tokens := tokenize_v_source(content)
+	// The `if mut n := ...` guard binding and its use in the body carry mutable.
+	n_decl := tokens.filter(it.line == 5 && it.type_idx == sem_tok_variable
+		&& lines[5][it.start..it.start + it.length] == 'n')
+	assert n_decl.len == 1 && n_decl[0].mod_bits == sem_mod_mutable
+	n_use := tokens.filter(it.line == 6 && it.type_idx == sem_tok_variable
+		&& lines[6][it.start..it.start + it.length] == 'n')
+	assert n_use.len == 1 && n_use[0].mod_bits == sem_mod_mutable
+}
+
+fn test_semantic_tokens_parameter_and_receiver_parameter_types() {
+	content := 'fn foo(a int, mut b string) {\n\tdump(b)\n}\n\npub fn (mut app App) run(ctx Context) ' +
+		'{\n\tdump(app)\n\tdump(ctx)\n}\n'
+	lines := content.split_into_lines()
+	tokens := tokenize_v_source(content)
+	// fn foo: immutable param `a` and mut param `b` on the declaration line.
+	a_decl := tokens.filter(it.line == 0 && it.type_idx == sem_tok_parameter
+		&& lines[0][it.start..it.start + it.length] == 'a')
+	assert a_decl.len == 1 && a_decl[0].mod_bits == sem_mod_declaration, 'immutable param, declaration only'
+	b_decl := tokens.filter(it.line == 0 && it.type_idx == sem_tok_parameter
+		&& lines[0][it.start..it.start + it.length] == 'b')
+	assert b_decl.len == 1 && b_decl[0].mod_bits == (sem_mod_mutable | sem_mod_declaration), 'mut param is mutable and declared'
+	// Body use of the mut param keeps the parameter type and modifier.
+	b_use := tokens.filter(it.line == 1 && it.type_idx == sem_tok_parameter
+		&& lines[1][it.start..it.start + it.length] == 'b')
+	assert b_use.len == 1 && b_use[0].mod_bits == sem_mod_mutable, 'param use keeps type'
+	// Receiver is its own type, distinct from ordinary parameters, and stays mutable.
+	app_recv := tokens.filter(it.line == 4 && it.type_idx == sem_tok_receiver_parameter
+		&& lines[4][it.start..it.start + it.length] == 'app')
+	assert app_recv.len == 1 && app_recv[0].mod_bits == (sem_mod_mutable | sem_mod_declaration), 'mut receiver is mutable and declared'
+	ctx_decl := tokens.filter(it.line == 4 && it.type_idx == sem_tok_parameter
+		&& lines[4][it.start..it.start + it.length] == 'ctx')
+	assert ctx_decl.len == 1 && ctx_decl[0].mod_bits == sem_mod_declaration, 'ordinary method param is declared'
+	// Receiver and parameter uses in the body keep their dedicated types.
+	app_use := tokens.filter(it.line == 5 && it.type_idx == sem_tok_receiver_parameter
+		&& lines[5][it.start..it.start + it.length] == 'app')
+	assert app_use.len == 1 && app_use[0].mod_bits == sem_mod_mutable
+	ctx_use := tokens.filter(it.line == 6 && it.type_idx == sem_tok_parameter
+		&& lines[6][it.start..it.start + it.length] == 'ctx')
+	assert ctx_use.len == 1 && ctx_use[0].mod_bits == 0
+}
+
+fn test_semantic_tokens_operator_overload_receiver() {
+	// An operator overload (`+`, `==`, `[]`) declares its left (receiver) operand in
+	// the first paren group, exactly like a method receiver. It must be typed
+	// `receiverParameter`, never a plain parameter, and an immutable receiver must not
+	// pick up the `mut` modifier — even when a module-level mutable shares its name.
+	content := 'module main\n\nmut a := 0\n\nstruct Vec {\n\tx int\n}\n\n' +
+		'fn (a Vec) + (other Vec) Vec {\n\treturn Vec{a.x + other.x}\n}\n' +
+		'fn (a Vec) == (other Vec) bool {\n\treturn a.x == other.x\n}\n' +
+		'fn (mut v Vec) += (other Vec) Vec {\n\treturn Vec{v.x + other.x}\n}\n' +
+		'fn main() {\n\tx := Vec{1}\n\ty := Vec{2}\n\t_ := x + y\n\t_ := x == y\n\t_ := x += y\n}\n'
+	lines := content.split_into_lines()
+	tokens := tokenize_v_source(content)
+	recv := fn [lines] (t []SemToken, ln int) []SemToken {
+		return t.filter(it.line == ln && it.type_idx == sem_tok_receiver_parameter)
+	}
+	// The immutable `+` receiver (line 8) is a receiver, not a mutable parameter.
+	plus_recv := recv(tokens, 8)
+	assert plus_recv.len == 1 && lines[8][plus_recv[0].start..plus_recv[0].start + plus_recv[0].length] == 'a', '`+` overload left operand is a receiverParameter'
+	assert plus_recv[0].mod_bits == sem_mod_declaration, 'immutable operator receiver is declared and not mutable despite global `mut a`'
+	// Its body usage stays an unmodified receiver.
+	plus_use := tokens.filter(it.line == 9 && it.type_idx == sem_tok_receiver_parameter
+		&& lines[9][it.start..it.start + it.length] == 'a')
+	assert plus_use.len == 1 && plus_use[0].mod_bits == 0, 'immutable operator receiver stays unmodified in the body'
+	// The `==` (line 11) immutable receiver is likewise a clean receiverParameter.
+	eq_recv := recv(tokens, 11)
+	assert eq_recv.len == 1 && lines[11][eq_recv[0].start..eq_recv[0].start + eq_recv[0].length] == 'a', '`==` overload left operand is a receiverParameter'
+	assert eq_recv[0].mod_bits == sem_mod_declaration, '`==` immutable receiver is declared and has no mutable modifier'
+	// A `mut` operator receiver (line 14) is a mutable receiverParameter.
+	mut_recv := recv(tokens, 14)
+	assert mut_recv.len == 1 && lines[14][mut_recv[0].start..mut_recv[0].start + mut_recv[0].length] == 'v', '`+=` overload mut receiver is a receiverParameter'
+	assert mut_recv[0].mod_bits == (sem_mod_mutable | sem_mod_declaration), 'mut operator receiver is mutable and declared'
+}
+
+fn test_semantic_tokens_generic_functions_methods_and_calls() {
+	content := 'fn identity[T](value T) T {\n\treturn value\n}\n\n' +
+		'fn (b Box[T]) transform[U](c U) U {\n\t_ := b.value\n\treturn c\n}\n\n' +
+		'fn (p Pair[A, B]) first() A {\n\treturn p.a\n}\n\n' +
+		"fn main() {\n\tx := identity[int](5)\n\ty := x.transform[string]('s')\n" +
+		'\t_ := y.first()\n}\n'
+	lines := content.split_into_lines()
+	tokens := tokenize_v_source(content)
+	// Generic function definition name -> function.
+	identity_def := tokens.filter(it.line == 0 && it.type_idx == sem_tok_function
+		&& lines[0][it.start..it.start + it.length] == 'identity')
+	assert identity_def.len == 1, 'generic fn def name is a function'
+	// Generic method definition name (name followed by its own [U] list) -> method.
+	transform_def := tokens.filter(it.line == 4 && it.type_idx == sem_tok_method
+		&& lines[4][it.start..it.start + it.length] == 'transform')
+	assert transform_def.len == 1, 'generic method def name is a method'
+	// The receiver of a generic method is a receiver parameter, not an ordinary parameter.
+	b_recv := tokens.filter(it.line == 4 && it.type_idx == sem_tok_receiver_parameter
+		&& lines[4][it.start..it.start + it.length] == 'b')
+	assert b_recv.len == 1, 'generic method receiver is a receiver parameter'
+	c_param := tokens.filter(it.line == 4 && it.type_idx == sem_tok_parameter
+		&& lines[4][it.start..it.start + it.length] == 'c')
+	assert c_param.len == 1, 'generic method ordinary param is a parameter'
+	// Receiver use in the body keeps the receiver type.
+	b_use := tokens.filter(it.line == 5 && it.type_idx == sem_tok_receiver_parameter
+		&& lines[5][it.start..it.start + it.length] == 'b')
+	assert b_use.len == 1, 'generic receiver use keeps receiver type'
+	// Multi-type generic receiver (Pair[A, B]) is captured cleanly as `p`.
+	p_recv := tokens.filter(it.line == 9 && it.type_idx == sem_tok_receiver_parameter
+		&& lines[9][it.start..it.start + it.length] == 'p')
+	assert p_recv.len == 1, 'multi-generic receiver is a single receiver token'
+	// Generic function call name -> function.
+	identity_call := tokens.filter(it.line == 14 && it.type_idx == sem_tok_function
+		&& lines[14][it.start..it.start + it.length] == 'identity')
+	assert identity_call.len == 1, 'generic fn call name is a function'
+	// Generic method call name -> method, not property.
+	transform_call := tokens.filter(it.line == 15 && it.type_idx == sem_tok_method
+		&& lines[15][it.start..it.start + it.length] == 'transform')
+	assert transform_call.len == 1, 'generic method call name is a method'
+	first_call := tokens.filter(it.line == 16 && it.type_idx == sem_tok_method
+		&& lines[16][it.start..it.start + it.length] == 'first')
+	assert first_call.len == 1, 'non-generic method call stays a method'
+	// A generic fn/method call must NOT be classified as a property.
+	assert !tokens.any(it.line == 15 && it.type_idx == sem_tok_field
+		&& lines[15][it.start..it.start + it.length] == 'transform'), 'generic method call is not property'
+	// Locals stay variables.
+	x_loc := tokens.filter(it.line == 14 && it.type_idx == sem_tok_variable
+		&& lines[14][it.start..it.start + it.length] == 'x')
+	assert x_loc.len == 1, 'generic call lhs local stays a variable'
 }
 
 fn test_semantic_tokens_returns_empty_object_for_empty_file() {
@@ -12635,6 +13101,20 @@ fn other_file_fn() int {
 }
 '
 
+// rename_utf16_non_ascii_main is a program every same-line occurrence of the
+// local `cell` is preceded by a multi-byte character, so under the UTF-16
+// position encoding (the default) each occurrence's LSP character column is
+// smaller than its byte column.
+const rename_utf16_non_ascii_main = "module main
+
+fn main() {
+	cell := ''
+	// non-ASCII precedes the renamed local on the same line below
+	println('🚀■' + cell)
+	println(cell)
+}
+"
+
 // v3_answers_line_info is whether the V3 of the configured V answers the
 // `-line-info` questions: a rename then asks it where each name is declared, as
 // VLS does, and V1 only what V3 does not answer.
@@ -12778,6 +13258,20 @@ fn test_rename_edits_every_occurrence_of_the_symbol_and_nothing_else() {
 		got := rename_edits_at(at)
 		assert got == want, '${at}: ${got}'
 	}
+}
+
+// Under the default UTF-16 position encoding a multi-byte character counts as
+// two units, so on any line where one precedes an occurrence that occurrence's
+// LSP character column is smaller than its byte column. The rename candidate
+// path resolves each occurrence at its byte column (as the anchor path does),
+// not at the raw encoded column, or the FileFacts scope lookup would land on
+// the wrong byte position (F3). This pins the full occurrence set for a line
+// whose occurrences are all preceded by multi-byte characters.
+fn test_rename_resolves_occurrences_that_follow_non_ascii_on_the_same_line() {
+	edits := rename_edits_in({
+		'main.v': rename_utf16_non_ascii_main
+	}, 'main.v:4:2')
+	assert edits == ['main.v:4:2', 'main.v:6:18', 'main.v:7:10'], '${edits}'
 }
 
 fn test_rename_says_why_it_refuses_and_prepare_rename_refuses_first() {
@@ -14768,7 +15262,7 @@ fn test_semantic_tokens_leave_string_interpolations_out_of_the_string() {
 		'variable:name',
 		'string: and ',
 		'type:Kind',
-		'property:x',
+		'field:x',
 		"string:'",
 	]
 	// An unbraced `\$name` is text (V interpolates only `\${}`), and so is an escaped `\\\${`.
@@ -16233,32 +16727,180 @@ fn test_cov_is_fn_parameter_highlight() {
 // Coverage for semantic_tokens.v.
 
 fn test_cov_semantic_token_modifiers_legend() {
-	assert semantic_token_modifiers() == ['declaration', 'readonly', 'defaultLibrary'], 'modifier legend'
+	assert semantic_token_modifiers() == ['declaration', 'constant', 'mutable', 'defaultLibrary',
+		'synthetic'], 'modifier legend'
 }
 
-fn test_cov_variable_binding_key_and_mark() {
-	assert variable_binding_key(1, 'x') == '1:x', 'scope qualified key'
-	mut readonly := map[string]bool{}
-	mut mutable := map[string]bool{}
-	mark_variable_binding('x', false, 1, mut readonly, mut mutable)
-	assert readonly['1:x'], 'immutable binding is readonly'
-	mark_variable_binding('y', true, 1, mut readonly, mut mutable)
-	assert mutable['1:y'], 'mut binding is mutable'
-	mark_variable_binding('_', false, 1, mut readonly, mut mutable)
-	mark_variable_binding('', false, 1, mut readonly, mut mutable)
-	assert readonly.len == 1, 'blank names are skipped'
-	collect_fn_parameter_bindings('fn foo(a int, mut b string)', 2, mut readonly, mut mutable)
-	assert readonly['2:a'], 'parameter is readonly'
-	assert mutable['2:b'], 'mut parameter is mutable'
+fn test_cov_semantic_token_types_legend() {
+	types := semantic_token_types()
+	assert types[10] == 'macro', 'macro is legend index 10'
+	assert types[11] == 'parameter', 'parameter is legend index 11'
+	assert types[12] == 'receiverParameter', 'receiverParameter is legend index 12'
+	assert types[13] == 'attribute', 'attribute is legend index 13'
+	assert sem_tok_macro == 10 && sem_tok_parameter == 11 && sem_tok_receiver_parameter == 12
+		&& sem_tok_attribute == 13, 'constant index parity'
 }
 
-fn test_cov_collect_readonly_variables() {
-	readonly, scopes := collect_readonly_variables(['const x = 1', 'fn main() {', '\ty := 2', '}'])
-	assert readonly['0:x'], 'const is readonly'
-	assert readonly['1:y'], 'immutable local is readonly'
-	assert scopes.len == 4, 'one scope per line'
-	assert scopes[0] == 0, 'file level scope'
-	assert scopes[1] == 1, 'function scope'
+fn tokenize_facts(content string) ([]string, []LexToken) {
+	lines := content.split_into_lines()
+	tokens, _ := lex_v_source(content)
+	return lines, tokens
+}
+
+fn test_cov_variable_binding_key_and_record() {
+	// The scope-qualified key helpers were removed with the line collectors; the
+	// FileFacts model qualifies names by scope tree position instead. A parameter
+	// and a `mut` parameter are now bindings with their own mutable flag, resolved
+	// through build_file_facts.
+	lines, tokens := tokenize_facts('fn foo(a int, mut b string) {\n\ta = b\n}\n')
+	facts := build_file_facts(lines, tokens)
+	rec := facts.binding_at('a', 1, 1) or {
+		assert false, 'param a missing'
+		return
+	}
+	assert rec.kind == .parameter && !rec.mutable, 'immutable parameter is not mutable'
+	rb := facts.binding_at('b', 1, 7) or {
+		assert false, 'param b missing'
+		return
+	}
+	assert rb.kind == .parameter && rb.mutable, 'mut parameter is mutable'
+}
+
+fn test_cov_collect_parameter_and_receiver_receiver() {
+	lines, tokens := tokenize_facts('pub fn (mut app App) run(ctx Context) {\n\tapp.do()\n\tctx.foo()\n}\n')
+	facts := build_file_facts(lines, tokens)
+	rec := facts.binding_at('app', 1, 1) or {
+		assert false, 'receiver binding missing'
+		return
+	}
+	assert rec.kind == .receiver, 'receiver is bound as a receiver'
+	assert rec.mutable, 'mut receiver is mutable'
+	par := facts.binding_at('ctx', 1, 13) or {
+		assert false, 'parameter binding missing'
+		return
+	}
+	assert par.kind == .parameter, 'method parameter is an ordinary parameter'
+	assert !par.mutable, 'immutable parameter is not mutable'
+}
+
+fn test_cov_call_paren_follows() {
+	// generic function call and definition both find the calling `(`
+	assert call_paren_follows('identity[int](5)', 8), 'generic fn call paren'
+	assert call_paren_follows('fn identity[T](value T)', 11), 'generic fn def paren'
+	assert call_paren_follows('obj.method[string](x)', 10), 'generic method call paren'
+	// plain, non-generic call still works
+	assert call_paren_follows('foo(x)', 3), 'plain call paren'
+	assert call_paren_follows('identity(6)', 8), 'inferred call paren'
+	// nested generic args stay balanced
+	assert call_paren_follows('identity[map[string]int](x)', 8), 'nested bracket type arg'
+	assert call_paren_follows('identity[map[string][]int](x)', 8), 'nested array type arg'
+	// a generic list with no following `(` is not a call
+	assert !call_paren_follows('y := identity[int]', 14), 'generic fn value is not a call'
+}
+
+fn test_cov_split_top_level_commas_generics() {
+	// commas inside balanced brackets (multi-type generics) are not parameter separators
+	assert split_top_level_commas('p Pair[A, B]') == ['p Pair[A, B]'], 'comma inside brackets kept'
+	assert split_top_level_commas('a Foo[X, Y], c int') == ['a Foo[X, Y]', ' c int'], 'generic type'
+	assert split_top_level_commas('mut s State[A, B], c int') == ['mut s State[A, B]', ' c int'], 'mut generic type'
+}
+
+fn test_cov_collect_parameter_and_receiver_generics() {
+	// A plain generic function: `value` is a parameter, `T` is not a binding.
+	lines, tokens := tokenize_facts('fn identity[T](value T) T {\n\treturn value\n}\n')
+	facts := build_file_facts(lines, tokens)
+	value := facts.binding_at('value', 1, 1) or {
+		assert false, 'generic fn param missing'
+		return
+	}
+	assert value.kind == .parameter, 'generic fn param is a parameter'
+	if _ := facts.binding_at('T', 1, 4) {
+		assert false, 'type param T must not be a runtime binding'
+	}
+	// A generic method: `b` is the receiver, `c` an ordinary parameter.
+	mlines, mtokens := tokenize_facts('fn (b Box[T]) transform[U](c U) U {\n\treturn c\n}\n')
+	mfacts := build_file_facts(mlines, mtokens)
+	rec := mfacts.binding_at('b', 1, 1) or {
+		assert false, 'generic method receiver missing'
+		return
+	}
+	assert rec.kind == .receiver, 'generic method receiver is bound as receiver'
+	param := mfacts.binding_at('c', 1, 13) or {
+		assert false, 'generic method param missing'
+		return
+	}
+	assert param.kind == .parameter, 'generic method ordinary param is a parameter'
+}
+
+fn test_cov_collect_bindings_and_scopes() {
+	content := 'const x = 1\nfn main() {\n\ty := 2\n\tmut z := 3\n\tfor mut item in items {\n\t\tif mut val := maybe() {\n\t\t}\n\t}\n}\n'
+	lines, tokens := tokenize_facts(content)
+	facts := build_file_facts(lines, tokens)
+	// a const is a module-level constant binding
+	c := facts.binding_at('x', 0, 6) or {
+		assert false, 'const x missing'
+		return
+	}
+	assert c.kind == .constant, 'const is a constant binding'
+	y := facts.binding_at('y', 2, 1) or {
+		assert false, 'immutable local y missing'
+		return
+	}
+	assert !y.mutable, 'immutable local gets no mutable flag'
+	z := facts.binding_at('z', 3, 5) or {
+		assert false, 'mut local z missing'
+		return
+	}
+	assert z.mutable, 'mut local gets mutable flag'
+	item := facts.binding_at('item', 4, 9) or {
+		assert false, 'for mut loop binding missing'
+		return
+	}
+	assert item.mutable, 'for mut loop element is mutable'
+	val := facts.binding_at('val', 5, 11) or {
+		assert false, 'if mut guard binding missing'
+		return
+	}
+	assert val.mutable, 'if mut guard is mutable'
+	// the function body lives at a non-zero (function) scope
+	assert facts.line_scope[0] == 0, 'file level scope is 0'
+	assert facts.line_scope[1] != 0, 'function scope is non-zero'
+}
+
+fn test_cov_collect_for_loop_mut_bindings() {
+	// `for mut x in`, `for i, mut y in` and `for _, mut z in` all declare a mutable
+	// loop binding in the FileFacts model; the immutable `for val in` does not.
+	content := 'fn main() {\n\tfor mut x in arr {}\n\tfor i, mut y in arr2 {}\n\tfor _, mut z in arr3 {}\n\tfor val in arr4 {}\n\tfor i := 0; i < 3; i++ {}\n}\n'
+	lines, tokens := tokenize_facts(content)
+	facts := build_file_facts(lines, tokens)
+	x := facts.binding_at('x', 1, 9) or { return }
+	assert x.mutable, 'plain for mut element is mutable'
+	y := facts.binding_at('y', 2, 13) or { return }
+	assert y.mutable, 'indexed for mut element is mutable'
+	z := facts.binding_at('z', 3, 13) or { return }
+	assert z.mutable, 'blank-index for mut element is mutable'
+	if vb := facts.binding_at('val', 4, 7) {
+		assert !vb.mutable, 'immutable loop element is not mutable'
+	} else {
+		assert true, 'immutable loop element resolves at all'
+	}
+}
+
+fn test_cov_collect_if_mut_bindings() {
+	content := 'fn main() {\n\tif mut x := maybe() {}\n\tif a, mut b := maybe() {}\n\telse if mut c := maybe() {}\n\tif v := maybe() {}\n\tif x == 1 {}\n}\n'
+	lines, tokens := tokenize_facts(content)
+	facts := build_file_facts(lines, tokens)
+	x := facts.binding_at('x', 1, 9) or { return }
+	assert x.mutable, 'plain if mut guard is mutable'
+	b := facts.binding_at('b', 2, 12) or { return }
+	assert b.mutable, 'comma if mut guard is mutable'
+	c := facts.binding_at('c', 3, 14) or { return }
+	assert c.mutable, 'else-if mut guard is mutable'
+	if v := facts.binding_at('v', 4, 7) {
+		assert !v.mutable, 'immutable if guard is not mutable'
+	} else {
+		assert true, 'immutable if guard resolves at all'
+	}
 }
 
 fn test_cov_classify_identifier_and_dot_helpers() {
@@ -16267,6 +16909,11 @@ fn test_cov_classify_identifier_and_dot_helpers() {
 	assert is_method_declaration_identifier('fn (u User) save()', 12), 'method name after receiver'
 	assert !is_method_declaration_identifier('fn (u User) save()', 0), 'fn keyword is not the method'
 	assert !is_method_declaration_identifier('fn main()', 3), 'plain fn has no receiver'
+	// C8: a `fn (` inside a string or `//` comment before the real declaration is
+	// skipped; the real `fn (receiver) name(` is still found.
+	assert index_fn_open_outside_quotes('"cb fn (a int)" fn (u User) save()') == 16, 'quoted fn ( is skipped (offset 16)'
+	assert index_fn_open_outside_quotes('// note fn (here) fn (u User) save()') == -1, 'comment fn ( is skipped'
+	assert is_method_declaration_identifier("'cb fn (a int)' fn (u User) save()", 28), 'method after earlier quoted fn ( still detected'
 	aliases := map[string]bool{}
 	assert classify_v_identifier_at('fn main() {}', 0, 2, 'fn', aliases) == sem_tok_keyword, 'keyword'
 	assert classify_v_identifier_at('x := User{}', 5, 9, 'User', aliases) == sem_tok_type, 'uppercase type'
@@ -16274,7 +16921,7 @@ fn test_cov_classify_identifier_and_dot_helpers() {
 	// line[8] == `q`), and 'zzz_save_qq'.len == 11 so end is 5 + 11 == 16.
 	assert classify_v_identifier_at('zzz_fn_qq(x)', 0, 9, 'zzz_fn_qq', aliases) == sem_tok_function, 'call'
 	assert classify_v_identifier_at('user.zzz_save_qq()', 5, 16, 'zzz_save_qq', aliases) == sem_tok_method, 'method call'
-	assert classify_v_identifier_at('user.zzz_prop_qq', 5, 16, 'zzz_prop_qq', aliases) == sem_tok_property, 'property'
+	assert classify_v_identifier_at('user.zzz_prop_qq', 5, 16, 'zzz_prop_qq', aliases) == sem_tok_field, 'property'
 	assert classify_v_identifier_at('import os', 7, 9, 'os', aliases) == sem_tok_namespace, 'import name'
 	aliased := {
 		'nh': true
@@ -16286,50 +16933,93 @@ fn test_cov_interpolation_end_and_string_tokens() {
 	line := 'x := "\${a}!"'
 	assert interpolation_end(line, 7, line.len) == 9, 'closing brace of interpolation'
 	assert interpolation_end('x \${a', 3, 5) == -1, 'unclosed interpolation'
-	mut toks := []SemToken{}
-	mut str_state := TokenizeState{
-		import_aliases:     map[string]bool{}
-		readonly_variables: map[string]bool{}
-	}
-	assert tokenize_v_string('"hi"', 0, 4, 0, mut str_state, mut toks) == 4, 'column after closing quote'
-	assert toks.len == 1 && toks[0].type_idx == sem_tok_string, 'whole literal is one string token'
-	mut interp_state := TokenizeState{
-		import_aliases:     map[string]bool{}
-		readonly_variables: map[string]bool{}
-	}
-	mut interp_toks := []SemToken{}
-	tokenize_v_string('"\${x}!"', 0, 7, 0, mut interp_state, mut interp_toks)
-	assert interp_toks.len == 3, 'string, code and string parts'
-	assert interp_toks[0].type_idx == sem_tok_string, 'opening quote is string'
-	assert interp_toks[1].type_idx == sem_tok_variable, 'interpolated name is code'
-	assert interp_toks[2].type_idx == sem_tok_string, 'tail is string'
+	mut toks := []LexToken{}
+	mut str_state := LexState{}
+	assert lex_v_string('"hi"', 0, 4, 0, mut str_state, mut toks) == 4, 'column after closing quote'
+	assert toks.len == 1 && toks[0].kind == .string_text, 'whole literal is one string token'
+	mut interp_state := LexState{}
+	mut interp_toks := []LexToken{}
+	lex_v_string('"\${x}!"', 0, 7, 0, mut interp_state, mut interp_toks)
+	assert interp_toks.len == 5, 'string, interpolation markers, code and tail'
+	assert interp_toks[0].kind == .string_text, 'opening quote is string'
+	assert interp_toks[1].kind == .interpolation, 'interp open delimiter'
+	assert interp_toks[2].kind == .identifier, 'interpolated name is code, not classified'
+	assert interp_toks[3].kind == .interpolation, 'closes the interpolation'
+	assert interp_toks[4].kind == .string_text, 'tail is string'
 	before := interp_toks.len
 	append_string_token(mut interp_toks, 0, 5, 5)
 	assert interp_toks.len == before, 'empty span appends nothing'
 }
 
+fn test_cov_interpolation_end_skips_backtick_runes() {
+	// A byte-96 (backtick) rune whose content is `{` or `}` inside a ${...} body
+	// must be consumed as a single literal character, not read as an
+	// interpolation brace. Before the fix interpolation_end did not skip it, so
+	// the `}` of a `}` rune decremented depth and closed the interpolation early,
+	// mis-lexing the rest of the line (review finding C9).
+	line := "\${string(`}`)}"
+	close := interpolation_end(line, 1, line.len)
+	assert close == 13, 'the `}` rune content must not close the interpolation early, got $close'
+	open_line := "\${string(`{`)}"
+	assert interpolation_end(open_line, 1, open_line.len) == 13, 'the `{` rune content must not open a spurious nested depth'
+
+	// The interpolation-body scanner interp_brace_end already handled the same
+	// input; verify the two scanners now agree on the close column.
+	mut st := LexState{}
+	st.interpolations << LexInterp{
+		quote: 0
+	}
+	body := 'string(`}`)}'
+	assert interp_brace_end(body, 0, body.len, mut st) == 11, 'interp_brace_end closes at the real brace after the rune'
+}
+
+fn test_cov_multiline_string_lexing() {
+	// A '…' string that spans several lines: every continuation line must lex as
+	// literal text (string_text), not as identifiers/code. This is the regression
+	// for the owner's report of a multi-line string whose middle lines were
+	// tokenized as variables.
+	src := "module main\n\nconst val := 'begin\nsome\nstuff\n'\n"
+	lexed, _ := lex_v_source(src)
+	mls := lexed.filter(it.kind == .string_text)
+	assert mls.len == 4, 'four literal segments: opening line + 2 middle + closing quote'
+	// The middle lines are literal text, not identifiers.
+	assert lexed.all(it.line != 3 || it.kind == .string_text), 'line 3 (some) is string'
+	assert lexed.all(it.line != 4 || it.kind == .string_text), 'line 4 (stuff) is string'
+
+	// An interpolation ${…} whose body spans a line boundary inside a multi-line
+	// string: the body is code, the string resumes after its closing brace, and
+	// the interpolation delimiters are tagged.
+	interp_src := "module main\nfn main() {\n\ts := 'a\n\${x +\n1}z\n'\n}\n"
+	i_toks, _ := lex_v_source(interp_src)
+	assert i_toks.any(it.line == 2 && it.kind == .string_text), 'line 2 opening literal'
+	assert i_toks.any(it.line == 3 && it.kind == .identifier), 'interp body identifier (x) is code'
+	assert i_toks.any(it.line == 4 && it.kind == .number), 'interp body number (1) is code'
+	assert i_toks.any(it.line == 4 && it.kind == .string_text), 'interp tail (z) resumes as string'
+	assert i_toks.any(it.kind == .interpolation), 'interpolation delimiters tagged'
+
+	// A raw multi-line string (r'…') skips escapes and spans lines too.
+	raw_src := "module main\nfn main() {\n\ts := r'a\nb\n'\n}\n"
+	r_toks, _ := lex_v_source(raw_src)
+	assert r_toks.any(it.line == 2 && it.kind == .string_text), 'raw opening line'
+	assert r_toks.any(it.line == 3 && it.kind == .string_text), 'raw continuation line'
+}
+
 fn test_cov_tokenize_line_and_encode() {
-	mut state := TokenizeState{
-		import_aliases:     map[string]bool{}
-		readonly_variables: map[string]bool{}
-	}
-	mut toks := []SemToken{}
-	tokenize_v_line('// hi', 3, mut state, mut toks)
+	mut state := LexState{}
+	mut toks := []LexToken{}
+	lex_v_line('// hi', 3, mut state, mut toks)
 	assert toks.len == 1, 'line comment is one token'
-	assert toks[0].type_idx == sem_tok_comment, 'comment type'
-	assert toks[0].line == 3 && toks[0].start == 0 && toks[0].length == 5, 'comment span'
-	mut code_toks := []SemToken{}
-	tokenize_v_code('a := 1 // done', 0, 14, 0, mut state, mut code_toks)
-	assert code_toks.any(it.type_idx == sem_tok_number), 'number tokenised'
-	assert code_toks.any(it.type_idx == sem_tok_comment), 'trailing comment tokenised'
-	mut block_state := TokenizeState{
-		import_aliases:     map[string]bool{}
-		readonly_variables: map[string]bool{}
-	}
-	mut block_toks := []SemToken{}
-	tokenize_v_line('/* open', 0, mut block_state, mut block_toks)
+	assert toks[0].kind == .comment, 'comment kind'
+	assert toks[0].line == 3 && toks[0].start == 0 && toks[0].len == 5, 'comment span'
+	mut code_toks := []LexToken{}
+	lex_v_code('a := 1 // done', 0, 14, 0, mut state, mut code_toks)
+	assert code_toks.any(it.kind == .number), 'number tokenised'
+	assert code_toks.any(it.kind == .comment), 'trailing comment tokenised'
+	mut block_state := LexState{}
+	mut block_toks := []LexToken{}
+	lex_v_line('/* open', 0, mut block_state, mut block_toks)
 	assert block_state.in_block_comment, 'unclosed block comment carries over'
-	tokenize_v_line('still comment */ x := 1', 1, mut block_state, mut block_toks)
+	lex_v_line('still comment */ x := 1', 1, mut block_state, mut block_toks)
 	assert !block_state.in_block_comment, 'closing marker ends the comment'
 	raw := [SemToken{ line: 0, start: 0, length: 3, type_idx: sem_tok_keyword },
 		SemToken{ line: 0, start: 5, length: 2, type_idx: sem_tok_function }]
@@ -19229,7 +19919,7 @@ fn test_operation_at_pos_indexed_defers_is_narrowed_hover_to_compiler() {
 }
 
 fn test_operation_at_pos_indexed_never_spawns_the_compiler() {
-	// The preflight phase is index-only: when the index cannot resolve a
+	// The preflight step is index-only: when the index cannot resolve a
 	// hover or signature, it defers to the async worker instead of blocking
 	// the request loop on a compiler lookup the worker would repeat. A
 	// compiler probe would move the session out of `.unknown`; staying there

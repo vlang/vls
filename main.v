@@ -50,6 +50,7 @@ fn json_response_result(result ResponseResult) string {
 // join waits out the compiler timeout. Every teardown uses this one order.
 fn (mut app App) cancel_session_work() {
 	app.cancel_all_scheduled_diagnostics()
+	app.cancel_all_scheduled_models()
 	app.stop_vdocindex_sync()
 	app.cancel_and_join_line_info_workers()
 }
@@ -106,8 +107,8 @@ mut:
 	capture_output                              bool              // Test hook: capture outbound transport messages instead of writing
 	captured_output                             []string          // Test hook buffer for outbound transport messages
 	suppress_lsp_output                         bool
-	supports_dynamic_watched_files_registration bool   // Client supports dynamic workspace watcher registration
-	supports_work_done_progress                 bool   // Client supports window/workDoneProgress + $/progress
+	supports_dynamic_watched_files_registration bool // Client supports dynamic workspace watcher registration
+	supports_work_done_progress                 bool // Client supports window/workDoneProgress + $/progress
 	supports_completion_snippets                bool
 	sent_watched_files_registration             bool   // client/registerCapability watcher registration was sent
 	watched_files_registration_id               string // Raw id of the watcher registration request, to match its response
@@ -143,10 +144,11 @@ mut:
 	index_incomplete_scopes                     map[string]bool              // Index walks that could not finish
 	index_walk_budget                           int // Test seam: file ceiling for one project walk, 0 = index_max_files
 	index_walk_byte_budget                      u64 // Test seam: total disk bytes indexed per walk, 0 = platform budget
-	vlib_fn_cache                               map[string]map[string]string // Per-vlib-module fn→return-type index (immutable during a session)
-	vlib_doc_cache                              map[string]map[string]string // Per-vlib-dir symbol→doc index, built once per directory
-	vlib_doc_warm_result                        ?chan VlibDocMap             // Builtin doc index prepared during initialize
-	vlib_doc_warm_dir                           string                       // Directory the warm result belongs to
+	vlib_fn_cache                               map[string]map[string]string          // Per-vlib-module fn→return-type index (immutable during a session)
+	imported_static_fn_signatures               map[string]ImportedStaticFnSignatures // Per-declaring-file fn→return-type memo, fingerprint-keyed (see expression_types.v)
+	vlib_doc_cache                              map[string]map[string]string          // Per-vlib-dir symbol→doc index, built once per directory
+	vlib_doc_warm_result                        ?chan VlibDocMap                      // Builtin doc index prepared during initialize
+	vlib_doc_warm_dir                           string                      // Directory the warm result belongs to
 	expression_type_depth                       int                         // Nesting of expression_type, which a binding's declaration re-enters
 	line_info_mode                              LineInfoMode                // How the configured `v` reaches the `-line-info` checker (see interop.v)
 	line_info_probe_done                        bool                        // A line-info request completed, so later misses may run async
@@ -209,6 +211,18 @@ mut:
 	semantic_token_snapshots            map[string]SemanticTokenSnapshot
 	last_token_source                   ?SemanticTokenSource
 	semantic_token_sequence             u64
+	sem_doc_cache                       map[string]SemDocCache        // per-document semantic-token cache (full pipeline output)
+	sem_cache_request_seq               u64                           // LRU recency for the semantic-token cache
+	sem_model_scheduler                 ?&SemModelScheduler           // background per-uri document-model warmer (sem_model.v)
+	sem_request_path_builds             u64                           // synchronous document-model cold builds on the request path (observability)
+	sem_range_lexed_lines               u64                           // lines lexed+facts+classified by semanticTokens/range (observability)
+	sem_resolve_scheduler               ?&SemModelScheduler           // background app-aware resolve ticket (sem_model.v)
+	sem_resolved_cache                  map[string]SemResolved        // published app-aware resolve result, keyed by uri (sem_model.v)
+	sem_resolve_requests                map[string]SemResolveRequest  // pending app-aware resolve tickets, keyed by uri (sem_model.v)
+	expression_type_memo                map[string]ExpressionTypeMemo // per-uri expression_type memo (sem_resolve.v)
+	sem_request_path_resolves           u64 // app-aware resolves on the request path (observability)
+	member_facts_cache                  map[string]MemberFactsCacheEntry   // per-uri materialized member facts for compact entries (outline.v)
+	app_resolve_ctx_cache               map[string]AppResolveCtxCacheEntry // per-uri memoized resolve context, validated by a dependency signature (sem_resolve.v)
 	presentation_options                PresentationOptions
 	client_name                         string
 	supports_show_document              bool
@@ -724,6 +738,11 @@ fn main() {
 		line_info_cancels:     map[string]&CancelFlag{}
 		index_refresh:         new_index_refresh_scheduler()
 		v3_line_info_enabled:  true
+		sem_model_scheduler:   new_sem_model_scheduler()
+		sem_resolve_scheduler: new_sem_model_scheduler()
+		expression_type_memo:  map[string]ExpressionTypeMemo{}
+		sem_resolved_cache:    map[string]SemResolved{}
+		sem_resolve_requests:  map[string]SemResolveRequest{}
 	}
 	// Begin indexing vlib documentation while the client sends initialize:
 	// the first hover then answers from the prepared map, not a full walk.
@@ -1465,8 +1484,8 @@ fn (mut app App) handle_requests[T](mut reader T) {
 					elapsed_ms := time.now().unix_milli() - started_ms
 					queue_ms := started_ms - message.received_ms
 					path := if phased.done { 'index' } else { 'fallback' }
-					app.send_log_message('request loop method=${method.str()} elapsed_ms=${elapsed_ms} '
-						+ 'queue_ms=${queue_ms} path=${path} id=${message.raw_id}', 4)
+					app.send_log_message('request loop method=${method.str()} elapsed_ms=${elapsed_ms} ' +
+						'queue_ms=${queue_ms} path=${path} id=${message.raw_id}', 4)
 				}
 			}
 			.references {

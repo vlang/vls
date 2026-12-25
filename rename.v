@@ -320,19 +320,70 @@ fn (mut app App) declaration_resolved(resolved Location, target RenameTarget, mu
 
 // collect_scoped_symbol_candidates returns the occurrences of `symbol` that may name the
 // declaration at `anchor`. A local or a parameter is seen only inside its
-// function, so only that function is searched when `anchor` is one.
+// function and only where the resolver binds the name to the same declaration,
+// so the enclosing function's FileFacts scope walk narrows it (not a blanket
+// line range), following closures and loop variables through their captures.
 fn (mut app App) collect_scoped_symbol_candidates(symbol string, scope IndexScope, anchor Location) []Location {
 	if app.is_indexed_declaration(anchor) {
-		return app.collect_semantic_candidates(symbol, scope)
-	}
-	first, last := app.enclosing_fn_lines(anchor) or {
 		return app.collect_semantic_candidates(symbol, scope)
 	}
 	if !uri_is_in_index_scope(anchor.uri, scope) {
 		return []Location{}
 	}
 	positions := app.occurrences_for(anchor.uri)[symbol] or { return []Location{} }
-	return positions.filter(it.line >= first && it.line <= last).map(it.location(anchor.uri))
+	content := app.open_files[anchor.uri] or {
+		os.read_file(uri_to_path(anchor.uri)) or { return app.collect_semantic_candidates(symbol, scope) }
+	}
+	kept := app.scoped_candidates_from_facts(symbol, anchor.uri, content, positions, anchor) or {
+		return app.collect_semantic_candidates(symbol, scope)
+	}
+	return kept.map(it.location(anchor.uri))
+}
+
+// scoped_candidates_from_facts keeps the `symbol` occurrences that the FileFacts
+// resolver binds to the same declaration the anchor names, optionally narrowed
+// to the single FunctionFacts extent that contains the anchor (its
+// start_line..end_line, correct even for inline-struct params such as
+// `read_point(p struct { x int })`). Two occurrences reference the same local
+// exactly when their column-aware scope resolution yields the same binding.
+fn (mut app App) scoped_candidates_from_facts(symbol string, uri string, content string, positions []TokenOccurrence, anchor Location) ?[]TokenOccurrence {
+	lines := content.split_into_lines()
+	// Read the facts model warm-only. On a cold cache this returns none and the
+	// caller falls back to the cheap index/text path; a rename request must never
+	// force a full-document build on its own path (see facts_cached).
+	facts := app.facts_cached(uri, content) or { return none }
+	anchor_line := anchor.range.start.line
+	if anchor_line < 0 || anchor_line >= lines.len {
+		return none
+	}
+	// The function extent that holds the anchor, if FileFacts records one.
+	mut first := -1
+	mut last := -1
+	for f in facts.functions {
+		if f.start_line <= anchor_line && anchor_line <= f.end_line {
+			first = f.start_line
+			last = f.end_line
+			break
+		}
+	}
+	anchor_byte_col := encoded_col_to_byte(lines[anchor_line], anchor.range.start.char, app.position_encoding)
+	anchor_binding := facts.binding_at(symbol, anchor_line, anchor_byte_col) or { return none }
+	mut out := []TokenOccurrence{}
+	for p in positions {
+		if first >= 0 && (p.line < first || p.line > last) {
+			continue
+		}
+		// Guard a lexer-derived occurrence whose line is outside [0, lines.len);
+		// a malformed input must degrade, not panic (review C12).
+		if p.line < 0 || p.line >= lines.len {
+			continue
+		}
+		b := facts.binding_at(symbol, p.line, encoded_col_to_byte(lines[p.line], p.start_char, app.position_encoding)) or { continue }
+		if b.decl_line == anchor_binding.decl_line && b.decl_col == anchor_binding.decl_col {
+			out << p
+		}
+	}
+	return out
 }
 
 // enclosing_fn_lines returns the lines where the function whose declaration or

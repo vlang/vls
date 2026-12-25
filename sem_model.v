@@ -1,0 +1,528 @@
+// Copyright (c) 2026 Alexander Medvednikov. All rights reserved.
+// Use of this source code is governed by a GPL license that can be found in the LICENSE file.
+module main
+
+import sync
+import time
+
+// The document model (the file-local layer: lex+facts+classify, see
+// sem_resolve.v / sem_file_facts.v) is OWNED per-uri by sem_doc_cache, but it is
+// no longer re-derived on every request. `didChange` schedules a debounced,
+// background model warm via SemModelScheduler (mirroring the diagnostics
+// scheduler's ticket/generation/debounce pattern); the request-path consumers
+// (`semantic_tokens_for` / `facts_for_open`) read the warm model through a
+// non-building get and never force a synchronous lex+facts+classify when a warm
+// model for the same fingerprint is available.
+//
+// Threading: `build_stage_local` is pure text -> StageLocal, so it is computed
+// on the worker goroutine. The result is published into a mutex-guarded map on
+// THIS struct. The request loop only ever reads that map under the mutex and
+// then writes into its own main-thread `sem_doc_cache`; it never shares a map
+// across threads (V maps are not thread-safe), which is why the warm model is
+// staged here rather than directly in the App map.
+
+// sem_model_debounce_ms is how long the worker waits after the newest change
+// before rebuilding, coalescing a burst of keystrokes into one model patch.
+const sem_model_debounce_ms = 75
+
+// SemModelWarm is one background-computed file-local model (StageLocal) held
+// against its source fingerprint and the generation it was built for. The main
+// thread copies it into sem_doc_cache only when the requested text still
+// matches.
+struct SemModelWarm {
+	fingerprint int
+	generation  u64
+	local       StageLocal
+}
+
+// SemModelRequest is the newest pending rebuild for one URI.
+struct SemModelRequest {
+	content     string
+	fingerprint int
+	generation  u64
+	ready_at    i64
+}
+
+// SemResolved is one background-computed app-aware resolve of a document's
+// file-local model, held against its source fingerprint, the per-URI buffer-edit
+// generation it was scheduled for, and the app's index generation its snapshot
+// was captured against. The main thread copies it into sem_doc_cache only when
+// all three still match, exactly like SemModelWarm — so the resolve worker never
+// writes to the request loop's own maps.
+struct SemResolved {
+	fingerprint      int
+	generation       u64 // per-URI buffer-edit generation at schedule time
+	index_generation u64 // app.index_generation the snapshot was captured against
+	ready_at         i64
+	tokens           []SemToken
+}
+
+// SemResolveRequest is the newest pending app-aware resolve for one URI. It
+// carries the document's file-local model (lex+facts+classify) so the worker
+// does not rebuild it, and the App snapshot it should resolve against. The
+// snapshot is created on the scheduling (request) thread, which is the only
+// thread allowed to read the shared App maps; the worker only ever mutates the
+// private snapshot.
+struct SemResolveRequest {
+	content     string
+	local       StageLocal
+	fingerprint int
+	generation  u64
+	ready_at    i64
+	snapshot    &App
+}
+
+@[heap]
+struct SemModelScheduler {
+mut:
+	mutex           sync.Mutex
+	generations     map[string]u64
+	pending         map[string]SemModelRequest
+	warmed          map[string]SemModelWarm
+	resolve_pending map[string]SemResolveRequest
+	resolve_done    map[string]SemResolved
+	wake            chan bool = chan bool{cap: 1}
+	worker_running  bool
+	worker_started  bool
+	worker_done     chan bool
+	paused          bool // tests keep jobs pending to inspect the queue
+	stopped         bool
+}
+
+fn new_sem_model_scheduler() &SemModelScheduler {
+	return &SemModelScheduler{
+		generations:     map[string]u64{}
+		pending:         map[string]SemModelRequest{}
+		warmed:          map[string]SemModelWarm{}
+		resolve_pending: map[string]SemResolveRequest{}
+		resolve_done:    map[string]SemResolved{}
+	}
+}
+
+// schedule_sem_model marks `content` of `uri` dirty and requests a background
+// model warm. A newer edit for the same URI bumps its generation (cancelling the
+// stale build) and replaces the pending request; a single worker coalesces the
+// burst through the debounce. This is the `didChange` hook's entry point. It is
+// a no-op when the scheduler is absent, so apps/tests that never install one
+// keep today's behaviour.
+fn (mut app App) schedule_sem_model(uri string, content string) {
+	if mut s := app.sem_model_scheduler {
+		fingerprint := content.hash()
+		mut should_start := false
+		s.mutex.lock()
+		if !s.stopped {
+			s.generations[uri] = s.generations[uri] + 1
+			s.pending[uri] = SemModelRequest{
+				content:     content
+				fingerprint: fingerprint
+				generation:  s.generations[uri]
+				ready_at:    time.now().unix_milli() + sem_model_debounce_ms
+			}
+			// `paused` (tests) keeps a job pending so the queue can be inspected
+			// without starting the worker; otherwise start/coalesce the worker.
+			if !s.paused {
+				should_start = !s.worker_running
+				if should_start {
+					s.worker_started = true
+					s.worker_done = chan bool{}
+				}
+				s.worker_running = true
+				s.wake.try_push(true)
+			}
+		}
+		s.mutex.unlock()
+		if should_start {
+			spawn run_sem_model_worker(mut s)
+		}
+	}
+}
+
+// sem_model_take consumes a warm model for `uri` whose fingerprint still
+// matches `content`. It is the request-path get that never builds: on a hit it
+// returns the warm file-local model and removes it so a later plain edit does
+// not re-serve it. On a miss it returns none and the caller falls back to
+// building. (When the caller is about to build anyway, consuming the warm model
+// is exactly free; when the caller is a cold `semantic_tokens_for`/
+// `facts_for_open`, it avoids the synchronous lex+facts+classify.)
+fn (mut app App) sem_model_take(uri string, content string) ?StageLocal {
+	if mut s := app.sem_model_scheduler {
+		fingerprint := content.hash()
+		s.mutex.lock()
+		w := s.warmed[uri] or {
+			s.mutex.unlock()
+			return none
+		}
+		if w.fingerprint != fingerprint {
+			s.mutex.unlock()
+			return none
+		}
+		s.warmed.delete(uri)
+		local := w.local
+		s.mutex.unlock()
+		return local
+	}
+	return none
+}
+
+// drop_sem_model removes any warm/pending model for a closed URI. Called from
+// `drop_sem_cache` on didClose.
+fn (mut app App) drop_sem_model(uri string) {
+	if mut s := app.sem_model_scheduler {
+		s.mutex.lock()
+		s.generations[uri] = s.generations[uri] + 1
+		s.pending.delete(uri)
+		s.warmed.delete(uri)
+		s.generations.delete(uri)
+		s.mutex.unlock()
+	}
+}
+
+// run_sem_model_worker is the background model warmer. It reuses the diagnostics
+// worker's scheduling rhythm: take the newest pending rebuild, wait out the
+// debounce (re-picking if a newer edit arrives), then build and publish. When
+// idle it blocks on the wake channel rather than exiting, so one worker serves
+// the scheduler for life. Only a `stopped` scheduler makes it return (teardown).
+fn run_sem_model_worker(mut s SemModelScheduler) {
+	s.mutex.lock()
+	done := s.worker_done
+	wake := s.wake
+	s.mutex.unlock()
+	defer {
+		done.close()
+	}
+	for {
+		uri, req_, has := s.take_newest()
+		if !has {
+			// Idle: wait for a wake (a new job or a stop), or a poll tick that
+			// re-checks `stopped`. The poll is load-bearing: cancel wins the debounce
+			// wake token first, so a cancelled worker that then reaches this idle
+			// block must still notice the stop without a second wake to nudge it.
+			select {
+				_ := <-wake {
+				}
+				sem_model_debounce_ms * time.millisecond {
+				}
+			}
+			if s.is_stopped() {
+				return
+			}
+			continue
+		}
+		// Debounce: a newer change during this window wakes us; re-pick then.
+		select {
+			_ := <-wake {
+			}
+			sem_model_debounce_ms * time.millisecond {
+			}
+		}
+		if !s.is_current(uri, req_.generation) {
+			continue
+		}
+		local := build_stage_local(req_.content)
+		s.publish(uri, req_.fingerprint, req_.generation, local)
+	}
+}
+
+// is_stopped reports whether the scheduler has been torn down.
+fn (s &SemModelScheduler) is_stopped() bool {
+	s.mutex.lock()
+	defer {
+		s.mutex.unlock()
+	}
+	return s.stopped
+}
+
+// take_newest removes and returns the newest pending rebuild (one per URI, so
+// any entry is that URI's newest). Returns (uri, request, false) when idle.
+fn (mut s SemModelScheduler) take_newest() (string, SemModelRequest, bool) {
+	s.mutex.lock()
+	defer {
+		s.mutex.unlock()
+	}
+	for u, req in s.pending {
+		s.pending.delete(u)
+		return u, req, true
+	}
+	return '', SemModelRequest{}, false
+}
+
+// is_current reports whether the worker's captured generation is still the URI's
+// newest, i.e. no newer edit arrived while it waited out the debounce.
+fn (s &SemModelScheduler) is_current(uri string, generation u64) bool {
+	s.mutex.lock()
+	defer {
+		s.mutex.unlock()
+	}
+	return s.generations[uri] == generation
+}
+
+// publish stores a computed model, but only if no newer edit superseded it.
+fn (mut s SemModelScheduler) publish(uri string, fingerprint int, generation u64, local StageLocal) {
+	s.mutex.lock()
+	defer {
+		s.mutex.unlock()
+	}
+	if s.generations[uri] == generation {
+		s.warmed[uri] = SemModelWarm{
+			fingerprint: fingerprint
+			generation:  generation
+			local:       local
+		}
+	}
+}
+
+// cancel_all_scheduled_models stops the worker and drops every pending/warmed
+// model (teardown). A test may call it before an app is discarded.
+fn (mut app App) cancel_all_scheduled_models() {
+	if mut s := app.sem_model_scheduler {
+		s.mutex.lock()
+		s.stopped = true
+		s.generations.clear()
+		s.pending.clear()
+		s.warmed.clear()
+		s.resolve_pending.clear()
+		s.resolve_done.clear()
+		started := s.worker_started
+		done := s.worker_done
+		s.mutex.unlock()
+		s.wake.try_push(true)
+		if started {
+			_ := <-done or { false }
+		}
+	}
+	app.cancel_all_scheduled_resolves()
+}
+
+// ---- budgeted app-aware resolve ticket ----
+
+// schedule_sem_resolve marks `content` of `uri` dirty for the expensive,
+// app-aware correction pass (`correct_app`). It is the app-aware half of the
+// resolve split: `handle_semantic_tokens` serves the cheap file-local `correct`
+// synchronously and calls this to push the app-aware refine onto a cancellable,
+// debounced background ticket that reuses SemModelScheduler's worker scheduling
+// rhythm. Like `schedule_sem_model`, it is a no-op when no scheduler is present,
+// so apps/tests that never install one keep today's fully-synchronous resolve.
+// The resolve worker runs on a private snapshot created here (the only thread
+// that may read the shared App maps), seeded with the warm file-local model so
+// the resolver's warm-model reads hit instead of falling back to the text
+// scanner.
+fn (mut app App) schedule_sem_resolve(uri string, content string, local StageLocal) {
+	if mut s := app.sem_resolve_scheduler {
+		fingerprint := content.hash()
+		mut should_start := false
+		s.mutex.lock()
+		if s.stopped {
+			s.mutex.unlock()
+			return
+		}
+		// Coalesce a burst: a pending resolve for the same text is already planned,
+		// so do not bump the generation or take a fresh (expensive) snapshot for it.
+		if prev := s.resolve_pending[uri] {
+			if prev.fingerprint == fingerprint {
+				s.mutex.unlock()
+				return
+			}
+		}
+		s.generations[uri] = s.generations[uri] + 1
+		// Snapshot the request-loop state the resolver reads, and seed its
+		// sem-doc cache so `bindings_visible_at`/`facts_cached` use the warm
+		// model we already hold instead of the O(n) text-scanner fallback.
+		mut cancel_flag := &CancelFlag{}
+		mut snap := app.line_info_snapshot(cancel_flag)
+		snap.index_generation = app.index_generation
+		snap.expression_type_memo = map[string]ExpressionTypeMemo{}
+		snap.sem_doc_cache[uri] = SemDocCache{
+			fingerprint:         fingerprint
+			local:               local
+			last_request:        app.sem_cache_request_seq
+			resolved_generation: 0
+		}
+		s.resolve_pending[uri] = SemResolveRequest{
+			content:     content
+			local:       local
+			fingerprint: fingerprint
+			generation:  s.generations[uri]
+			ready_at:    time.now().unix_milli() + sem_model_debounce_ms
+			snapshot:    snap
+		}
+		if !s.paused {
+			should_start = !s.worker_running
+			if should_start {
+				s.worker_started = true
+				s.worker_done = chan bool{}
+			}
+			s.worker_running = true
+			s.wake.try_push(true)
+		}
+		s.mutex.unlock()
+		if should_start {
+			spawn run_sem_resolve_worker(mut s)
+		}
+	}
+}
+
+// sem_resolve_take_newest removes and returns the newest pending resolve ticket in
+// `uri` (written through the pointer) as an optional request, or none when idle.
+// The URI is returned through the pointer so the empty/idle case never has to
+// construct a `SemResolveRequest` literal (whose `snapshot &App` reference field
+// cannot be zero-initialized).
+fn (mut s SemModelScheduler) sem_resolve_take_newest(uri &string) ?SemResolveRequest {
+	s.mutex.lock()
+	defer {
+		s.mutex.unlock()
+	}
+	for u, req in s.resolve_pending {
+		s.resolve_pending.delete(u)
+		unsafe {
+			*uri = u
+		}
+		return req
+	}
+	return none
+}
+
+// resolve_publish stores a computed resolve, but only if no newer edit or index
+// move superseded the generation it was computed for.
+fn (mut s SemModelScheduler) resolve_publish(uri string, request SemResolveRequest, tokens []SemToken) {
+	s.mutex.lock()
+	defer {
+		s.mutex.unlock()
+	}
+	if s.generations[uri] == request.generation {
+		s.resolve_done[uri] = SemResolved{
+			fingerprint:      request.fingerprint
+			generation:       request.generation
+			index_generation: request.snapshot.index_generation
+			ready_at:         time.now().unix_milli()
+			tokens:           tokens
+		}
+	}
+}
+
+// resolve_take_done consumes a finished app-aware resolve whose fingerprint and
+// generations (per-URI buffer-edit and snapshot index) still match, returning
+// none when there is none or it is stale. It is the main-thread get from the
+// worker, mirroring `sem_model_take`.
+fn (mut app App) resolve_take_done(uri string, content string) ?[]SemToken {
+	if mut s := app.sem_resolve_scheduler {
+		fingerprint := content.hash()
+		s.mutex.lock()
+		r := s.resolve_done[uri] or {
+			s.mutex.unlock()
+			return none
+		}
+		// Fully-matching check: fingerprint unchanged, the per-URI buffer-edit
+		// generation is current (no edit or drop_sem_resolve bump moved on), and
+		// the index generation the worker's snapshot was captured against is still
+		// current (no index move while the resolve was in flight). Only then is
+		// the result consumed; otherwise it is dropped as stale.
+		if r.fingerprint != fingerprint
+			|| r.generation != s.generations[uri]
+			|| r.index_generation != app.index_generation {
+			s.mutex.unlock()
+			return none
+		}
+		s.resolve_done.delete(uri)
+		s.mutex.unlock()
+		return r.tokens
+	}
+	return none
+}
+
+// drop_sem_resolve removes any pending/finished resolve for a closed URI (and
+// bumps the generation to cancel in-flight work). Called from `drop_sem_cache`.
+fn (mut app App) drop_sem_resolve(uri string) {
+	if mut s := app.sem_resolve_scheduler {
+		s.mutex.lock()
+		s.generations[uri] = s.generations[uri] + 1
+		s.resolve_pending.delete(uri)
+		s.resolve_done.delete(uri)
+		s.generations.delete(uri)
+		s.mutex.unlock()
+	}
+}
+
+// cancel_all_scheduled_resolves stops the resolve worker and drops every pending
+// /finished resolve ticket (teardown). A test may call it before an app having a
+// resolve scheduler is discarded.
+fn (mut app App) cancel_all_scheduled_resolves() {
+	if mut s := app.sem_resolve_scheduler {
+		s.mutex.lock()
+		s.stopped = true
+		s.generations.clear()
+		s.resolve_pending.clear()
+		s.resolve_done.clear()
+		started := s.worker_started
+		done := s.worker_done
+		s.mutex.unlock()
+		s.wake.try_push(true)
+		if started {
+			_ := <-done or { false }
+		}
+	}
+}
+
+// run_sem_resolve_worker is the background app-aware resolve worker. It reuses
+// SemModelScheduler's scheduling rhythm: take the newest ticket, wait out the
+// debounce (re-picking if a newer edit arrives), resolve against the ticket's
+// private snapshot, then publish the refined tokens. It blocks on the wake
+// channel when idle and returns only on `stopped`.
+fn run_sem_resolve_worker(mut s SemModelScheduler) {
+	s.mutex.lock()
+	done := s.worker_done
+	wake := s.wake
+	s.mutex.unlock()
+	defer {
+		done.close()
+	}
+	for {
+		mut uri := ''
+		req_ := s.sem_resolve_take_newest(&uri) or {
+			select {
+				_ := <-wake {
+				}
+				sem_model_debounce_ms * time.millisecond {
+				}
+			}
+			if s.is_stopped() {
+				return
+			}
+			continue
+		}
+		select {
+			_ := <-wake {
+			}
+			sem_model_debounce_ms * time.millisecond {
+			}
+		}
+		if !s.is_current(uri, req_.generation) {
+			continue
+		}
+		mut snap := req_.snapshot
+		tokens := resolve_local(mut snap, uri, req_.content, 'full', &req_.local)
+		s.resolve_publish(uri, req_, tokens)
+	}
+}
+
+// sem_model_wait_warm blocks (test helper) until a warm model for `uri` matching
+// `fingerprint` is available, or `timeout_ms` elapses. It is how an async test
+// coordinates with the background worker deterministically.
+fn (app &App) sem_model_wait_warm(uri string, fingerprint int, timeout_ms int) bool {
+	sw := time.new_stopwatch()
+	for {
+		if s := app.sem_model_scheduler {
+			s.mutex.lock()
+			w := s.warmed[uri]
+			s.mutex.unlock()
+			if w.fingerprint == fingerprint {
+				return true
+			}
+		} else {
+			return false
+		}
+		if sw.elapsed().milliseconds() > timeout_ms {
+			return false
+		}
+		time.sleep(5 * time.millisecond)
+	}
+}

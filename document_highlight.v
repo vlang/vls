@@ -155,7 +155,8 @@ fn classify_highlight_kind(line string, start_byte int, end_byte int) int {
 // collect_document_highlight_candidates reuses the reference tokenizer so
 // comments, literal text, and executable string interpolations are treated
 // consistently by highlighting and rename.
-fn collect_document_highlight_candidates(occurrences map[string][]TokenOccurrence, lines []string, symbol string, enc PositionEncoding) []DocumentHighlightCandidate {
+fn collect_document_highlight_candidates(content string, lines []string, symbol string, enc PositionEncoding) []DocumentHighlightCandidate {
+	occurrences := extract_identifier_occurrences(content, enc)
 	positions := occurrences[symbol] or { return []DocumentHighlightCandidate{} }
 	mut candidates := []DocumentHighlightCandidate{cap: positions.len}
 	for position in positions {
@@ -215,13 +216,7 @@ fn (mut app App) handle_document_highlight(request Request) Response {
 			result: []DocumentHighlight{}
 		}
 	}
-	// Reuse the tokenization that indexed definition lookups need too.
-	occurrences := if u64(content.len) > index_max_file_bytes {
-		extract_identifier_occurrences(content, app.position_encoding)
-	} else {
-		app.occurrences_for(uri)
-	}
-	candidates := collect_document_highlight_candidates(occurrences, lines, symbol, app.position_encoding)
+	candidates := collect_document_highlight_candidates(content, lines, symbol, app.position_encoding)
 	if candidates.len > document_highlight_semantic_max_candidates {
 		return Response{
 			id:     request.id
@@ -237,11 +232,8 @@ fn (mut app App) handle_document_highlight(request Request) Response {
 	cursor_start_byte := encoded_col_to_byte(line_text, start, app.position_encoding)
 	cursor_end_byte := encoded_col_to_byte(line_text, end, app.position_encoding)
 	_, cursor_has_member, _ := member_qualifier_at_cursor(line_text, end, app.position_encoding)
-	cursor_keys := if cursor_has_member {
-		map[string]int{}
-	} else {
-		app.visible_binding_keys(lines, cursor_pos, symbol)
-	}
+	cursor_keys := app.facts_binding_keys_for(uri, content, params.position.line, cursor_start_byte,
+		symbol)
 	cursor_is_decl := source_occurrence_precedes_local_declaration(lines, params.position.line, cursor_end_byte)
 		|| is_fn_parameter_highlight(line_text, cursor_start_byte, cursor_end_byte)
 	cursor_scope_unknown := is_loop_binding_occurrence(lines, params.position.line,
@@ -250,7 +242,7 @@ fn (mut app App) handle_document_highlight(request Request) Response {
 	// Such a label is not a local reference even when its visible locals match,
 	// so leave every candidate to compiler verification.
 	cursor_is_field_label := occurrence_is_field_label(line_text, cursor_end_byte)
-	if_occurrences := occurrences['if'] or { []TokenOccurrence{} }
+	if_occurrences := app.occurrences_for(uri)['if'] or { []TokenOccurrence{} }
 	cursor_is_compile_time_condition := source_occurrence_is_compile_time_condition(lines,
 		params.position.line, cursor_start_byte, if_occurrences, app.position_encoding)
 	cursor_has_unresolved_type_suffix := source_occurrence_has_unresolved_type_suffix(lines,
@@ -259,34 +251,43 @@ fn (mut app App) handle_document_highlight(request Request) Response {
 	// cannot decide are worth a batched V3 query.
 	mut fast_decisions := map[string]?bool{}
 	mut ambiguous := []Location{cap: candidates.len}
-	cancelled := app.line_info_cancel_fn()
 	for candidate in candidates {
-		if cancelled() {
-			return Response{ id: request.id, result: []DocumentHighlight{} }
-		}
 		line := lines[candidate.line_idx]
 		start_char := byte_to_encoded_col(line, candidate.start_byte, app.position_encoding)
 		end_char := byte_to_encoded_col(line, candidate.end_byte, app.position_encoding)
-		pos := Position{candidate.line_idx, start_char}
-		if !cursor_is_field_label && !cursor_is_compile_time_condition
-			&& !cursor_has_unresolved_type_suffix {
-			key := anchor_cache_key(uri, candidate.line_idx, start_char)
-			if cursor_has_member {
-				if accept := app.indexed_member_highlight(uri, anchor, cursor_pos, pos, line, end_char) {
-					fast_decisions[key] = accept
-					continue
+		if cursor_is_field_label || cursor_is_compile_time_condition
+			|| cursor_has_unresolved_type_suffix {
+			ambiguous << Location{
+				uri:   uri
+				range: LSPRange{
+					start: Position{
+						line: candidate.line_idx
+						char: start_char
+					}
+					end:   Position{
+						line: candidate.line_idx
+						char: start_char
+					}
 				}
-			} else if accept := app.highlight_candidate_fast(lines, symbol, params.position.line,
-				cursor_start_byte, cursor_keys, cursor_is_decl, had_index_anchor, candidate.line_idx,
-				start_char, end_char, line, candidate.start_byte, candidate.end_byte,
-				cursor_scope_unknown, if_occurrences) {
-				fast_decisions[key] = accept
-				continue
 			}
+			continue
 		}
-		ambiguous << Location{
-			uri:   uri
-			range: LSPRange{pos, pos}
+		if accept := app.highlight_candidate_fast(uri, content, lines, symbol, params.position.line, cursor_start_byte, cursor_keys, cursor_has_member, cursor_is_decl, had_index_anchor, candidate.line_idx, end_char, line, candidate.start_byte, candidate.end_byte, cursor_scope_unknown, if_occurrences) {
+			fast_decisions[anchor_cache_key(uri, candidate.line_idx, start_char)] = accept
+		} else {
+			ambiguous << Location{
+				uri:   uri
+				range: LSPRange{
+					start: Position{
+						line: candidate.line_idx
+						char: start_char
+					}
+					end:   Position{
+						line: candidate.line_idx
+						char: start_char
+					}
+				}
+			}
 		}
 	}
 	mut anchor_cache := map[string]?Location{}
@@ -301,9 +302,6 @@ fn (mut app App) handle_document_highlight(request Request) Response {
 	}
 	mut highlights := []DocumentHighlight{cap: candidates.len}
 	for candidate in candidates {
-		if cancelled() {
-			break
-		}
 		line := lines[candidate.line_idx]
 		start_char := byte_to_encoded_col(line, candidate.start_byte, app.position_encoding)
 		end_char := byte_to_encoded_col(line, candidate.end_byte, app.position_encoding)
@@ -355,25 +353,27 @@ fn (mut app App) handle_document_highlight(request Request) Response {
 	}
 }
 
-// Compare exact declarations for indexed selectors. A repeated spelling
-// alone cannot distinguish two receivers' fields. Leave unresolved uses
-// and mixed forms (e.g. struct literal labels) to the compiler.
-fn (mut app App) indexed_member_highlight(uri string, anchor ?Location, cursor Position, pos Position, line string, end_char int) ?bool {
-	target := anchor or { return none }
-	if cursor == pos {
-		return true
-	}
-	_, member, _ := member_qualifier_at_cursor(line, end_char, app.position_encoding)
-	if !member {
-		return none
-	}
-	other := app.resolve_indexed_definition(uri, pos) or { return none }
-	return target.uri == other.uri && target.range.start == other.range.start
-}
-
 // highlight_binding_key identifies one local binding for highlight comparison.
 fn highlight_binding_key(name string, line int, column int) string {
 	return '${name}:${line}:${column}'
+}
+
+// facts_binding_keys_for returns the set of same-named local bindings FileFacts
+// makes visible at byte column `byte_col` of `line` in the open buffer `content`
+// of `uri`, keyed by declaration identity `name:decl_line:decl_col`. It is the
+// FileFacts replacement for the text-heuristic binding-set source: both the
+// cursor's visible set and each candidate's set are read from the same column-
+// aware FileFacts scopes, so synthetic it/a/b/guard/err bindings and parameters
+// resolve to the same declarations and two occurrences reference the same local
+// exactly when these sets single out the same declaration.
+fn (mut app App) facts_binding_keys_for(uri string, content string, line int, byte_col int, symbol string) map[string]int {
+	mut keys := map[string]int{}
+	for b in app.bindings_visible_at(uri, content, line, byte_col) {
+		if b.name == symbol {
+			keys[highlight_binding_key(b.name, b.line, b.column)] = b.line
+		}
+	}
+	return keys
 }
 
 // binding_key_line_col splits a highlight_binding_key back into the
@@ -454,9 +454,12 @@ fn highlight_candidate_is_top_level(lines []string, line_text string, line_idx i
 // identity instead: a line alone cannot tell same-line shadowing declarations
 // apart. Bare top-level uses additionally require an index anchor and a
 // top-level-safe position.
-fn (app &App) highlight_candidate_fast(lines []string, symbol string, cursor_line int, cursor_start_byte int, cursor_keys map[string]int, cursor_is_decl bool, index_anchor bool, cand_line int, start_char int, end_char int, line_text string, start_byte int, end_byte int, cursor_scope_unknown bool, if_occurrences []TokenOccurrence) ?bool {
+fn (app &App) highlight_candidate_fast(uri string, content string, lines []string, symbol string, cursor_line int, cursor_start_byte int, cursor_keys map[string]int, cursor_member bool, cursor_is_decl bool, index_anchor bool, cand_line int, end_char int, line_text string, start_byte int, end_byte int, cursor_scope_unknown bool, if_occurrences []TokenOccurrence) ?bool {
 	if symbol == 'it' || symbol == 'err' || cursor_scope_unknown
 		|| is_loop_binding_occurrence(lines, cand_line, start_byte, end_byte) {
+		return none
+	}
+	if cursor_member {
 		return none
 	}
 	_, cand_member, _ := member_qualifier_at_cursor(line_text, end_char, app.position_encoding)
@@ -477,12 +480,8 @@ fn (app &App) highlight_candidate_fast(lines []string, symbol string, cursor_lin
 			if_occurrences, app.position_encoding) {
 		return none
 	}
-	cand_pos := Position{
-		line: cand_line
-		char: start_char
-	}
 	mut cand_keys := map[string]int{}
-	for b in app.local_scope_bindings_in_lines(lines, cand_pos) {
+	for b in app.bindings_visible_at(uri, content, cand_line, start_byte) {
 		if b.name == symbol {
 			cand_keys[highlight_binding_key(b.name, b.line, b.column)] = b.line
 		}
