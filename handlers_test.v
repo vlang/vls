@@ -16727,8 +16727,7 @@ fn test_cov_is_fn_parameter_highlight() {
 // Coverage for semantic_tokens.v.
 
 fn test_cov_semantic_token_modifiers_legend() {
-	assert semantic_token_modifiers() == ['declaration', 'constant', 'mutable', 'defaultLibrary',
-		'synthetic'], 'modifier legend'
+	assert semantic_token_modifiers() == ['declaration', 'constant', 'mutable', 'defaultLibrary'], 'modifier legend'
 }
 
 fn test_cov_semantic_token_types_legend() {
@@ -16737,8 +16736,9 @@ fn test_cov_semantic_token_types_legend() {
 	assert types[11] == 'parameter', 'parameter is legend index 11'
 	assert types[12] == 'receiverParameter', 'receiverParameter is legend index 12'
 	assert types[13] == 'attribute', 'attribute is legend index 13'
+	assert types[15] == 'magicVariable', 'magicVariable is legend index 15'
 	assert sem_tok_macro == 10 && sem_tok_parameter == 11 && sem_tok_receiver_parameter == 12
-		&& sem_tok_attribute == 13, 'constant index parity'
+		&& sem_tok_attribute == 13 && sem_tok_magic_variable == 15, 'constant index parity'
 }
 
 fn tokenize_facts(content string) ([]string, []LexToken) {

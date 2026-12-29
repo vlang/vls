@@ -23,11 +23,11 @@ const sem_tok_parameter = 11
 const sem_tok_receiver_parameter = 12
 const sem_tok_attribute = 13
 const sem_tok_enum_member = 14
+const sem_tok_magic_variable = 15
 const sem_mod_declaration = 1 << 0
 const sem_mod_constant = 1 << 1
 const sem_mod_mutable = 1 << 2
 const sem_mod_default_library = 1 << 3
-const sem_mod_synthetic = 1 << 4
 
 // ClassifyState carries what the classifier needs while it works: the file's
 // parse facts, plus two still-text-only maps. Binding lookups walk the scope
@@ -201,10 +201,10 @@ fn classify_v_tokens(lines []string, lexed []LexToken, mut state ClassifyState) 
 					// A name that is also an import alias / module read as `namespace`
 					// in classify_v_identifier_at, because `import a { ... }` registers
 					// `a` as a bare verbatim module name. A binding in scope (a
-					// synthetic bare-call param `a`/`b`/`it`, a guard `v`, or any
+					// magic bare-call param `a`/`b`/`it`, a guard `v`, or any
 					// shadowing local or parameter) out-scopes the file-level alias,
 					// so such a use is a variable, not a namespace. Dropping it back
-					// to `variable` re-enters the receiver/parameter/synthetic/mutable
+					// to `variable` re-enters the receiver/parameter/magic/mutable
 					// handling below.
 					if tok_type == sem_tok_namespace {
 						tok_type = sem_tok_variable
@@ -277,15 +277,16 @@ fn classify_v_tokens(lines []string, lexed []LexToken, mut state ClassifyState) 
 					// `sort(a > b)`), the `index` of an array `init:` field, or
 					// `err` in an `or`/guard `else` — is a read-only,
 					// source-never-declared (and always predefined-named)
-					// variable. Mark it `synthetic` so clients can tell it from a
-					// source-written variable. An `if x := ...` guard's `x` is
-					// user-typed, so it is NOT synthetic.
+					// variable. Promote it to a dedicated `magicVariable` token
+					// type so clients can tell it from a source-written variable.
+					// An `if x := ...` guard's `x` is user-typed, so it is NOT a
+					// magic variable.
 					if bound_ok && (tok_type == sem_tok_variable || tok_type == sem_tok_parameter
 						|| tok_type == sem_tok_receiver_parameter)
 						&& mod_bits & sem_mod_mutable == 0 {
 						db_read := bound or { Binding{} }
-						if db_read.synthetic {
-							mod_bits |= sem_mod_synthetic
+						if db_read.magic {
+							tok_type = sem_tok_magic_variable
 						}
 					}
 					// `declaration` marks a declaration site: fn/method name at its

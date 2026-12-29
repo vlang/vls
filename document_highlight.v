@@ -363,7 +363,7 @@ fn highlight_binding_key(name string, line int, column int) string {
 // of `uri`, keyed by declaration identity `name:decl_line:decl_col`. It is the
 // FileFacts replacement for the text-heuristic binding-set source: both the
 // cursor's visible set and each candidate's set are read from the same column-
-// aware FileFacts scopes, so synthetic it/a/b/guard/err bindings and parameters
+// aware FileFacts scopes, so magic it/a/b/guard/err bindings and parameters
 // resolve to the same declarations and two occurrences reference the same local
 // exactly when these sets single out the same declaration.
 fn (mut app App) facts_binding_keys_for(uri string, content string, line int, byte_col int, symbol string) map[string]int {

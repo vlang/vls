@@ -171,10 +171,11 @@ fn sem_em_resolve(content string) []SemToken {
 fn test_enum_member_legend_lockstep() {
 	types := semantic_token_types()
 	assert types[sem_tok_enum_member] == 'enumMember', types.str()
-	assert types.len == 15, 'legend must have grown to 15 entries, got ${types.len}'
-	// The new entry is the final one: the pre-existing 14 types keep their order.
+	assert types.len == 16, 'legend must have grown to 16 entries, got ${types.len}'
+	// The new entries are the final ones: the pre-existing 14 types keep their order.
 	assert types[..14] == ['keyword', 'comment', 'string', 'number', 'type', 'function', 'method',
 		'field', 'variable', 'namespace', 'macro', 'parameter', 'receiverParameter', 'attribute']
+	assert types[sem_tok_magic_variable] == 'magicVariable', types.str()
 }
 
 // A plain enum value declaration (`enum Color { red green }`) is an enumMember
@@ -599,7 +600,7 @@ fn test_field_legend_lockstep() {
 	types := semantic_token_types()
 	assert types[sem_tok_field] == 'field', 'legend index 7 is "field", got ${types[sem_tok_field]}'
 	assert types[sem_tok_enum_member] == 'enumMember', types.str()
-	assert types.len == 15, 'legend still 15 entries, got ${types.len}'
+	assert types.len == 16, 'legend still 16 entries, got ${types.len}'
 	assert sem_tok_field == 7, 'sem_tok_field keeps value 7, got ${sem_tok_field}'
 }
 
@@ -1256,43 +1257,41 @@ fn test_classify_targeted_import_items_all_kinds_not_namespace() {
 	assert plain.len == 1 && plain[0].type_idx == sem_tok_namespace, 'plain import module alias stays namespace'
 }
 
-// The synthetic bindings FactBuilder generates (Part 3) — `it`/`a`/`b` for a
+// The magic bindings FactBuilder generates (Part 3) — `it`/`a`/`b` for a
 // chain-method trailing closure and `err` in an `or`/guard `else` — are read-only
-// source-never-declared variables. The classifier marks them with a `synthetic`
-// modifier (bit 4), wired into the
-// legend so the wire shape grows by exactly one entry at the documented
-// 4-modifier baseline. A user-typed `if x := ...` guard `x` is NOT synthetic.
-fn test_synthetic_bindings_carry_synthetic_modifier() {
-	assert semantic_token_modifiers() == ['declaration', 'constant', 'mutable', 'defaultLibrary',
-		'synthetic']
-	assert sem_mod_synthetic == 1 << 4
+// source-never-declared variables. The classifier promotes them to a dedicated
+// `magicVariable` token type (index 15), wired into the legend so the wire shape
+// grows by exactly one entry at the documented type baseline. A user-typed
+// `if x := ...` guard `x` is NOT a magic variable.
+fn test_magic_variables_carry_magic_variable_type() {
+	assert semantic_token_types()[sem_tok_magic_variable] == 'magicVariable'
+	assert sem_tok_magic_variable == 15
 	content := 'fn main() {\n\tnums := [3, 1, 2]\n\tsorted := nums.sorted(a > b)\n\tread := os.read_file("f") or { eprintln(err) }\n\tif v := check() { println(v) }\n}\n'
 	lines := content.split_into_lines()
 	tokens := tokenize_v_source(content)
-	// `a`/`b` of the bare `.sorted(a > b)` comparator are synthetic read-only
-	// locals. Their uses inside the call parens (line 2) carry `synthetic`, not
-	// `mutable`.
+	// `a`/`b` of the bare `.sorted(a > b)` comparator are magic read-only
+	// locals. Their uses inside the call parens (line 2) carry the `magicVariable`
+	// type, not `mutable`.
 	for t in tokens {
 		if t.line == 2 && t.start >= 13 && (lines[2][t.start..t.start + t.length] == 'a'
 			|| lines[2][t.start..t.start + t.length] == 'b') {
-			assert t.type_idx == sem_tok_variable, 'a/b are variables, got ${t.type_idx}'
-			assert t.mod_bits & sem_mod_synthetic != 0 && t.mod_bits & sem_mod_mutable == 0, 'a/b carry synthetic (not mutable), got ${t.mod_bits}'
+			assert t.type_idx == sem_tok_magic_variable, 'a/b are magic variables, got ${t.type_idx}'
+			assert t.mod_bits & sem_mod_mutable == 0, 'a/b are not mutable, got ${t.mod_bits}'
 		}
 	}
-	// `err` inside the `or { }` block is synthetic and read-only.
+	// `err` inside the `or { }` block is a magic variable and read-only.
 	for t in tokens {
 		if t.line == 3 && lines[3][t.start..t.start + t.length] == 'err' {
-			assert t.type_idx == sem_tok_variable, 'err is a variable, got ${t.type_idx}'
-			assert t.mod_bits & sem_mod_synthetic != 0, 'err carries synthetic, got ${t.mod_bits}'
+			assert t.type_idx == sem_tok_magic_variable, 'err is a magic variable, got ${t.type_idx}'
 		}
 	}
 	// The `v` of the `if v := ... { }` guard is a user-typed local: it is read-only
-	// (non-mutable) but NOT synthetic (the guard name is user-written, unlike the
+	// (non-mutable) but NOT magic (the guard name is user-written, unlike the
 	// predefined `it`/`a`/`b`/`err`/`index`). Its uses inside the block inherit the
-	// binding, so no `v` token carries the synthetic modifier.
+	// binding, so no `v` token carries the magicVariable type.
 	for t in tokens {
 		if t.line == 4 && lines[4][t.start..t.start + t.length] == 'v' {
-			assert t.mod_bits & sem_mod_synthetic == 0, 'guard v is NOT synthetic, got ${t.mod_bits}'
+			assert t.type_idx != sem_tok_magic_variable, 'guard v is NOT magic, got ${t.type_idx}'
 			assert t.mod_bits & sem_mod_mutable == 0, 'guard v stays read-only, got ${t.mod_bits}'
 		}
 	}
@@ -1301,7 +1300,7 @@ fn test_synthetic_bindings_carry_synthetic_modifier() {
 // REPRO-A: an import alias whose name collides with a trailing-closure param.
 // The import-alias/module name `a` must not shadow a trailing-closure or bare
 // higher-order call parameter named `a`/`b`/`it`: inside those calls the name is
-// a synthetic variable, while the import declaration itself stays a namespace.
+// a magic variable, while the import declaration itself stays a namespace.
 fn test_repro_alias_shadowing() {
 	content := 'import a { No, boo }\n\nfn main() {\n\tarr := [3, 1, 2]\n\tarr.sort(a > b)\n\tarr.filter(it.str() == "x")\n}\n'
 	lines := content.split_into_lines()
@@ -1312,23 +1311,22 @@ fn test_repro_alias_shadowing() {
 			assert t.type_idx == sem_tok_namespace, 'import alias declaration, got type ${t.type_idx}'
 		}
 	}
-	// Every `a`/`b`/`it` use inside the sort/filter calls is variable + synthetic.
+	// Every `a`/`b`/`it` use inside the sort/filter calls is a magic variable.
 	use_lines := [4, 4, 5]
 	use_words := ['a', 'b', 'it']
 	for i, l in use_lines {
 		for t in tokens {
 			if t.line == l && lines[l][t.start..t.start + t.length] == use_words[i]
 				&& t.type_idx != sem_tok_namespace {
-				assert t.type_idx == sem_tok_variable, '${use_words[i]} use at L${l} got type ${t.type_idx}, want variable: ${tokens}'
-				assert t.mod_bits & sem_mod_synthetic != 0, '${use_words[i]} use at L${l} missing synthetic, mods=${t.mod_bits}'
+				assert t.type_idx == sem_tok_magic_variable, '${use_words[i]} use at L${l} got type ${t.type_idx}, want magicVariable: ${tokens}'
 			}
 		}
 	}
 }
 
 // Bare `.sorted`/`.filter` calls without a trailing block still bind `a`/`b`/`it`
-// as synthetic (the user's reported playground form), even when `a` shadows an
-// import alias.
+// as magic variables (the user's reported playground form), even when `a` shadows
+// an import alias.
 fn test_repro_bare_call_forms() {
 	content := 'import a { No, boo }\n\nfn main() {\n\tmut arr := [10]\n\tarr.sorted(a > b)\n\tarr.filter(it.str() == "go")\n}\n'
 	lines := content.split_into_lines()
@@ -1338,86 +1336,79 @@ fn test_repro_bare_call_forms() {
 		for t in tokens {
 			if lines[t.line][t.start..t.start + t.length] == name && t.line >= 3 {
 				found = true
-				assert t.type_idx == sem_tok_variable, '${name} (line ${t.line}) got type ${t.type_idx}, want variable: ${tokens}'
-				assert t.mod_bits & sem_mod_synthetic != 0, '${name} (line ${t.line}) missing synthetic, mods=${t.mod_bits}'
+				assert t.type_idx == sem_tok_magic_variable, '${name} (line ${t.line}) got type ${t.type_idx}, want magicVariable: ${tokens}'
 			}
 		}
-		assert found, 'expected a synthetic use of ${name} in the bare higher-order calls'
+		assert found, 'expected a magic use of ${name} in the bare higher-order calls'
 	}
 }
 
-// An outer *real* local named `it` must not mask the synthetic `it` of a bare
-// `.filter(...)` call: inside the call parens the name is synthetic, while after
-// the call it resolves back to the outer real variable (non-synthetic, because the
-// synthetic is region-scoped to the call and does not leak past it).
-fn test_outer_real_it_does_not_mask_filter_synthetic_it() {
+// An outer *real* local named `it` must not mask the magic `it` of a bare
+// `.filter(...)` call: inside the call parens the name is magic, while after
+// the call it resolves back to the outer real variable (not magic, because the
+// magic var is region-scoped to the call and does not leak past it).
+fn test_outer_real_it_does_not_mask_filter_magic_it() {
 	content := 'fn main() {\n\tit := 5\n\tn := nums.filter(it > 0).len\n\t_ := n\n\t_ := it\n}\n'
 	lines := content.split_into_lines()
 	tokens := tokenize_v_source(content)
-	// `it` inside `filter(it > 0)` is synthetic.
+	// `it` inside `filter(it > 0)` is magic.
 	for t in tokens {
 		if t.line == 2 && t.start == 17 {
-			assert t.type_idx == sem_tok_variable, 'inner it is a variable, got type ${t.type_idx}'
-			assert t.mod_bits & sem_mod_synthetic != 0, 'inner it carries synthetic, got mods=${t.mod_bits}'
+			assert t.type_idx == sem_tok_magic_variable, 'inner it is a magic variable, got type ${t.type_idx}'
 		}
 	}
-	// Post-call `it` (line 4) resolves to the real outer `it`: not synthetic.
+	// Post-call `it` (line 4) resolves to the real outer `it`: not magic.
 	mut outer_found := false
 	for t in tokens {
 		if t.line == 4 && t.start == 6 {
 			outer_found = true
-			assert t.type_idx == sem_tok_variable, 'outer it is a variable, got type ${t.type_idx}'
-			assert t.mod_bits & sem_mod_synthetic == 0, 'outer it must NOT be synthetic, got mods=${t.mod_bits}'
+			assert t.type_idx != sem_tok_magic_variable, 'outer it must NOT be magic, got type ${t.type_idx}'
 		}
 	}
 	assert outer_found, 'post-call it resolved'
 }
 
-// An outer *real* local `a` must not mask the synthetic `a`/`b` of a bare
-// `.sort(a > b)` comparator: inside the call the names are synthetic, after the
+// An outer *real* local `a` must not mask the magic `a`/`b` of a bare
+// `.sort(a > b)` comparator: inside the call the names are magic, after the
 // call `a` resolves back to the real outer variable.
-fn test_outer_real_a_does_not_mask_sort_synthetic_ab() {
+fn test_outer_real_a_does_not_mask_sort_magic_ab() {
 	content := 'fn main() {\n\ta := 5\n\tarr := [3, 1, 2]\n\tarr.sort(a > b)\n\t_ := a\n}\n'
 	lines := content.split_into_lines()
 	tokens := tokenize_v_source(content)
 	for t in tokens {
 		if t.line == 3 && (t.start == 10 || t.start == 14) {
-			assert t.type_idx == sem_tok_variable, 'sort a/b are variables, got type ${t.type_idx}'
-			assert t.mod_bits & sem_mod_synthetic != 0, 'sort a/b carry synthetic, got mods=${t.mod_bits}'
+			assert t.type_idx == sem_tok_magic_variable, 'sort a/b are magic variables, got type ${t.type_idx}'
 		}
 	}
-	// Post-call `a` (line 4) is the real outer variable: not synthetic.
+	// Post-call `a` (line 4) is the real outer variable: not magic.
 	mut outer_found := false
 	for t in tokens {
 		if t.line == 4 && t.start == 6 {
 			outer_found = true
-			assert t.type_idx == sem_tok_variable, 'outer a is a variable, got type ${t.type_idx}'
-			assert t.mod_bits & sem_mod_synthetic == 0, 'outer a must NOT be synthetic, got mods=${t.mod_bits}'
+			assert t.type_idx != sem_tok_magic_variable, 'outer a must NOT be magic, got type ${t.type_idx}'
 		}
 	}
 	assert outer_found, 'post-call a resolved'
 }
 
-// An outer *real* local `index` must not mask the synthetic `index` of an array
-// `init:` initializer, and the synthetic must not leak past the initializer.
-fn test_outer_real_index_does_not_mask_array_init_synthetic_index() {
+// An outer *real* local `index` must not mask the magic `index` of an array
+// `init:` initializer, and the magic var must not leak past the initializer.
+fn test_outer_real_index_does_not_mask_array_init_magic_index() {
 	content := 'fn main() {\n\tindex := 9\n\tarr := []i32{len: 5, init: index * 2}\n\t_ := index\n}\n'
 	lines := content.split_into_lines()
 	tokens := tokenize_v_source(content)
-	// `index` inside the `init:` expression (line 2) is synthetic.
+	// `index` inside the `init:` expression (line 2) is magic.
 	for t in tokens {
 		if t.line == 2 && t.start == 29 {
-			assert t.type_idx == sem_tok_variable, 'init index is a variable, got type ${t.type_idx}'
-			assert t.mod_bits & sem_mod_synthetic != 0, 'init index carries synthetic, got mods=${t.mod_bits}'
+			assert t.type_idx == sem_tok_magic_variable, 'init index is a magic variable, got type ${t.type_idx}'
 		}
 	}
-	// Post-init `index` (line 3) resolves to the real outer `index`: not synthetic.
+	// Post-init `index` (line 3) resolves to the real outer `index`: not magic.
 	mut outer_found := false
 	for t in tokens {
 		if t.line == 3 && t.start == 6 {
 			outer_found = true
-			assert t.type_idx == sem_tok_variable, 'outer index is a variable, got type ${t.type_idx}'
-			assert t.mod_bits & sem_mod_synthetic == 0, 'outer index must NOT be synthetic, got mods=${t.mod_bits}'
+			assert t.type_idx != sem_tok_magic_variable, 'outer index must NOT be magic, got type ${t.type_idx}'
 		}
 	}
 	assert outer_found, 'post-init index resolved'

@@ -9,12 +9,13 @@ import os
 // the server's SemanticTokensLegend. Indices must match the sem_tok_* constants.
 fn semantic_token_types() []string {
 	return ['keyword', 'comment', 'string', 'number', 'type', 'function', 'method', 'field', 'variable',
-		'namespace', 'macro', 'parameter', 'receiverParameter', 'attribute', 'enumMember']
+		'namespace', 'macro', 'parameter', 'receiverParameter', 'attribute', 'enumMember',
+		'magicVariable']
 }
 
 // semantic_token_modifiers returns the ordered list of modifier names.
 fn semantic_token_modifiers() []string {
-	return ['declaration', 'constant', 'mutable', 'defaultLibrary', 'synthetic']
+	return ['declaration', 'constant', 'mutable', 'defaultLibrary']
 }
 
 // SemToken holds the absolute position and classification of one semantic token.

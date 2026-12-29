@@ -29,21 +29,22 @@ struct Binding {
 	// local classifier's `type` answer (see classify_v_identifier_at), so the fix
 	// never re-labels the return types of a real function as parameters.
 	anon bool
-	// synthetic marks a binding that FactBuilder synthesized (an implicit `it`,
+	// magic marks a binding that FactBuilder synthesized (an implicit `it`,
 	// `a`/`b` for a higher-order method call, an `err` in an `or`/guard `else`,
 	// or the `index` of an array `init:` field) rather than one written in the
 	// source's declaration. These are always predefined names the user never
 	// declares in source; a user-typed guard variable (`if n := ...`) is NOT
-	// synthetic. Synthetic bindings are scope/classification-model entries only:
+	// magic. Magic bindings are scope/classification-model entries only:
 	// they never surface in identifier occurrence or index content. The
-	// semantic-token layer distinguishes them with a dedicated modifier.
-	synthetic bool
+	// semantic-token layer distinguishes them with a dedicated `magicVariable`
+	// token type.
+	magic bool
 	// region_start_line/col, region_end_line/col bound the source region inside
-	// which a synthetic binding wins over a same-named real binding even when both
+	// which a magic binding wins over a same-named real binding even when both
 	// live in the same scope (a bare higher-order call like `arr.filter(it > 0)`
-	// scopes its synthetic `it` to the call's parens, an array `init:` field
+	// scopes its magic `it` to the call's parens, an array `init:` field
 	// scopes `index` to its initializer). `region_start_line == -1` (default)
-	// means the synthetic has no region restriction and behaves as before.
+	// means the magic has no region restriction and behaves as before.
 	region_start_line int = -1
 	region_start_col  int
 	region_end_line   int
@@ -63,12 +64,12 @@ mut:
 	end_line  int
 	end_col   int
 	bindings  map[string]Binding
-	// region_synthetics holds synthetic bindings that only win within their
+	// region_magic_vars holds magic bindings that only win within their
 	// source region (see Binding.region_*). They are kept out of `bindings` so a
 	// same-named real binding can live in the map's sole slot, and binding_at
-	// consults this list first, preferring a region-matching synthetic over a
+	// consults this list first, preferring a region-matching magic var over a
 	// same-scope real binding.
-	region_synthetics []Binding
+	region_magic_vars []Binding
 }
 
 // AnonScopeHeld is the captured data of a fn-typed parameter's anon scope
@@ -271,7 +272,7 @@ fn (facts &FileFacts) scope_for_line(line int) int {
 }
 
 // region_contains reports whether the point (line,col) falls inside the region of
-// a region-scoped synthetic binding.
+// a region-scoped magic binding.
 fn (facts &FileFacts) region_contains(b Binding, line int, col int) bool {
 	if b.region_start_line < 0 {
 		return false
@@ -295,9 +296,9 @@ fn (facts &FileFacts) binding_at(name string, line int, col int) ?Binding {
 	mut cur := facts.scope_at(line, col)
 	for cur >= 0 && cur < facts.scopes.len {
 		scope := facts.scopes[cur]
-		// Region-scoped synthetics take precedence: a same-scope or outer real
-		// binding of the same name must not mask the synthetic inside its region.
-		for sb in scope.region_synthetics {
+		// Region-scoped magic vars take precedence: a same-scope or outer real
+		// binding of the same name must not mask the magic var inside its region.
+		for sb in scope.region_magic_vars {
 			if sb.name == name && facts.region_contains(sb, line, col) {
 				return sb
 			}
@@ -343,7 +344,7 @@ fn (facts &FileFacts) visible_bindings_at(line int, byte_col int) []LocalBinding
 	mut seen := map[string]bool{}
 	for cur >= 0 && cur < facts.scopes.len {
 		scope := facts.scopes[cur]
-		for sb in scope.region_synthetics {
+		for sb in scope.region_magic_vars {
 			if sb.name !in seen && facts.region_contains(sb, line, byte_col) {
 				seen[sb.name] = true
 				result << LocalBinding{
@@ -581,19 +582,19 @@ fn (mut b FactBuilder) add_binding(scope_idx int, bind Binding) {
 	}
 }
 
-// add_region_synthetic registers a synthetic binding that wins only inside its
+// add_region_magic_var registers a magic binding that wins only inside its
 // source region (binding_at/visible_bindings_at prefer it there over a
-// same-scope real binding). It is kept in the scope's `region_synthetics` list
+// same-scope real binding). It is kept in the scope's `region_magic_vars` list
 // rather than the `bindings` map, so a real binding of the same name retains the
 // map's sole slot and still resolves outside the region.
-fn (mut b FactBuilder) add_region_synthetic(scope_idx int, bind Binding) {
+fn (mut b FactBuilder) add_region_magic_var(scope_idx int, bind Binding) {
 	if scope_idx < 0 || scope_idx >= b.facts.scopes.len {
 		return
 	}
 	if bind.name == '_' || bind.name == '' || bind.region_start_line < 0 {
 		return
 	}
-	b.facts.scopes[scope_idx].region_synthetics << bind
+	b.facts.scopes[scope_idx].region_magic_vars << bind
 }
 
 @[direct_array_access]
@@ -1552,7 +1553,7 @@ fn (mut b FactBuilder) on_identifier(i int, tok LexToken, text string) {
 	// 5.5) array-literal `init:` field: synthesize the implicit loop binding the
 	// compiler injects into the initializer expression. `index` is bound to the
 	// current element index, so uses inside `[]T{init: ...}` resolve to a
-	// synthetic local (never occurrences, never declarations).
+	// magic variable (never occurrences, never declarations).
 	b.maybe_add_array_init_bindings(i, tok)
 
 	// 6) local declaration: `mut name :=` / `name :=` inside a scope (not file scope decls handled above)
@@ -2149,7 +2150,7 @@ fn (mut b FactBuilder) on_punct(i int, tok LexToken, text string) {
 			// A bare higher-order method call (`arr.filter(it...)`, `arr.sorted(a > b)`)
 			// gives its argument scope an implicit binding, mirroring the document
 			// heuristic implicit_call_bindings: `it` for `.map/.filter/.all/.any/.count`,
-			// `a`/`b` for `.sort/.sorted`, marked synthetic and region-scoped to the
+			// `a`/`b` for `.sort/.sorted`, marked magic and region-scoped to the
 			// call's parens (see add_implicit_call_bindings).
 			b.add_implicit_call_bindings(i)
 		}
@@ -2555,7 +2556,7 @@ const implied_method_bindings = {
 // `.method(...) { ... }` trailing block (`x.sort(a, b) { ... }`). That trailing
 // form is not valid V in the supported compiler (`.sort`/`.sorted` take a bare
 // comparison argument like `a > b`, not a paren pair plus block), and it has been
-// superseded by the region-scoped bare-call synthetics in
+// superseded by the region-scoped bare-call magic vars in
 // add_implicit_call_bindings. The function is kept deleted; header_is_or /
 // header_is_else below handle the only valid implicit block bindings (`err`).
 
@@ -2580,10 +2581,10 @@ fn (b &FactBuilder) header_is_else(brace_idx int) bool {
 
 // add_implicit_call_bindings synthesizes the implicit-binding names that a bare
 // higher-order method call opened by the `(` at token `open_idx` gives its
-// arguments, marking them synthetic. It mirrors handlers.v implicit_call_bindings:
+// arguments, marking them magic. It mirrors handlers.v implicit_call_bindings:
 // scan back from the `(` for `.method`, and if `method` is one of the implied
-// higher-order methods, bind its names as region-scoped synthetics confined to the
-// call's `(...)`. Scoping to the call's parens means the synthetic `it`/`a`/`b`
+// higher-order methods, bind its names as region-scoped magic vars confined to the
+// call's `(...)`. Scoping to the call's parens means the magic `it`/`a`/`b`
 // (a) always wins inside the call even when an outer real local of the same name
 // exists, and (b) does not leak past the call, so a later `println(it)` resolves
 // back to the outer real variable (or no binding).
@@ -2604,19 +2605,19 @@ fn (mut b FactBuilder) add_implicit_call_bindings(open_idx int) {
 		return
 	}
 	mt := b.tokens[method_idx]
-	// Compute the call region `( ... )` so the synthetics win only there.
+	// Compute the call region `( ... )` so the magic vars win only there.
 	close_idx := b.matching_close_paren_idx(open_idx)
 	open_tok := b.tokens[open_idx]
 	close_tok := if close_idx >= 0 { b.tokens[close_idx] } else { open_tok }
 	scope_idx := b.cur_scope()
 	for name in names {
-		b.add_region_synthetic(scope_idx, Binding{
+		b.add_region_magic_var(scope_idx, Binding{
 			name:              name
 			kind:              .local
 			mutable:           false
 			decl_line:         mt.line
 			decl_col:          mt.start
-			synthetic:         true
+			magic:             true
 			region_start_line: open_tok.line
 			region_start_col:  open_tok.start
 			region_end_line:   close_tok.line
@@ -2652,7 +2653,7 @@ fn (b &FactBuilder) matching_close_paren_idx(open_idx int) int {
 // array-literal `init:` field (`[]i32{len: n, init: index + 1}`) gives its
 // initializer expression. The compiler binds `index` to the current element
 // index while filling the array; so do we. It is a scope/classification-only
-// synthetic local, exactly like the closure `it`/`err` synthetics, and never
+// magic variable, exactly like the closure `it`/`err` magic vars, and never
 // surfaces as an occurrence or declaration. The identifier `init` is recognized
 // as the field key only when it is followed by a `:` whose next token is not `=`
 // (excluding `init :=` local declarations) after a `{` or `,` (a field-key
@@ -2678,20 +2679,20 @@ fn (mut b FactBuilder) maybe_add_array_init_bindings(i int, tok LexToken) {
 		|| b.token_text(b.tokens[prev]) !in ['{', ','] {
 		return
 	}
-	// The `index` synthetic is confined to the `init:` initializer expression,
+	// The `index` magic var is confined to the `init:` initializer expression,
 	// which runs from the token after the `:` up to the closing `}` or the next
 	// field separator (`,` / `;`) at brace-depth 0.
 	start_tok := b.tokens[after]
 	end_idx := b.init_expr_end_idx(after)
 	end_tok := b.tokens[end_idx]
 	scope_idx := b.cur_scope()
-	b.add_region_synthetic(scope_idx, Binding{
+	b.add_region_magic_var(scope_idx, Binding{
 		name:              'index'
 		kind:              .local
 		mutable:           false
 		decl_line:         tok.line
 		decl_col:          tok.start
-		synthetic:         true
+		magic:             true
 		region_start_line: start_tok.line
 		region_start_col:  start_tok.start
 		region_end_line:   end_tok.line
@@ -2768,8 +2769,8 @@ fn (b &FactBuilder) init_expr_end_idx(from_idx int) int {
 // available inside that block, mirroring the document heuristics (a
 // `closed_guard_block` in handlers.v):
 //   - `err` for `or { ... }` and for `else { ... }` that follows a closed guard.
-// The names are marked synthetic so the semantic-token layer can use a dedicated
-// modifier and so identifiers that really redeclare them win.
+// The names are marked magic so the semantic-token layer can use a dedicated
+// `magicVariable` token type and so identifiers that really redeclare them win.
 fn (mut b FactBuilder) add_implicit_closure_bindings(brace_idx int, scope_idx int) {
 	// `or { ... }`: the error result is bound as `err`.
 	if b.header_is_or(brace_idx) {
@@ -2779,7 +2780,7 @@ fn (mut b FactBuilder) add_implicit_closure_bindings(brace_idx int, scope_idx in
 			mutable:   false
 			decl_line: b.tokens[b.prev_non_comment_idx(brace_idx)].line
 			decl_col:  b.tokens[b.prev_non_comment_idx(brace_idx)].start
-			synthetic: true
+			magic:     true
 		})
 		return
 	}
@@ -2793,7 +2794,7 @@ fn (mut b FactBuilder) add_implicit_closure_bindings(brace_idx int, scope_idx in
 			mutable:   false
 			decl_line: prev.line
 			decl_col:  prev.start
-			synthetic: true
+			magic:     true
 		})
 		b.prev_scope_was_guard = false
 	}
@@ -3017,7 +3018,7 @@ fn (b &FactBuilder) for_header_contains_in(from_idx int, brace_idx int) bool {
 
 fn (mut b FactBuilder) add_if_guard_bindings(if_idx int, brace_idx int, scope_idx int) bool {
 	// Pattern: if mut name := expr {  / if name := expr {. Returns whether a
-	// `err`. The guard name is bound into the block scope, but with `synthetic`
+	// `err`. The guard name is bound into the block scope, but with `magic`
 	// unset: unlike the predefined closure names (`it`/`a`/`b`/`err`/`index`),
 	// the guard variable is user-typed, so it is a real (read-/mutable) local
 	// binding, not a synthesized one.

@@ -222,51 +222,51 @@ fn test_build_file_facts_struct_mut_section_scoping() {
 // makes available: `it` for a `.map/.filter/.all/.any/.count` chain, `a`/`b` for
 // `.sort/.sorted`, `err` for `or { }` and for `else { }` after a closed guard,
 // and the `x` of an `if x := ... {` guard. Each is a scope-only entry (never an
-// identifier/index member); the predefined closure names carry `synthetic`, while
-// the user-typed guard `x` does not.
+// identifier/index member); the predefined closure names are `magic`, while
+// the user-typed guard `x` is not.
 fn test_build_file_facts_synthesizes_implicit_bindings() {
 	content := 'fn main() {\n\tnums := [3, 1, 2]\n\tsorted := nums.sorted(a > b)\n\tcount := nums.filter(it > 0).len\n\tread := os.read_file("f") or { eprintln(err)\n\t\t""\n\t}\n\tif v := check() { println(v)\n\t} else { println(err) }\n}\n'
 	lines, tokens := facts_tokens(content)
 	facts := build_file_facts(lines, tokens)
-	// `nums.sorted(a > b)` binds `a`/`b` as synthetic comparator operands region-
+	// `nums.sorted(a > b)` binds `a`/`b` as magic comparator operands region-
 	// scoped to the call's parens; their uses inside the call resolve to `a`/`b`.
 	// Line 2 is `\tsorted := nums.sorted(a > b)` (a at col 23, b at col 26).
 	a := facts.binding_at('a', 2, 23) or {
 		assert false, 'sorted a binding missing'
 		return
 	}
-	assert a.kind == .local && a.synthetic, 'a is a synthetic local'
+	assert a.kind == .local && a.magic, 'a is a magic local'
 	assert !a.mutable
 	b_ := facts.binding_at('b', 2, 26) or {
 		assert false, 'sorted b binding missing'
 		return
 	}
-	assert b_.synthetic
+	assert b_.magic
 	// `or { ... }` binds `err` into its block.
 	err := facts.binding_at('err', 4, 41) or {
 		assert false, 'or block err missing'
 		return
 	}
-	assert err.kind == .local && err.synthetic, 'err is a synthetic local'
+	assert err.kind == .local && err.magic, 'err is a magic local'
 	// `if v := ... { ... } else { ... }`: the guard binds a user-typed local v
-	// (NOT synthetic), and the else binds the synthetic err.
+	// (NOT magic), and the else binds the magic err.
 	v := facts.binding_at('v', 7, 4) or {
 		assert false, 'guard v binding missing'
 		return
 	}
-	assert v.kind == .local && !v.synthetic, 'guard v is a real (non-synthetic) local'
+	assert v.kind == .local && !v.magic, 'guard v is a real (non-magic) local'
 	else_err := facts.binding_at('err', 8, 18) or {
 		assert false, 'guard else err missing'
 		return
 	}
-	assert else_err.synthetic, 'guard else err is a synthetic local'
+	assert else_err.magic, 'guard else err is a magic local'
 }
 
 // An array-literal `init:` field ([]T{len: n, init: ...}) gives its
 // initializer expression the implicit loop binding `index`, which the
-// source never declares. It must be a scope-only synthetic local, exactly
-// like the closure `it`/`err` synthetics. Uses of `index` inside the init
-// expression resolve to it and carry the `synthetic` token modifier. `it` is
+// source never declares. It must be a scope-only magic variable, exactly
+// like the closure `it`/`err` magic vars. Uses of `index` inside the init
+// expression resolve to it and carry the `magicVariable` token type. `it` is
 // intentionally not bound (that name is left to the closure heuristics alone),
 // and an `init :=` local declaration and `fn init()` must not synthesize.
 fn test_build_file_facts_synthesizes_array_init_index_bindings() {
@@ -274,21 +274,20 @@ fn test_build_file_facts_synthesizes_array_init_index_bindings() {
 	lines, tokens := facts_tokens(content)
 	facts := build_file_facts(lines, tokens)
 	// The use of `index` inside the init expression (line 3) resolves to the
-	// synthetic local bound at the `init` field.
+	// magic variable bound at the `init` field.
 	b := facts.binding_at('index', 3, 30) or {
 		assert false, 'array init binding index missing'
 		return
 	}
-	assert b.kind == .local && b.synthetic, 'index is a synthetic local'
+	assert b.kind == .local && b.magic, 'index is a magic local'
 	assert !b.mutable, 'index is read-only'
 	// `it` is not synthesized for an array `init:` field.
 	assert facts.binding_at('it', 3, 30) or { Binding{} }.name != 'it', 'init does not bind it'
-	// The classifier marks index as a synthetic variable.
+	// The classifier marks index as a magic variable.
 	st := tokenize_v_source(content)
 	init_index := st.filter(it.line == 3 && lines[3][it.start..it.start + it.length] == 'index')
 	assert init_index.len == 1, 'index token classified'
-	assert init_index[0].type_idx == sem_tok_variable, 'index is a variable'
-	assert init_index[0].mod_bits & sem_mod_synthetic != 0, 'index carries synthetic'
+	assert init_index[0].type_idx == sem_tok_magic_variable, 'index is a magic variable'
 }
 
 // `init` as a local declaration (`init :=`) or as the module init function name
@@ -298,7 +297,7 @@ fn test_build_file_facts_array_init_binding_rejects_false_positives() {
 	lines, tokens := facts_tokens(content)
 	facts := build_file_facts(lines, tokens)
 	for scope in facts.scopes {
-		assert 'index' !in scope.bindings, 'no synthetic index from init:= or fn init()'
+		assert 'index' !in scope.bindings, 'no magic index from init:= or fn init()'
 	}
 }
 
