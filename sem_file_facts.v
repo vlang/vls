@@ -38,6 +38,16 @@ struct Binding {
 	// they never surface in identifier occurrence or index content. The
 	// semantic-token layer distinguishes them with a dedicated modifier.
 	synthetic bool
+	// region_start_line/col, region_end_line/col bound the source region inside
+	// which a synthetic binding wins over a same-named real binding even when both
+	// live in the same scope (a bare higher-order call like `arr.filter(it > 0)`
+	// scopes its synthetic `it` to the call's parens, an array `init:` field
+	// scopes `index` to its initializer). `region_start_line == -1` (default)
+	// means the synthetic has no region restriction and behaves as before.
+	region_start_line int = -1
+	region_start_col  int
+	region_end_line   int
+	region_end_col    int
 }
 
 struct Scope {
@@ -53,6 +63,12 @@ mut:
 	end_line  int
 	end_col   int
 	bindings  map[string]Binding
+	// region_synthetics holds synthetic bindings that only win within their
+	// source region (see Binding.region_*). They are kept out of `bindings` so a
+	// same-named real binding can live in the map's sole slot, and binding_at
+	// consults this list first, preferring a region-matching synthetic over a
+	// same-scope real binding.
+	region_synthetics []Binding
 }
 
 // AnonScopeHeld is the captured data of a fn-typed parameter's anon scope
@@ -254,6 +270,24 @@ fn (facts &FileFacts) scope_for_line(line int) int {
 	return facts.scope_at(line, 0)
 }
 
+// region_contains reports whether the point (line,col) falls inside the region of
+// a region-scoped synthetic binding.
+fn (facts &FileFacts) region_contains(b Binding, line int, col int) bool {
+	if b.region_start_line < 0 {
+		return false
+	}
+	if line < b.region_start_line || line > b.region_end_line {
+		return false
+	}
+	if line == b.region_start_line && col < b.region_start_col {
+		return false
+	}
+	if line == b.region_end_line && col > b.region_end_col {
+		return false
+	}
+	return true
+}
+
 fn (facts &FileFacts) binding_at(name string, line int, col int) ?Binding {
 	if facts.scopes.len == 0 {
 		return none
@@ -261,6 +295,13 @@ fn (facts &FileFacts) binding_at(name string, line int, col int) ?Binding {
 	mut cur := facts.scope_at(line, col)
 	for cur >= 0 && cur < facts.scopes.len {
 		scope := facts.scopes[cur]
+		// Region-scoped synthetics take precedence: a same-scope or outer real
+		// binding of the same name must not mask the synthetic inside its region.
+		for sb in scope.region_synthetics {
+			if sb.name == name && facts.region_contains(sb, line, col) {
+				return sb
+			}
+		}
 		if b := scope.bindings[name] {
 			if b.decl_line < line || (b.decl_line == line && b.decl_col <= col) {
 				return b
@@ -302,6 +343,17 @@ fn (facts &FileFacts) visible_bindings_at(line int, byte_col int) []LocalBinding
 	mut seen := map[string]bool{}
 	for cur >= 0 && cur < facts.scopes.len {
 		scope := facts.scopes[cur]
+		for sb in scope.region_synthetics {
+			if sb.name !in seen && facts.region_contains(sb, line, byte_col) {
+				seen[sb.name] = true
+				result << LocalBinding{
+					name:   sb.name
+					line:   sb.decl_line
+					column: sb.decl_col
+					typ:    sb.typ
+				}
+			}
+		}
 		for name, b in scope.bindings {
 			if b.decl_line < line || (b.decl_line == line && b.decl_col <= byte_col) {
 				if name !in seen {
@@ -527,6 +579,21 @@ fn (mut b FactBuilder) add_binding(scope_idx int, bind Binding) {
 	if bind.name !in b.facts.scopes[scope_idx].bindings {
 		b.facts.scopes[scope_idx].bindings[bind.name] = bind
 	}
+}
+
+// add_region_synthetic registers a synthetic binding that wins only inside its
+// source region (binding_at/visible_bindings_at prefer it there over a
+// same-scope real binding). It is kept in the scope's `region_synthetics` list
+// rather than the `bindings` map, so a real binding of the same name retains the
+// map's sole slot and still resolves outside the region.
+fn (mut b FactBuilder) add_region_synthetic(scope_idx int, bind Binding) {
+	if scope_idx < 0 || scope_idx >= b.facts.scopes.len {
+		return
+	}
+	if bind.name == '_' || bind.name == '' || bind.region_start_line < 0 {
+		return
+	}
+	b.facts.scopes[scope_idx].region_synthetics << bind
 }
 
 @[direct_array_access]
@@ -2082,8 +2149,8 @@ fn (mut b FactBuilder) on_punct(i int, tok LexToken, text string) {
 			// A bare higher-order method call (`arr.filter(it...)`, `arr.sorted(a > b)`)
 			// gives its argument scope an implicit binding, mirroring the document
 			// heuristic implicit_call_bindings: `it` for `.map/.filter/.all/.any/.count`,
-			// `a`/`b` for `.sort/.sorted`, marked synthetic. (The trailing-closure
-			// *block* form is bound separately at its `{`.)
+			// `a`/`b` for `.sort/.sorted`, marked synthetic and region-scoped to the
+			// call's parens (see add_implicit_call_bindings).
 			b.add_implicit_call_bindings(i)
 		}
 		')' {
@@ -2212,11 +2279,9 @@ fn (mut b FactBuilder) on_punct(i int, tok LexToken, text string) {
 					// For a control block the scope starts at the header keyword
 					// (not the `{`), so header-declared `for x in` / `if x :=`
 					// names resolve at their declaration column. A bare block
-					// (no header keyword, or an `or`/`else`/method trailing
-					// closure) starts at the `{` as before. The bare-block branch
-					// also synthesizes the block's implicit names (`err` for
-					// `or { }`/guard `else { }`, `it`/`a`/`b` for a chain-method
-					// trailing closure).
+					// (no header keyword, or an `or`/`else`) starts at the `{` as before. The
+					// bare-block branch also synthesizes the block's implicit `err`
+					// for `or { }`/guard `else { }`.
 					header_idx := b.control_header_index(i)
 					if header_idx >= 0 && header_idx < b.tokens.len {
 						h := b.tokens[header_idx]
@@ -2486,73 +2551,13 @@ const implied_method_bindings = {
 	'sorted': ['a', 'b']
 }
 
-// find_trailing_closure_method scans back from a block-open brace at token
-// `brace_idx` to find the `.method(...) ` that a trailing closure body belongs
-// to (`x.sort(a, b) { ... }`). It returns the method name and its token index,
-// or (-1, '') when the `{` is not a trailing closure (no matching `)`/`(` call
-// directly before it, or the callee is not a known higher-order method).
-fn (b &FactBuilder) find_trailing_closure_method(brace_idx int) (int, string) {
-	prev := b.prev_non_comment(brace_idx) or { return -1, '' }
-	if prev.kind != .punct || b.token_text(prev) != ')' {
-		return -1, ''
-	}
-	// match the `)` to its opening `(`.
-	mut paren := 0
-	mut open := -1
-	for j := brace_idx - 1; j >= 0; j-- {
-		t := b.tokens[j]
-		if t.kind != .punct {
-			continue
-		}
-		txt := b.token_text(t)
-		if txt == ')' {
-			paren++
-		} else if txt == '(' {
-			if paren == 0 {
-				// a standalone '(' before any closing paren: not a trailing
-				// closure (e.g. `fn (a, b) {`-style), so stop.
-				return -1, ''
-			}
-			paren--
-			if paren == 0 {
-				open = j
-				break
-			}
-		} else if txt == ',' || txt == ';' || txt == '=' {
-			// a statement boundary before the call opens: the `{` is a control
-			// block or struct literal, not a method trailing closure.
-			if paren == 0 {
-				return -1, ''
-			}
-		}
-	}
-	if open < 0 {
-		return -1, ''
-	}
-	// The callee is the single identifier immediately before the `(`, and must
-	// be a method: a `.` precedes it (`arr.sort(...)`). Reading only that one
-	// identifier (not walking further back) keeps `arr.sort` from being seen as
-	// one name whose head is `arr`.
-	mut method_idx := open - 1
-	for method_idx >= 0 && b.tokens[method_idx].kind == .comment {
-		method_idx--
-	}
-	if method_idx < 0 || b.tokens[method_idx].kind != .identifier {
-		return -1, ''
-	}
-	method := b.token_text(b.tokens[method_idx])
-	if method !in implied_method_bindings {
-		return -1, ''
-	}
-	mut dot_idx := method_idx - 1
-	for dot_idx >= 0 && b.tokens[dot_idx].kind == .comment {
-		dot_idx--
-	}
-	if dot_idx < 0 || b.tokens[dot_idx].kind != .punct || b.token_text(b.tokens[dot_idx]) != '.' {
-		return -1, ''
-	}
-	return method_idx, method
-}
+// (Removed) find_trailing_closure_method used to synthesize `a`/`b`/`it` for a
+// `.method(...) { ... }` trailing block (`x.sort(a, b) { ... }`). That trailing
+// form is not valid V in the supported compiler (`.sort`/`.sorted` take a bare
+// comparison argument like `a > b`, not a paren pair plus block), and it has been
+// superseded by the region-scoped bare-call synthetics in
+// add_implicit_call_bindings. The function is kept deleted; header_is_or /
+// header_is_else below handle the only valid implicit block bindings (`err`).
 
 // header_is_or reports whether the control header ending at the block-open brace
 // `brace_idx` is a bare `or` (`... or { }`), for which `err` is implicit.
@@ -2575,10 +2580,13 @@ fn (b &FactBuilder) header_is_else(brace_idx int) bool {
 
 // add_implicit_call_bindings synthesizes the implicit-binding names that a bare
 // higher-order method call opened by the `(` at token `open_idx` gives its
-// arguments, marking them synthetic. It mirrors handlers.v implicit_call_bindings
-// (which the block-form add_implicit_closure_bindings parallels for trailing
-// closures): scan back from the `(` for `.method`, and if `method` is one of the
-// implied higher-order methods, bind its names in the current enclosing scope.
+// arguments, marking them synthetic. It mirrors handlers.v implicit_call_bindings:
+// scan back from the `(` for `.method`, and if `method` is one of the implied
+// higher-order methods, bind its names as region-scoped synthetics confined to the
+// call's `(...)`. Scoping to the call's parens means the synthetic `it`/`a`/`b`
+// (a) always wins inside the call even when an outer real local of the same name
+// exists, and (b) does not leak past the call, so a later `println(it)` resolves
+// back to the outer real variable (or no binding).
 fn (mut b FactBuilder) add_implicit_call_bindings(open_idx int) {
 	// The identifier immediately before the `(` is the callee; it must be a
 	// method (preceded by a `.`), not a bare function or a declaration.
@@ -2596,17 +2604,48 @@ fn (mut b FactBuilder) add_implicit_call_bindings(open_idx int) {
 		return
 	}
 	mt := b.tokens[method_idx]
+	// Compute the call region `( ... )` so the synthetics win only there.
+	close_idx := b.matching_close_paren_idx(open_idx)
+	open_tok := b.tokens[open_idx]
+	close_tok := if close_idx >= 0 { b.tokens[close_idx] } else { open_tok }
 	scope_idx := b.cur_scope()
 	for name in names {
-		b.add_binding(scope_idx, Binding{
-			name:      name
-			kind:      .local
-			mutable:   false
-			decl_line: mt.line
-			decl_col:  mt.start
-			synthetic: true
+		b.add_region_synthetic(scope_idx, Binding{
+			name:              name
+			kind:              .local
+			mutable:           false
+			decl_line:         mt.line
+			decl_col:          mt.start
+			synthetic:         true
+			region_start_line: open_tok.line
+			region_start_col:  open_tok.start
+			region_end_line:   close_tok.line
+			region_end_col:    close_tok.start + close_tok.len
 		})
 	}
+}
+
+// matching_close_paren_idx returns the token index of the `)` that closes the
+// `(` at `open_idx`, scanning the full (pre-lexed) token list forward with naive
+// paren-depth counting, or -1 if no match is found.
+fn (b &FactBuilder) matching_close_paren_idx(open_idx int) int {
+	mut depth := 0
+	for j := open_idx; j < b.tokens.len; j++ {
+		t := b.tokens[j]
+		if t.kind != .punct {
+			continue
+		}
+		txt := b.token_text(t)
+		if txt == '(' {
+			depth++
+		} else if txt == ')' {
+			depth--
+			if depth == 0 {
+				return j
+			}
+		}
+	}
+	return -1
 }
 
 // maybe_add_array_init_bindings synthesizes the implicit loop binding that an
@@ -2639,45 +2678,99 @@ fn (mut b FactBuilder) maybe_add_array_init_bindings(i int, tok LexToken) {
 		|| b.token_text(b.tokens[prev]) !in ['{', ','] {
 		return
 	}
+	// The `index` synthetic is confined to the `init:` initializer expression,
+	// which runs from the token after the `:` up to the closing `}` or the next
+	// field separator (`,` / `;`) at brace-depth 0.
+	start_tok := b.tokens[after]
+	end_idx := b.init_expr_end_idx(after)
+	end_tok := b.tokens[end_idx]
 	scope_idx := b.cur_scope()
-	b.add_binding(scope_idx, Binding{
-		name:      'index'
-		kind:      .local
-		mutable:   false
-		decl_line: tok.line
-		decl_col:  tok.start
-		synthetic: true
+	b.add_region_synthetic(scope_idx, Binding{
+		name:              'index'
+		kind:              .local
+		mutable:           false
+		decl_line:         tok.line
+		decl_col:          tok.start
+		synthetic:         true
+		region_start_line: start_tok.line
+		region_start_col:  start_tok.start
+		region_end_line:   end_tok.line
+		region_end_col:    end_tok.start + end_tok.len
 	})
+}
+
+// init_expr_end_idx returns the token index just before the end of an array
+// `init:` initializer expression beginning at `from_idx`: the last token before
+// the initializer is closed by the literal's `}` or a field separator (`,`/`;`)
+// at brace-depth 0. Nested `(...)`, `[...]` and `{...}` are skipped.
+fn (b &FactBuilder) init_expr_end_idx(from_idx int) int {
+	mut round := 0
+	mut square := 0
+	mut curly := 0
+	mut end := from_idx
+	for j := from_idx; j < b.tokens.len; j++ {
+		t := b.tokens[j]
+		if t.kind != .punct {
+			end = j
+			continue
+		}
+		txt := b.token_text(t)
+		match txt {
+			'(' {
+				round++
+				end = j
+			}
+			')' {
+				if round > 0 {
+					round--
+				}
+				end = j
+			}
+			'[' {
+				square++
+				end = j
+			}
+			']' {
+				if square > 0 {
+					square--
+				}
+				end = j
+			}
+			'{' {
+				curly++
+				end = j
+			}
+			'}' {
+				if curly > 0 {
+					curly--
+					end = j
+				} else {
+					// the array literal's own closing brace ends the init expr
+					return end
+				}
+			}
+			',', ';' {
+				if round == 0 && square == 0 && curly == 0 {
+					return end
+				}
+				end = j
+			}
+			else {
+				end = j
+			}
+		}
+	}
+	return end
 }
 
 // add_implicit_closure_bindings synthesizes bindings into the block scope opened
 // at `brace_idx` that the source never declares but which the language makes
-// available inside that block, mirroring the document heuristics
-// (`implicit_call_bindings` / closed_guard_block in handlers.v):
-//   - `it` for a `.map/.filter/.all/.any/.count` trailing closure,
-//   - `a`/`b` for a `.sort/.sorted` trailing closure,
+// available inside that block, mirroring the document heuristics (a
+// `closed_guard_block` in handlers.v):
 //   - `err` for `or { ... }` and for `else { ... }` that follows a closed guard.
 // The names are marked synthetic so the semantic-token layer can use a dedicated
 // modifier and so identifiers that really redeclare them win.
 fn (mut b FactBuilder) add_implicit_closure_bindings(brace_idx int, scope_idx int) {
-	// higher-order method call: bind the closure's implicit name(s).
-	method_idx, method := b.find_trailing_closure_method(brace_idx)
-	if method_idx >= 0 && method != '' {
-		names := implied_method_bindings[method]
-		if names.len > 0 {
-			mt := b.tokens[method_idx]
-			for name in names {
-				b.add_binding(scope_idx, Binding{
-					name:      name
-					kind:      .local
-					mutable:   false
-					decl_line: mt.line
-					decl_col:  mt.start
-					synthetic: true
-				})
-			}
-		}
-	}
 	// `or { ... }`: the error result is bound as `err`.
 	if b.header_is_or(brace_idx) {
 		b.add_binding(scope_idx, Binding{

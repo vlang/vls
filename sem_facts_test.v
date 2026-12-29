@@ -225,19 +225,20 @@ fn test_build_file_facts_struct_mut_section_scoping() {
 // identifier/index member); the predefined closure names carry `synthetic`, while
 // the user-typed guard `x` does not.
 fn test_build_file_facts_synthesizes_implicit_bindings() {
-	content := 'fn main() {\n\tnums := [3, 1, 2]\n\tnums.sort(a, b) { return a < b }\n\tcount := nums.filter(it > 0).len\n\tread := os.read_file("f") or { eprintln(err)\n\t\t""\n\t}\n\tif v := check() { println(v)\n\t} else { println(err) }\n}\n'
+	content := 'fn main() {\n\tnums := [3, 1, 2]\n\tsorted := nums.sorted(a > b)\n\tcount := nums.filter(it > 0).len\n\tread := os.read_file("f") or { eprintln(err)\n\t\t""\n\t}\n\tif v := check() { println(v)\n\t} else { println(err) }\n}\n'
 	lines, tokens := facts_tokens(content)
 	facts := build_file_facts(lines, tokens)
-	// `.sort(a, b) { ... }` binds a/b into the closure block; their uses inside the
-	// body (`return a < b`) resolve to the synthetic local.
-	a := facts.binding_at('a', 2, 26) or {
-		assert false, 'sort closure binding a missing'
+	// `nums.sorted(a > b)` binds `a`/`b` as synthetic comparator operands region-
+	// scoped to the call's parens; their uses inside the call resolve to `a`/`b`.
+	// Line 2 is `\tsorted := nums.sorted(a > b)` (a at col 23, b at col 26).
+	a := facts.binding_at('a', 2, 23) or {
+		assert false, 'sorted a binding missing'
 		return
 	}
 	assert a.kind == .local && a.synthetic, 'a is a synthetic local'
 	assert !a.mutable
-	b_ := facts.binding_at('b', 2, 30) or {
-		assert false, 'sort closure binding b missing'
+	b_ := facts.binding_at('b', 2, 26) or {
+		assert false, 'sorted b binding missing'
 		return
 	}
 	assert b_.synthetic

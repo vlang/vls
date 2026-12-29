@@ -1266,14 +1266,14 @@ fn test_synthetic_bindings_carry_synthetic_modifier() {
 	assert semantic_token_modifiers() == ['declaration', 'constant', 'mutable', 'defaultLibrary',
 		'synthetic']
 	assert sem_mod_synthetic == 1 << 4
-	content := 'fn main() {\n\tnums := [3, 1, 2]\n\tnums.sort(a, b) { return a < b }\n\tread := os.read_file("f") or { eprintln(err) }\n\tif v := check() { println(v) }\n}\n'
+	content := 'fn main() {\n\tnums := [3, 1, 2]\n\tsorted := nums.sorted(a > b)\n\tread := os.read_file("f") or { eprintln(err) }\n\tif v := check() { println(v) }\n}\n'
 	lines := content.split_into_lines()
 	tokens := tokenize_v_source(content)
-	// `a`/`b` of the sort closure body are synthetic read-only locals. Their uses
-	// inside the block (`return a < b`, columns >= the block `{`) carry `synthetic`;
-	// the `(a, b)` parameter names before the `{` are outside the block scope.
+	// `a`/`b` of the bare `.sorted(a > b)` comparator are synthetic read-only
+	// locals. Their uses inside the call parens (line 2) carry `synthetic`, not
+	// `mutable`.
 	for t in tokens {
-		if t.line == 2 && t.start >= 17 && (lines[2][t.start..t.start + t.length] == 'a'
+		if t.line == 2 && t.start >= 13 && (lines[2][t.start..t.start + t.length] == 'a'
 			|| lines[2][t.start..t.start + t.length] == 'b') {
 			assert t.type_idx == sem_tok_variable, 'a/b are variables, got ${t.type_idx}'
 			assert t.mod_bits & sem_mod_synthetic != 0 && t.mod_bits & sem_mod_mutable == 0, 'a/b carry synthetic (not mutable), got ${t.mod_bits}'
@@ -1303,7 +1303,7 @@ fn test_synthetic_bindings_carry_synthetic_modifier() {
 // higher-order call parameter named `a`/`b`/`it`: inside those calls the name is
 // a synthetic variable, while the import declaration itself stays a namespace.
 fn test_repro_alias_shadowing() {
-	content := 'import a { No, boo }\n\nfn main() {\n\tarr := [3, 1, 2]\n\tarr.sort(a, b) { return a > b }\n\tarr.filter(it.str() == "x")\n}\n'
+	content := 'import a { No, boo }\n\nfn main() {\n\tarr := [3, 1, 2]\n\tarr.sort(a > b)\n\tarr.filter(it.str() == "x")\n}\n'
 	lines := content.split_into_lines()
 	tokens := tokenize_v_source(content)
 	// The `import a` declaration name is a module namespace.
@@ -1313,8 +1313,8 @@ fn test_repro_alias_shadowing() {
 		}
 	}
 	// Every `a`/`b`/`it` use inside the sort/filter calls is variable + synthetic.
-	use_lines := [4, 4, 4, 4, 5]
-	use_words := ['a', 'b', 'a', 'b', 'it']
+	use_lines := [4, 4, 5]
+	use_words := ['a', 'b', 'it']
 	for i, l in use_lines {
 		for t in tokens {
 			if t.line == l && lines[l][t.start..t.start + t.length] == use_words[i]
@@ -1344,6 +1344,83 @@ fn test_repro_bare_call_forms() {
 		}
 		assert found, 'expected a synthetic use of ${name} in the bare higher-order calls'
 	}
+}
+
+// An outer *real* local named `it` must not mask the synthetic `it` of a bare
+// `.filter(...)` call: inside the call parens the name is synthetic, while after
+// the call it resolves back to the outer real variable (non-synthetic, because the
+// synthetic is region-scoped to the call and does not leak past it).
+fn test_outer_real_it_does_not_mask_filter_synthetic_it() {
+	content := 'fn main() {\n\tit := 5\n\tn := nums.filter(it > 0).len\n\t_ := n\n\t_ := it\n}\n'
+	lines := content.split_into_lines()
+	tokens := tokenize_v_source(content)
+	// `it` inside `filter(it > 0)` is synthetic.
+	for t in tokens {
+		if t.line == 2 && t.start == 17 {
+			assert t.type_idx == sem_tok_variable, 'inner it is a variable, got type ${t.type_idx}'
+			assert t.mod_bits & sem_mod_synthetic != 0, 'inner it carries synthetic, got mods=${t.mod_bits}'
+		}
+	}
+	// Post-call `it` (line 4) resolves to the real outer `it`: not synthetic.
+	mut outer_found := false
+	for t in tokens {
+		if t.line == 4 && t.start == 6 {
+			outer_found = true
+			assert t.type_idx == sem_tok_variable, 'outer it is a variable, got type ${t.type_idx}'
+			assert t.mod_bits & sem_mod_synthetic == 0, 'outer it must NOT be synthetic, got mods=${t.mod_bits}'
+		}
+	}
+	assert outer_found, 'post-call it resolved'
+}
+
+// An outer *real* local `a` must not mask the synthetic `a`/`b` of a bare
+// `.sort(a > b)` comparator: inside the call the names are synthetic, after the
+// call `a` resolves back to the real outer variable.
+fn test_outer_real_a_does_not_mask_sort_synthetic_ab() {
+	content := 'fn main() {\n\ta := 5\n\tarr := [3, 1, 2]\n\tarr.sort(a > b)\n\t_ := a\n}\n'
+	lines := content.split_into_lines()
+	tokens := tokenize_v_source(content)
+	for t in tokens {
+		if t.line == 3 && (t.start == 10 || t.start == 14) {
+			assert t.type_idx == sem_tok_variable, 'sort a/b are variables, got type ${t.type_idx}'
+			assert t.mod_bits & sem_mod_synthetic != 0, 'sort a/b carry synthetic, got mods=${t.mod_bits}'
+		}
+	}
+	// Post-call `a` (line 4) is the real outer variable: not synthetic.
+	mut outer_found := false
+	for t in tokens {
+		if t.line == 4 && t.start == 6 {
+			outer_found = true
+			assert t.type_idx == sem_tok_variable, 'outer a is a variable, got type ${t.type_idx}'
+			assert t.mod_bits & sem_mod_synthetic == 0, 'outer a must NOT be synthetic, got mods=${t.mod_bits}'
+		}
+	}
+	assert outer_found, 'post-call a resolved'
+}
+
+// An outer *real* local `index` must not mask the synthetic `index` of an array
+// `init:` initializer, and the synthetic must not leak past the initializer.
+fn test_outer_real_index_does_not_mask_array_init_synthetic_index() {
+	content := 'fn main() {\n\tindex := 9\n\tarr := []i32{len: 5, init: index * 2}\n\t_ := index\n}\n'
+	lines := content.split_into_lines()
+	tokens := tokenize_v_source(content)
+	// `index` inside the `init:` expression (line 2) is synthetic.
+	for t in tokens {
+		if t.line == 2 && t.start == 29 {
+			assert t.type_idx == sem_tok_variable, 'init index is a variable, got type ${t.type_idx}'
+			assert t.mod_bits & sem_mod_synthetic != 0, 'init index carries synthetic, got mods=${t.mod_bits}'
+		}
+	}
+	// Post-init `index` (line 3) resolves to the real outer `index`: not synthetic.
+	mut outer_found := false
+	for t in tokens {
+		if t.line == 3 && t.start == 6 {
+			outer_found = true
+			assert t.type_idx == sem_tok_variable, 'outer index is a variable, got type ${t.type_idx}'
+			assert t.mod_bits & sem_mod_synthetic == 0, 'outer index must NOT be synthetic, got mods=${t.mod_bits}'
+		}
+	}
+	assert outer_found, 'post-init index resolved'
 }
 
 // An inline anonymous struct used as a parameter's type

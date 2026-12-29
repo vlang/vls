@@ -201,10 +201,11 @@ fn classify_v_tokens(lines []string, lexed []LexToken, mut state ClassifyState) 
 					// A name that is also an import alias / module read as `namespace`
 					// in classify_v_identifier_at, because `import a { ... }` registers
 					// `a` as a bare verbatim module name. A binding in scope (a
-					// trailing-closure param `a`/`b`/`it`, a guard `v`, or any shadowing
-					// local or parameter) out-scopes the file-level alias, so such a use
-					// is a variable, not a namespace. Dropping it back to `variable`
-					// re-enters the receiver/parameter/synthetic/mutable handling below.
+					// synthetic bare-call param `a`/`b`/`it`, a guard `v`, or any
+					// shadowing local or parameter) out-scopes the file-level alias,
+					// so such a use is a variable, not a namespace. Dropping it back
+					// to `variable` re-enters the receiver/parameter/synthetic/mutable
+					// handling below.
 					if tok_type == sem_tok_namespace {
 						tok_type = sem_tok_variable
 					}
@@ -272,9 +273,10 @@ fn classify_v_tokens(lines []string, lexed []LexToken, mut state ClassifyState) 
 						mod_bits |= sem_mod_default_library
 					}
 					// A binding FactBuilder synthesized — an implicit `it`/`a`/`b`
-					// for a higher-order method trailing closure, the `index` of an
-					// array `init:` field, or `err` in an `or`/guard `else` — is a
-					// read-only, source-never-declared (and always predefined-named)
+					// for a bare higher-order method call (`filter(it...)`,
+					// `sort(a > b)`), the `index` of an array `init:` field, or
+					// `err` in an `or`/guard `else` — is a read-only,
+					// source-never-declared (and always predefined-named)
 					// variable. Mark it `synthetic` so clients can tell it from a
 					// source-written variable. An `if x := ...` guard's `x` is
 					// user-typed, so it is NOT synthetic.
