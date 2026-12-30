@@ -10250,6 +10250,59 @@ fn test_document_highlight_excludes_struct_field_labels() {
 	assert !starts.any(it.starts_with('${label_line}:')), 'field label is not highlighted as a local: ${starts}'
 }
 
+// test_document_highlight_falls_back_when_occurrences_empty proves the Step-1
+// change: when the index has no cached occurrences for a buffer (`occurrences_for`
+// returns an empty map — an unevicted path where the map is empty), the handler
+// falls back to a one-time re-lex instead of returning no highlights, so an
+// un-indexed buffer keeps correct highlighting.
+fn test_document_highlight_falls_back_when_occurrences_empty() {
+	mut app := create_test_app()
+	defer {
+		cleanup_test_app(app)
+	}
+	content := 'module main\n\nfn main() {\n\tcount := 1\n\tprintln(count)\n}\n'
+	test_dir := os.join_path(app.temp_dir, 'hl_fallback')
+	must_mkdir_all(test_dir)
+	test_file := os.join_path(test_dir, 'main.v')
+	must_write_file(test_file, content)
+	uri := path_to_uri(test_file)
+	app.open_files[uri] = content
+	// Force `occurrences_for(uri)` to report an empty map (the Step-1 cache miss
+	// for an unevicted/untracked buffer) while the buffer content is still
+	// available: a matching-fingerprint entry whose occ map is empty.
+	app.ref_occurrences[uri] = OccEntry{
+		fingerprint: content.hash()
+		occ:         map[string][]TokenOccurrence{}
+	}
+	assert app.occurrences_for(uri).len == 0, 'precondition: occurrences_for serves the empty map'
+	lines := content.split_into_lines()
+	use_line := lines.index('\tprintln(count)')
+	assert use_line >= 0
+	use_col := lines[use_line].index('count') or { -1 }
+	assert use_col >= 0
+	response := app.handle_document_highlight(Request{
+		id:     911
+		method: 'textDocument/documentHighlight'
+		params: json2.encode(DocumentHighlightParams{
+			text_document: TextDocumentIdentifier{
+				uri: uri
+			}
+			position:      Position{
+				line: use_line
+				char: use_col
+			}
+		},
+			escape_unicode: true
+		)
+	})
+	assert response.result is []DocumentHighlight
+	mut starts := []string{}
+	for highlight in (response.result as []DocumentHighlight) {
+		starts << '${highlight.range.start.line}:${highlight.range.start.char}'
+	}
+	assert starts.len >= 2, 'the fallback must still find the declaration and the use: ${starts}'
+}
+
 fn test_config_fingerprint_ttl_recomputes_without_watcher() {
 	// Without watcher notifications the memo would otherwise keep an old
 	// server in use indefinitely after a `v.mod` edit. Entries older than the

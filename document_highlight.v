@@ -154,9 +154,11 @@ fn classify_highlight_kind(line string, start_byte int, end_byte int) int {
 
 // collect_document_highlight_candidates reuses the reference tokenizer so
 // comments, literal text, and executable string interpolations are treated
-// consistently by highlighting and rename.
-fn collect_document_highlight_candidates(content string, lines []string, symbol string, enc PositionEncoding) []DocumentHighlightCandidate {
-	occurrences := extract_identifier_occurrences(content, enc)
+// consistently by highlighting and rename. The caller passes the cached
+// occurrence map (`app.occurrences_for`) so an unchanged buffer is not re-lexed
+// per request; the fallback re-lexes only when the file is beyond the index
+// gate or not indexed at all.
+fn collect_document_highlight_candidates(occurrences map[string][]TokenOccurrence, lines []string, symbol string, enc PositionEncoding) []DocumentHighlightCandidate {
 	positions := occurrences[symbol] or { return []DocumentHighlightCandidate{} }
 	mut candidates := []DocumentHighlightCandidate{cap: positions.len}
 	for position in positions {
@@ -216,7 +218,15 @@ fn (mut app App) handle_document_highlight(request Request) Response {
 			result: []DocumentHighlight{}
 		}
 	}
-	candidates := collect_document_highlight_candidates(content, lines, symbol, app.position_encoding)
+	// Occurrences come from the fingerprint-cached index (`occurrences_for`) so
+	// an unchanged buffer is not re-lexed per highlight request. Files beyond
+	// the index gate, or not indexed at all, fall back to a one-time re-lex so
+	// the refactor's correctness gain is kept on exactly those paths.
+	mut occurrences := app.occurrences_for(uri)
+	if occurrences.len == 0 {
+		occurrences = extract_identifier_occurrences(content, app.position_encoding)
+	}
+	candidates := collect_document_highlight_candidates(occurrences, lines, symbol, app.position_encoding)
 	if candidates.len > document_highlight_semantic_max_candidates {
 		return Response{
 			id:     request.id
@@ -242,7 +252,7 @@ fn (mut app App) handle_document_highlight(request Request) Response {
 	// Such a label is not a local reference even when its visible locals match,
 	// so leave every candidate to compiler verification.
 	cursor_is_field_label := occurrence_is_field_label(line_text, cursor_end_byte)
-	if_occurrences := app.occurrences_for(uri)['if'] or { []TokenOccurrence{} }
+	if_occurrences := occurrences['if'] or { []TokenOccurrence{} }
 	cursor_is_compile_time_condition := source_occurrence_is_compile_time_condition(lines,
 		params.position.line, cursor_start_byte, if_occurrences, app.position_encoding)
 	cursor_has_unresolved_type_suffix := source_occurrence_has_unresolved_type_suffix(lines,
