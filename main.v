@@ -738,12 +738,12 @@ fn main() {
 		line_info_cancels:     map[string]&CancelFlag{}
 		index_refresh:         new_index_refresh_scheduler()
 		v3_line_info_enabled:  true
-		sem_model_scheduler:   new_sem_model_scheduler()
-		sem_resolve_scheduler: new_sem_model_scheduler()
 		expression_type_memo:  map[string]ExpressionTypeMemo{}
 		sem_resolved_cache:    map[string]SemResolved{}
 		sem_resolve_requests:  map[string]SemResolveRequest{}
 	}
+	app.sem_model_scheduler = sem_model_schedulers_enabled()
+	app.sem_resolve_scheduler = sem_model_schedulers_enabled()
 	// Begin indexing vlib documentation while the client sends initialize:
 	// the first hover then answers from the prepared map, not a full walk.
 	app.start_vlib_doc_warm()
