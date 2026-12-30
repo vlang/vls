@@ -366,7 +366,11 @@ fn test_sem_model_cancel_mid_debounce_does_not_hang() {
 	// A job in flight that is still inside the debounce window when we cancel.
 	app.schedule_sem_model(uri, 'fn main() {}')
 	app.cancel_all_scheduled_models()
-	assert app.sem_model_scheduler or { &SemModelScheduler{} }.stopped, 'scheduler is marked stopped'
+	if mut s := app.sem_model_scheduler {
+		assert s.stopped, 'scheduler is marked stopped'
+	} else {
+		assert false, 'sem_cache_app must install a sem model scheduler'
+	}
 }
 
 // sem_resolve_cache_app builds the minimal App the resolve-ticket path needs:
@@ -489,4 +493,29 @@ fn test_sem_resolve_done_stale_fingerprint_rejected() {
 	assert changed != content
 	tokens := app.resolve_take_done(uri, changed) or { []SemToken{} }
 	assert tokens.len == 0, 'a resolve for different text must be rejected on fingerprint'
+}
+
+// test_inflight_gate_holds_while_request_active_and_releases proves the Step-2
+// idle gate: `wait_idle` blocks while the live-request count is non-zero (so a
+// background worker starts a build only once the request loop is dark) and
+// returns promptly once requests drain, while still being bounded by its cap so
+// a stream of back-to-back requests cannot starve it.
+fn test_inflight_gate_holds_while_request_active_and_releases() {
+	mut gate := new_requests_in_flight()
+	assert gate.now() == 0
+	gate.enter()
+	assert gate.now() == 1
+	// An active request holds the gate up to its cap; it must not return early.
+	sw := time.new_stopwatch()
+	gate.wait_idle(2, 60)
+	assert sw.elapsed().milliseconds() >= 50, 'wait_idle holds while a request is in flight'
+	// Leave is balanced and clamps at zero.
+	gate.leave()
+	assert gate.now() == 0
+	gate.leave() // clamped, never negative
+	assert gate.now() == 0
+	// With no request in flight the gate returns at once.
+	sw2 := time.new_stopwatch()
+	gate.wait_idle(2, 500)
+	assert sw2.elapsed().milliseconds() < 40, 'wait_idle returns at once when idle'
 }

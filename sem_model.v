@@ -88,6 +88,7 @@ mut:
 	worker_done     chan bool
 	paused          bool // tests keep jobs pending to inspect the queue
 	stopped         bool
+	inflight        &RequestsInFlight // live-request gate shared with the App (Step 2)
 }
 
 fn new_sem_model_scheduler() &SemModelScheduler {
@@ -97,6 +98,7 @@ fn new_sem_model_scheduler() &SemModelScheduler {
 		warmed:          map[string]SemModelWarm{}
 		resolve_pending: map[string]SemResolveRequest{}
 		resolve_done:    map[string]SemResolved{}
+		inflight:        unsafe { nil } // wired by main to the App's shared gate
 	}
 }
 
@@ -114,6 +116,101 @@ fn sem_model_schedulers_enabled() ?&SemModelScheduler {
 		return none
 	}
 	return new_sem_model_scheduler()
+}
+
+// RequestsInFlight is a tiny mutex-guarded count of how many LSP requests the
+// main dispatch loop is currently executing. The background sem-model and
+// resolve workers consult it so a build they are about to start yields to an
+// active request instead of stealing its CPU and inflating that row's latency.
+// The main thread alone writes it (enter/leave); the eager workers only read it.
+@[heap]
+struct RequestsInFlight {
+mut:
+	mutex sync.Mutex
+	count int
+}
+
+fn new_requests_in_flight() &RequestsInFlight {
+	return &RequestsInFlight{}
+}
+
+// request_in_flight_enter marks one live LSP request on the shared gate. It is
+// a no-op when the gate is not wired (tests/TCP mode, where the field stays the
+// none option).
+fn (mut app App) request_in_flight_enter() {
+	if r := app.requests_in_flight {
+		r.enter()
+	}
+}
+
+// request_in_flight_leave drops the live-request mark. See RequestsInFlight.leave
+// for the clamp-at-zero behaviour; this is the mirror the dispatch loop calls for
+// every continue to keep the gate balanced, and that a line-info worker calls
+// when it ran the handler off-loop (Step 2).
+fn (mut app App) request_in_flight_leave() {
+	if r := app.requests_in_flight {
+		r.leave()
+	}
+}
+
+fn (mut r RequestsInFlight) enter() {
+	r.mutex.lock()
+	r.count++
+	r.mutex.unlock()
+}
+
+// leave drops the counter once; it clamps at zero so a cold test path that
+// drops the mark without a matching enter can never go negative or wedge the
+// workers (Step 3 drops the mark mid-dispatch in production and re-marks on the
+// fallback).
+fn (mut r RequestsInFlight) leave() {
+	r.mutex.lock()
+	if r.count > 0 {
+		r.count--
+	}
+	r.mutex.unlock()
+}
+
+fn (r &RequestsInFlight) now() int {
+	r.mutex.lock()
+	n := r.count
+	r.mutex.unlock()
+	return n
+}
+
+// wait_idle blocks while requests are in flight, re-checking every `poll_ms`
+// and bailing after `cap_ms` so a worker can never be starved by a stream of
+// back-to-back requests. A build starts only once the loop is in a dark period
+// (no request executing); any active request's row is therefore never inflated
+// by the worker stealing its cores.
+fn (r &RequestsInFlight) wait_idle(poll_ms int, cap_ms int) {
+	sw := time.new_stopwatch()
+	for r.count > 0 {
+		if sw.elapsed().milliseconds() > cap_ms {
+			return
+		}
+		time.sleep(poll_ms * time.millisecond)
+	}
+}
+
+// inflight_now returns the shared in-flight count the worker should yield to,
+// or 0 when the scheduler has no gate installed (tests).
+fn (s &SemModelScheduler) inflight_now() int {
+	if s.inflight == unsafe { nil } {
+		return 0
+	}
+	return s.inflight.now()
+}
+
+// wait_for_request_gap is the idle gate both workers call after a debounce wake
+// and before starting a job: it blocks while the main loop is executing a
+// request, so a background build never competes with the request whose latency
+// the benchmark is measuring. Bounded by wait_idle's cap so the worker still
+// makes progress under a continuous request stream.
+fn (s &SemModelScheduler) wait_for_request_gap() {
+	if s.inflight_now() > 0 && s.inflight != unsafe { nil } {
+		s.inflight.wait_idle(5, 500)
+	}
 }
 
 // schedule_sem_model marks `content` of `uri` dirty and requests a background
@@ -235,6 +332,11 @@ fn run_sem_model_worker(mut s SemModelScheduler) {
 		if !s.is_current(uri, req_.generation) {
 			continue
 		}
+		// Idle gate: do not start the build over an active request. The main
+		// loop's live-request count is read here so a keystroke-driven build
+		// defers to the request it was triggered by instead of inflating that
+		// row (the debounce above delays but never idles the worker).
+		s.wait_for_request_gap()
 		local := build_stage_local(req_.content)
 		s.publish(uri, req_.fingerprint, req_.generation, local)
 	}
@@ -515,6 +617,10 @@ fn run_sem_resolve_worker(mut s SemModelScheduler) {
 		if !s.is_current(uri, req_.generation) {
 			continue
 		}
+		// Idle gate: defer the app-aware resolve to a dark request period (see
+		// run_sem_model_worker), so the expensive `correct_app` pass never runs
+		// concurrently with the request it was scheduled for.
+		s.wait_for_request_gap()
 		mut snap := req_.snapshot
 		tokens := resolve_local(mut snap, uri, req_.content, 'full', &req_.local)
 		s.resolve_publish(uri, req_, tokens)

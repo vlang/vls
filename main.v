@@ -215,6 +215,7 @@ mut:
 	sem_cache_request_seq               u64                           // LRU recency for the semantic-token cache
 	sem_model_scheduler                 ?&SemModelScheduler           // background per-uri document-model warmer (sem_model.v)
 	sem_request_path_builds             u64                           // synchronous document-model cold builds on the request path (observability)
+	requests_in_flight                  ?&RequestsInFlight            // live LSP request count the bg workers yield to (sem_model.v)
 	sem_range_lexed_lines               u64                           // lines lexed+facts+classified by semanticTokens/range (observability)
 	sem_resolve_scheduler               ?&SemModelScheduler           // background app-aware resolve ticket (sem_model.v)
 	sem_resolved_cache                  map[string]SemResolved        // published app-aware resolve result, keyed by uri (sem_model.v)
@@ -738,12 +739,23 @@ fn main() {
 		line_info_cancels:     map[string]&CancelFlag{}
 		index_refresh:         new_index_refresh_scheduler()
 		v3_line_info_enabled:  true
+		requests_in_flight:    new_requests_in_flight()
 		expression_type_memo:  map[string]ExpressionTypeMemo{}
 		sem_resolved_cache:    map[string]SemResolved{}
 		sem_resolve_requests:  map[string]SemResolveRequest{}
 	}
 	app.sem_model_scheduler = sem_model_schedulers_enabled()
 	app.sem_resolve_scheduler = sem_model_schedulers_enabled()
+	// Share the live-request gate with both schedulers so their background
+	// workers can yield to an active request (Step 2). The App always installs
+	// the gate (the field is set just above), so unwrap it once here.
+	shared_inflight := app.requests_in_flight or { unsafe { nil } }
+	if mut s := app.sem_model_scheduler {
+		s.inflight = shared_inflight
+	}
+	if mut s := app.sem_resolve_scheduler {
+		s.inflight = shared_inflight
+	}
 	// Begin indexing vlib documentation while the client sends initialize:
 	// the first hover then answers from the prepared map, not a full walk.
 	app.start_vlib_doc_warm()
@@ -1465,6 +1477,12 @@ fn (mut app App) handle_requests[T](mut reader T) {
 			}
 			previous = none
 		}
+		// Mark this request in-flight so the background sem-model/resolve
+		// builders yield to its handler instead of inflating its latency (Step
+		// 2). `async_held` stays true when an async line-info worker runs the
+		// handler off-loop; the leave then happens in the worker, not here.
+		mut async_held := false
+		app.request_in_flight_enter()
 		match method {
 			.completion, .signature_help, .definition, .hover, .declaration {
 				started_ms := if message.received_ms > 0 { time.now().unix_milli() } else { i64(0) }
@@ -1475,7 +1493,7 @@ fn (mut app App) handle_requests[T](mut reader T) {
 				} else if app.should_dispatch_async_line_info() {
 					// A cold probe can take longer than all the following
 					// buffer updates. Keep it off the editor's request loop.
-					app.dispatch_async_line_info(method, lsp_request, phased.completion)
+					async_held = app.dispatch_async_line_info(method, lsp_request, phased.completion)
 				} else {
 					resp := app.finish_line_info_request(method, lsp_request, phased.completion)
 					app.write_response_or_cancelled(lsp_request.id, resp)
@@ -1526,6 +1544,7 @@ fn (mut app App) handle_requests[T](mut reader T) {
 				resp := app.rename_request(lsp_request) or {
 					app.write_error_response(make_request_failed_error_response(lsp_request.id,
 						'Cannot rename: ${err.msg()}'))
+					app.request_in_flight_leave()
 					continue
 				}
 				app.write_response_or_cancelled(lsp_request.id, resp)
@@ -1534,6 +1553,7 @@ fn (mut app App) handle_requests[T](mut reader T) {
 				resp := app.prepare_rename_request(lsp_request) or {
 					app.write_error_response(make_request_failed_error_response(lsp_request.id,
 						'Cannot rename: ${err.msg()}'))
+					app.request_in_flight_leave()
 					continue
 				}
 				app.write_response_or_cancelled(lsp_request.id, resp)
@@ -1554,7 +1574,7 @@ fn (mut app App) handle_requests[T](mut reader T) {
 				// Editors request these on cursor movement. A compiler check
 				// already in progress must let an indexed jump go through.
 				if app.should_dispatch_async_line_info() {
-					app.dispatch_async_line_info(method, lsp_request, none)
+					async_held = app.dispatch_async_line_info(method, lsp_request, none)
 				} else {
 					resp := app.finish_line_info_request(method, lsp_request, none)
 					app.write_response_or_cancelled(lsp_request.id, resp)
@@ -1563,19 +1583,25 @@ fn (mut app App) handle_requests[T](mut reader T) {
 			.did_change {
 				params := decode_document_change(lsp_request.params) or {
 					log('Invalid notification params for ${lsp_request.method}: ${err.msg()}')
+					app.request_in_flight_leave()
 					continue
 				}
-				notification := app.apply_document_changes(params) or { continue }
+				notification := app.apply_document_changes(params) or {
+					app.request_in_flight_leave()
+					continue
+				}
 				app.write_notification(notification)
 			}
 			.initialize {
 				// Reject double-initialize per LSP spec.
 				if app.received_initialize {
 					app.write_error_response(make_server_already_initialized_error_response(lsp_request.id))
+					app.request_in_flight_leave()
 					continue
 				}
 				if err_msg := app.on_initialize(lsp_request) {
 					app.write_error_response(make_invalid_params_error_response(lsp_request.id, err_msg))
+					app.request_in_flight_leave()
 					continue
 				}
 				// Return all supported capabilities, matching the LSP spec and what is implemented.
@@ -1679,7 +1705,10 @@ fn (mut app App) handle_requests[T](mut reader T) {
 			}
 			.did_open {
 				if !app.on_did_open(lsp_request) {
-					params := json2.decode[DidOpenTextDocumentParams](lsp_request.params) or { continue }
+					params := json2.decode[DidOpenTextDocumentParams](lsp_request.params) or {
+						app.request_in_flight_leave()
+						continue
+					}
 					uri := params.text_document.uri
 					if doc_content := app.open_files[uri] {
 						app.write_notification(app.build_diagnostics_notification(uri, doc_content))
@@ -1705,7 +1734,10 @@ fn (mut app App) handle_requests[T](mut reader T) {
 				}
 			}
 			.did_save {
-				notification := app.on_did_save(lsp_request) or { continue }
+				notification := app.on_did_save(lsp_request) or {
+					app.request_in_flight_leave()
+					continue
+				}
 				app.write_notification(notification)
 			}
 			.will_save_wait_until {
@@ -1843,6 +1875,9 @@ fn (mut app App) handle_requests[T](mut reader T) {
 					}
 				}
 			}
+		}
+		if !async_held {
+			app.request_in_flight_leave()
 		}
 	}
 }
