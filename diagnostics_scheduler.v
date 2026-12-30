@@ -62,6 +62,28 @@ struct DiagnosticsProjectMutation {
 	tickets     []DiagnosticsTicket
 }
 
+struct DiagnosticsSchedulerTelemetry {
+pub mut:
+	slow_jobs_enqueued         int
+	slow_jobs_completed        int
+	slow_jobs_retired          int
+	fast_jobs_enqueued         int
+	fast_jobs_completed        int
+	diag_cache_hits            int
+	diag_cache_misses          int
+	unexplained_latency_alarms int
+	max_unexplained_ms         i64
+	last_wall_ms               i64
+}
+
+fn (t DiagnosticsSchedulerTelemetry) diag_cache_hit_rate() f64 {
+	total := t.diag_cache_hits + t.diag_cache_misses
+	if total <= 0 {
+		return 0.0
+	}
+	return f64(t.diag_cache_hits) / f64(total)
+}
+
 @[heap]
 struct DiagnosticsScheduler {
 mut:
@@ -108,6 +130,7 @@ mut:
 	memo_epoch      u64
 	file_list_cache map[string]FileListEntry
 	content_memo    map[string]ContentMemo
+	telemetry       DiagnosticsSchedulerTelemetry
 }
 
 // forget_diagnostics_memo invalidates the fingerprint memo after a disk
@@ -253,6 +276,11 @@ fn (mut scheduler DiagnosticsScheduler) enqueue(job DiagnosticsJob) bool {
 	}
 	if scheduler.stopped {
 		return false
+	}
+	if job.kind == .fast {
+		scheduler.telemetry.fast_jobs_enqueued++
+	} else {
+		scheduler.telemetry.slow_jobs_enqueued++
 	}
 	scheduler.pending_jobs[diagnostics_job_key(job.uri, job.kind)] = job
 	if scheduler.paused {
@@ -413,9 +441,42 @@ fn (mut scheduler DiagnosticsScheduler) diag_cache_entry(uri string) ?DiagCacheE
 		scheduler.mutex.unlock()
 	}
 	if entry := scheduler.diag_cache[uri] {
+		scheduler.telemetry.diag_cache_hits++
 		return entry
 	}
+	scheduler.telemetry.diag_cache_misses++
 	return none
+}
+
+fn (mut scheduler DiagnosticsScheduler) record_job_telemetry(kind DiagnosticsKind, wall_ms i64, unaccounted_ms i64) bool {
+	scheduler.mutex.lock()
+	defer {
+		scheduler.mutex.unlock()
+	}
+	if kind == .fast {
+		scheduler.telemetry.fast_jobs_completed++
+	} else {
+		scheduler.telemetry.slow_jobs_completed++
+	}
+	if wall_ms >= 0 {
+		scheduler.telemetry.last_wall_ms = wall_ms
+	}
+	if unaccounted_ms > scheduler.telemetry.max_unexplained_ms {
+		scheduler.telemetry.max_unexplained_ms = unaccounted_ms
+	}
+	alarm := perf_stage_unexplained(unaccounted_ms, wall_ms, perf_stage_unexplained_min_ms)
+	if alarm {
+		scheduler.telemetry.unexplained_latency_alarms++
+	}
+	return alarm
+}
+
+fn (mut scheduler DiagnosticsScheduler) telemetry_snapshot() DiagnosticsSchedulerTelemetry {
+	scheduler.mutex.lock()
+	defer {
+		scheduler.mutex.unlock()
+	}
+	return scheduler.telemetry
 }
 
 // check_in_flight reports whether a check for the document at `uri` waits for
@@ -775,13 +836,32 @@ fn run_diagnostics_job(mut scheduler DiagnosticsScheduler, job DiagnosticsJob) {
 		}
 		scheduler.mutex.unlock()
 	}
+	build_started_ms := time.now().unix_milli()
 	notification := worker.build_diagnostics_notification(job.uri, job.content)
+	build_elapsed_ms := time.now().unix_milli() - build_started_ms
+	diag_elapsed_ms := time.now().unix_milli() - started_ms
+	unaccounted_ms := PerfStageBreakdown{
+		prep_ms:  build_elapsed_ms
+		total_ms: diag_elapsed_ms
+	}.unaccounted_ms()
+	unexplained_alarm := scheduler.record_job_telemetry(job.kind, diag_elapsed_ms, unaccounted_ms)
 	// Publish the exact diagnostic items and update the pull cache under the
 	// same generation lock. Never store a completed worker's cache first: an
 	// intervening edit could otherwise resurrect its old result.
 	if os.getenv('VLS_PERF_LOG') != '' {
-		diag_elapsed_ms := time.now().unix_milli() - started_ms
-		worker.send_log_message('diagnostics uri=${job.uri} kind=slow elapsed_ms=${diag_elapsed_ms}',
+		snap := scheduler.telemetry_snapshot()
+		bypass_alarm := PerfCacheStats{
+			hits:   snap.diag_cache_hits
+			misses: snap.diag_cache_misses
+		}.bypass_alarm(true, perf_cache_bypass_min_misses)
+		alarm_tag := if unexplained_alarm {
+			' alarm=stage_unexplained'
+		} else if bypass_alarm {
+			' alarm=cache_bypass'
+		} else {
+			''
+		}
+		worker.send_log_message('diagnostics uri=${job.uri} kind=slow elapsed_ms=${diag_elapsed_ms} unaccounted_ms=${unaccounted_ms}${alarm_tag}',
 			4)
 	}
 	if !scheduler.publish_if_current(mut worker, job, notification) {
@@ -903,6 +983,7 @@ fn (mut scheduler DiagnosticsScheduler) retire_superseded_slow_jobs(completed Di
 			// The pending job carries the same snapshot the check published
 			// from, so running it would compile the same program again.
 			scheduler.pending_jobs.delete(key)
+			scheduler.telemetry.slow_jobs_retired++
 		}
 	}
 }

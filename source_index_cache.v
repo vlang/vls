@@ -49,6 +49,8 @@ mut:
 	bytes        u64
 	max_files    int = source_index_cache_max_files
 	max_bytes    u64 = source_index_cache_max_bytes
+	stores       int
+	evictions    int
 }
 
 fn source_index_workers() int {
@@ -154,6 +156,15 @@ fn source_index_cache_file_is_owned(path string) bool {
 		&& os.file_name(source_index_cache_record_path(os.dir(path), record)) == os.file_name(path)
 }
 
+fn source_index_cache_load_tracked(directory string, expected SourceIndexDiskCache, mut stats PerfCacheStats) ?IndexEntry {
+	if entry := source_index_cache_load(directory, expected) {
+		stats.hits++
+		return entry
+	}
+	stats.misses++
+	return none
+}
+
 fn source_index_cache_load(directory string, expected SourceIndexDiskCache) ?IndexEntry {
 	if directory == '' || os.is_link(directory) { return none }
 	path := source_index_cache_record_path(directory, expected)
@@ -235,6 +246,7 @@ fn (mut writer SourceIndexCacheWriter) store(record SourceIndexDiskCache) bool {
 			os.rm(candidate.path) or { continue }
 			writer.bytes -= candidate.size
 			writer.files.delete(index)
+			writer.evictions++
 			removed = true
 			break
 		}
@@ -248,5 +260,13 @@ fn (mut writer SourceIndexCacheWriter) store(record SourceIndexDiskCache) bool {
 	os.rename(temporary, path) or { return false }
 	writer.files << SourceIndexCacheFile{ path: path, size: u64(raw.len), modified: time.now().unix() }
 	writer.bytes += u64(raw.len)
+	writer.stores++
 	return true
+}
+
+fn (writer &SourceIndexCacheWriter) telemetry() PerfCacheStats {
+	return PerfCacheStats{
+		stores:    writer.stores
+		evictions: writer.evictions
+	}
 }

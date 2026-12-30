@@ -20,7 +20,7 @@ import time
 // IndexEntry is the parsed symbol information for one file.
 struct IndexEntry {
 	conditional_labels                 []GuardedCompletion
-	compact                            bool @[skip]
+	compact                            bool        @[skip]
 	outline                            FileOutline @[skip]
 	fingerprint                        int // content.hash(); used to skip re-parsing unchanged files
 	module_name                        string
@@ -734,7 +734,8 @@ fn (mut app App) index_source_uri(uri string, outline_only bool, symbol_filter s
 	}
 	was_indexed := uri in app.symbol_index
 	if uri !in app.open_files && source_index_cache_enabled() {
-		entry := source_index_cached_disk_entry(uri_to_path(uri), content, app.position_encoding) or {
+		entry := source_index_cached_disk_entry_into(uri_to_path(uri), content, app.position_encoding,
+			mut app.source_index_cache_stats) or {
 			app.drop_index_uri(uri)
 			app.index_skipped_uris[uri] = true
 			return
@@ -1334,19 +1335,21 @@ struct IndexRefreshJob {
 // the App, so the request thread can merge it after the worker has stopped.
 struct IndexRefreshResult {
 mut:
-	dir           string
-	started_ms    i64
-	generation    int
-	entries       map[string]IndexEntry // built from the content the walk read
-	deletions     []string              // indexed uris whose file the walk no longer found
-	skipped       []string              // files left out of the bounded index
-	reindexed     int                   // files this walk parsed
-	skipped_files int                   // files whose fingerprint was unchanged
-	incomplete    bool
-	walk_ms       i64
-	source_states map[string]SourceIndexSourceState
-	cache_hits    int
-	parse_workers int = 1
+	dir             string
+	started_ms      i64
+	generation      int
+	entries         map[string]IndexEntry // built from the content the walk read
+	deletions       []string              // indexed uris whose file the walk no longer found
+	skipped         []string              // files left out of the bounded index
+	reindexed       int                   // files this walk parsed
+	skipped_files   int                   // files whose fingerprint was unchanged
+	incomplete      bool
+	walk_ms         i64
+	source_states   map[string]SourceIndexSourceState
+	cache_hits      int
+	cache_stores    int
+	cache_evictions int
+	parse_workers   int = 1
 }
 
 // IndexRefreshScheduler owns the single background index worker. It mirrors
@@ -1610,7 +1613,7 @@ fn (mut app App) run_recursive_index_refresh(job IndexRefreshJob) IndexRefreshRe
 	}
 	mut files := []string{}
 	mut visited := map[string]bool{}
-	mut walk := IndexWalkBudget{open_uris: job.open_uris_by_path}
+	mut walk := IndexWalkBudget{ open_uris: job.open_uris_by_path }
 	limit := if job.walk_budget > 0 { job.walk_budget } else { index_max_files }
 	root := os.real_path(job.dir).replace('\\', '/')
 	walk_complete := collect_v_files_rec(job.dir, root, limit, mut files, mut visited, mut walk)
@@ -1818,9 +1821,20 @@ fn (mut app App) merge_index_refresh(mut result IndexRefreshResult) {
 	} else {
 		app.index_incomplete_scopes.delete(scope)
 	}
+	app.source_index_cache_stats.hits += result.cache_hits
+	app.source_index_cache_stats.misses += result.reindexed
+	app.source_index_cache_stats.stores += result.cache_stores
+	app.source_index_cache_stats.evictions += result.cache_evictions
 	if os.getenv('VLS_PERF_LOG') != '' {
 		elapsed_ms := time.now().unix_milli() - result.started_ms
-		app.send_log_message('index-refresh scope=${scope} indexed=${result.reindexed} cache_hits=${result.cache_hits} workers=${result.parse_workers} skipped=${result.skipped_files} deleted=${result.deletions.len} elapsed_ms=${elapsed_ms}',
+		bypass_tag := if app.source_index_cache_stats.bypass_alarm(source_index_cache_enabled(),
+			perf_cache_bypass_min_misses)
+		{
+			' alarm=source_index_cache_bypass'
+		} else {
+			''
+		}
+		app.send_log_message('index-refresh scope=${scope} indexed=${result.reindexed} cache_hits=${result.cache_hits} workers=${result.parse_workers} skipped=${result.skipped_files} deleted=${result.deletions.len} elapsed_ms=${elapsed_ms}${bypass_tag}',
 			4)
 	}
 }

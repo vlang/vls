@@ -106,8 +106,8 @@ mut:
 	capture_output                              bool              // Test hook: capture outbound transport messages instead of writing
 	captured_output                             []string          // Test hook buffer for outbound transport messages
 	suppress_lsp_output                         bool
-	supports_dynamic_watched_files_registration bool   // Client supports dynamic workspace watcher registration
-	supports_work_done_progress                 bool   // Client supports window/workDoneProgress + $/progress
+	supports_dynamic_watched_files_registration bool // Client supports dynamic workspace watcher registration
+	supports_work_done_progress                 bool // Client supports window/workDoneProgress + $/progress
 	supports_completion_snippets                bool
 	sent_watched_files_registration             bool   // client/registerCapability watcher registration was sent
 	watched_files_registration_id               string // Raw id of the watcher registration request, to match its response
@@ -219,6 +219,7 @@ mut:
 	configuration_dirty                 bool
 	did_request_workspace_configuration bool
 	vdoc_index                          &VDocIndexCache = &VDocIndexCache{}
+	source_index_cache_stats            PerfCacheStats
 }
 
 // Active files with full entries also need a searchable outline.
@@ -1465,8 +1466,8 @@ fn (mut app App) handle_requests[T](mut reader T) {
 					elapsed_ms := time.now().unix_milli() - started_ms
 					queue_ms := started_ms - message.received_ms
 					path := if phased.done { 'index' } else { 'fallback' }
-					app.send_log_message('request loop method=${method.str()} elapsed_ms=${elapsed_ms} '
-						+ 'queue_ms=${queue_ms} path=${path} id=${message.raw_id}', 4)
+					app.send_log_message('request loop method=${method.str()} elapsed_ms=${elapsed_ms} ' +
+						'queue_ms=${queue_ms} path=${path} id=${message.raw_id}', 4)
 				}
 			}
 			.references {

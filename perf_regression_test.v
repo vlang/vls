@@ -3,6 +3,7 @@
 module main
 
 import os
+import sync
 import time
 
 // Performance and memory regression tests.
@@ -284,4 +285,209 @@ fn test_perf_line_info_snapshot_stays_fast() {
 	}
 	elapsed := time.now().unix_milli() - start
 	assert elapsed < 2000, 'line-info snapshot took ${elapsed}ms (regression?)'
+}
+
+// test_perf_unexplained_latency_alarm_matches_blood_threshold guards the
+// Blood-inspired unexplained-latency residual calculation and alarm rule
+// (`unaccounted > min_ms && unaccounted > total_ms / 4`).
+fn test_perf_unexplained_latency_alarm_matches_blood_threshold() {
+	// Normal accounted check: 200ms prep + 900ms run + 100ms parse out of 1250ms.
+	clean := PerfStageBreakdown{
+		fp_ms:    20
+		prep_ms:  200
+		run_ms:   900
+		parse_ms: 100
+		total_ms: 1250
+	}
+	assert clean.accounted_ms() == 1220
+	assert clean.unaccounted_ms() == 30
+	assert !clean.is_unexplained(perf_stage_unexplained_min_ms)
+
+	// Sub-threshold unexplained time (999ms) never triggers the alarm.
+	sub_threshold := PerfStageBreakdown{
+		run_ms:   100
+		total_ms: 1099
+	}
+	assert sub_threshold.unaccounted_ms() == 999
+	assert !sub_threshold.is_unexplained(perf_stage_unexplained_min_ms)
+
+	// Exactly 25% unexplained (`1250ms / 5000ms`) is not strictly above a quarter.
+	quarter_boundary := PerfStageBreakdown{
+		run_ms:   3750
+		total_ms: 5000
+	}
+	assert quarter_boundary.unaccounted_ms() == 1250
+	assert !quarter_boundary.is_unexplained(perf_stage_unexplained_min_ms)
+
+	// Strictly above 1000ms AND above 25% of wall time triggers the alarm.
+	unexplained := PerfStageBreakdown{
+		fp_ms:    50
+		prep_ms:  100
+		run_ms:   800
+		parse_ms: 50
+		total_ms: 2500
+	}
+	assert unexplained.unaccounted_ms() == 1500
+	assert unexplained.is_unexplained(perf_stage_unexplained_min_ms)
+
+	// Clamps negative residuals when stage timers overlap.
+	overlapped := PerfStageBreakdown{
+		prep_ms:  600
+		run_ms:   600
+		total_ms: 1000
+	}
+	assert overlapped.unaccounted_ms() == 0
+	assert !overlapped.is_unexplained(perf_stage_unexplained_min_ms)
+}
+
+// test_perf_source_index_cache_hit_and_eviction_telemetry verifies that
+// source-index disk caching tracks hits, misses, stores, evictions, and
+// cache-bypass alarms accurately under a bounded file budget.
+fn test_perf_source_index_cache_hit_and_eviction_telemetry() {
+	root := perf_reg_tmpdir('cache_telemetry')
+	defer {
+		perf_regression_cleanup(root)
+	}
+	cache_dir := os.join_path(root, 'cache')
+	mut writer := source_index_cache_writer(cache_dir)
+	assert writer.locked
+	writer.max_files = 2
+	defer {
+		writer.close()
+	}
+
+	mut records := []SourceIndexDiskCache{}
+	for i in 0 .. 3 {
+		src_path := os.join_path(root, 'f${i}.v')
+		content := 'module main\n\npub fn f${i}() int { return ${i} }\n'
+		os.write_file(src_path, content) or { panic(err) }
+		entry := build_index_entry(content, .utf16, content.hash())
+		rec := source_index_cache_record(root, src_path, content, .utf16, entry, 'vls-test-v1')
+		assert writer.store(rec)
+		records << rec
+	}
+
+	writer_stats := writer.telemetry()
+	assert writer_stats.stores == 3
+	assert writer_stats.evictions == 1
+
+	mut lookup_stats := PerfCacheStats{}
+	// First record was evicted -> miss; later 2 records -> hits.
+	assert source_index_cache_load_tracked(cache_dir, records[0], mut lookup_stats) == none
+	assert source_index_cache_load_tracked(cache_dir, records[1], mut lookup_stats) != none
+	assert source_index_cache_load_tracked(cache_dir, records[2], mut lookup_stats) != none
+	assert lookup_stats.hits == 2
+	assert lookup_stats.misses == 1
+	assert lookup_stats.hit_rate() > 0.66
+	assert !lookup_stats.bypass_alarm(true, 0)
+
+	// Pure misses above threshold with cache enabled triggers bypass alarm.
+	bypass := PerfCacheStats{
+		hits:   0
+		misses: perf_cache_bypass_min_misses + 1
+	}
+	assert bypass.bypass_alarm(true, perf_cache_bypass_min_misses)
+	assert !bypass.bypass_alarm(false, perf_cache_bypass_min_misses)
+
+	// Verify source_index_parse_into and source_index_cached_disk_entry_into
+	// accumulate persistent telemetry onto App.source_index_cache_stats and
+	// AnswerBudgetTelemetry without discarding per-call counts.
+	prev_cache_dir := os.getenv('VLS_INDEX_CACHE_DIR')
+	os.setenv('VLS_INDEX_CACHE_DIR', cache_dir, true)
+	defer {
+		if prev_cache_dir == '' {
+			os.unsetenv('VLS_INDEX_CACHE_DIR')
+		} else {
+			os.setenv('VLS_INDEX_CACHE_DIR', prev_cache_dir, true)
+		}
+	}
+	mut app := perf_reg_test_app()
+	disk_file := os.join_path(root, 'persisted.v')
+	disk_content := 'module main\n\npub fn persisted_symbol() int { return 42 }\n'
+	os.write_file(disk_file, disk_content) or { panic(err) }
+	// First read misses and populates disk cache; second read hits disk cache.
+	assert source_index_cached_disk_entry_into(disk_file, disk_content, .utf16, mut app.source_index_cache_stats) != none
+	assert source_index_cached_disk_entry_into(disk_file, disk_content, .utf16, mut app.source_index_cache_stats) != none
+	app_telemetry := app.answer_budget_telemetry()
+	assert app_telemetry.source_index_cache.misses == 1
+	assert app_telemetry.source_index_cache.hits == 1
+	assert app_telemetry.source_index_cache.stores == 1
+	assert !app_telemetry.source_index_bypass_alarm
+
+	// Persistent bypass alarm surfaces through AnswerBudgetTelemetry when
+	// repeated misses occur with disk caching active and zero hits.
+	mut bypass_app := perf_reg_test_app()
+	bypass_app.source_index_cache_stats.misses = perf_cache_bypass_min_misses + 1
+	assert bypass_app.answer_budget_telemetry().source_index_bypass_alarm
+}
+
+// test_perf_diagnostics_scheduler_telemetry_and_answer_budget verifies
+// scheduler hit/miss/retirement counters, unexplained latency alarm tracking,
+// and answer-budget regression accounting.
+fn test_perf_diagnostics_scheduler_telemetry_and_answer_budget() {
+	mut scheduler := new_diagnostics_scheduler()
+	scheduler.paused = true
+	uri_a := 'file:///tmp/perf_a.v'
+	uri_b := 'file:///tmp/perf_b.v'
+	global_gen, gen_a := scheduler.next_generation(uri_a)
+	job_a := DiagnosticsJob{
+		uri:                uri_a
+		project_key:        '/tmp'
+		project_generation: 0
+		write_mutex:        sync.new_mutex()
+		global_generation:  global_gen
+		generation:         gen_a
+		kind:               .slow
+	}
+	job_b := DiagnosticsJob{
+		uri:                uri_b
+		project_key:        '/tmp'
+		project_generation: 0
+		write_mutex:        sync.new_mutex()
+		global_generation:  global_gen
+		generation:         gen_a
+		kind:               .fast
+	}
+	scheduler.enqueue(job_a)
+	scheduler.enqueue(job_b)
+	scheduler.retire_superseded_slow_jobs(job_a, [uri_a])
+
+	// One cache miss followed by a recorded publish and hit.
+	assert scheduler.diag_cache_entry(uri_a) == none
+	mut writer := perf_reg_test_app()
+	writer.capture_output = true
+	assert scheduler.publish_if_current(mut writer, job_a, Notification{
+		method: 'textDocument/publishDiagnostics'
+		params: PublishDiagnosticsParams{
+			uri:         uri_a
+			diagnostics: []LSPDiagnostic{}
+		}
+	})
+	assert scheduler.diag_cache_entry(uri_a) != none
+
+	assert !scheduler.record_job_telemetry(.slow, 120, 10)
+	assert scheduler.record_job_telemetry(.slow, 2400, 1500)
+
+	snap := scheduler.telemetry_snapshot()
+	assert snap.slow_jobs_enqueued == 1
+	assert snap.fast_jobs_enqueued == 1
+	assert snap.slow_jobs_retired == 1
+	assert snap.slow_jobs_completed == 2
+	assert snap.diag_cache_misses == 1
+	assert snap.diag_cache_hits == 1
+	assert snap.diag_cache_hit_rate() == 0.5
+	assert snap.unexplained_latency_alarms == 1
+	assert snap.max_unexplained_ms == 1500
+
+	mut app := perf_reg_test_app()
+	app.note_compiler_answer(uri_a, .hover, 12)
+	app.note_compiler_answer(uri_b, .hover, answer_budget_ms + 35)
+	assert app.compiler_answer_is_quick(uri_a, .hover)
+	assert !app.compiler_answer_is_quick(uri_b, .hover)
+	budget := app.answer_budget_telemetry()
+	assert budget.tracked_entries == 2
+	assert budget.within_budget == 1
+	assert budget.over_budget == 1
+	assert budget.max_elapsed_ms == answer_budget_ms + 35
+	assert budget.over_budget_ms == 35
 }
