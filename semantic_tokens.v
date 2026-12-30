@@ -117,7 +117,7 @@ fn (mut app App) serve_merged_tokens(uri string, content string, mode string) []
 		// cheap file-local answer so a repeat request is served from cache; the
 		// background ticket replaces it with the app-aware refine, which the
 		// `resolve_take_done` branch above picks up on a later request.
-		local := app.warm_or_build_local(uri, content)
+		local := app.st_fast_warm_local(uri, content)
 		fast := app.file_local_correct(uri, content, &local)
 		app.sem_cache_request_seq++
 		app.sem_doc_cache[uri] = SemDocCache{

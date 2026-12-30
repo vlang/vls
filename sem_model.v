@@ -89,6 +89,11 @@ mut:
 	paused          bool // tests keep jobs pending to inspect the queue
 	stopped         bool
 	inflight        &RequestsInFlight // live-request gate shared with the App (Step 2)
+	// published is signalled (non-blocking, cap 1) whenever `publish` stores a
+	// fresh warm model. The Step-3 semantic-token cache-miss fast path watches it
+	// to reuse an in-flight worker's build instead of redundantly rebuilding on
+	// the request path.
+	published chan string = chan string{cap: 1}
 }
 
 fn new_sem_model_scheduler() &SemModelScheduler {
@@ -387,7 +392,32 @@ fn (mut s SemModelScheduler) publish(uri string, fingerprint int, generation u64
 			generation:  generation
 			local:       local
 		}
+		// Nudge any Step-3 cache-miss fast path parked on `published`.
+		s.published.try_push(uri)
 	}
+}
+
+// sem_model_will_publish reports whether the scheduler currently holds a pending
+// (post-debounce) sem-model job for `uri` whose fingerprint matches `content`, or
+// a warmed model matching it that is not yet consumed. The Step-3 fast path uses
+// it to decide whether a worker is about to (or already would) publish the exact
+// file-local model the request path would otherwise rebuild synchronously.
+fn (mut s SemModelScheduler) sem_model_will_publish(uri string, fingerprint int) bool {
+	s.mutex.lock()
+	defer {
+		s.mutex.unlock()
+	}
+	if w := s.warmed[uri] {
+		if w.fingerprint == fingerprint {
+			return true
+		}
+	}
+	if p := s.pending[uri] {
+		if p.fingerprint == fingerprint && p.ready_at <= time.now().unix_milli() {
+			return true
+		}
+	}
+	return false
 }
 
 // cancel_all_scheduled_models stops the worker and drops every pending/warmed

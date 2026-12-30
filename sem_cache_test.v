@@ -519,3 +519,56 @@ fn test_inflight_gate_holds_while_request_active_and_releases() {
 	gate.wait_idle(2, 500)
 	assert sw2.elapsed().milliseconds() < 40, 'wait_idle returns at once when idle'
 }
+
+// st_fast_warm_test_worker drives the Step-3 fast path on a worker so the test
+// can publish the expected model while it waits. Test-only, so the production
+// build never compiles it.
+fn st_fast_warm_test_worker(mut app App, uri string, content string, out chan StageLocal) {
+	out <- app.st_fast_warm_local(uri, content)
+}
+
+// test_st_fast_warm_reuses_inflight_publish_without_request_build proves the
+// Step-3 cache-miss fast path: when the sem-model scheduler holds a pending
+// post-debounce job for exactly this text, `st_fast_warm_local` waits briefly on
+// the worker's published channel and reuses the published StageLocal instead of
+// redundantly running lex+facts+classify on the request path
+// (`sem_request_path_builds` stays unchanged across the call).
+fn test_st_fast_warm_reuses_inflight_publish_without_request_build() {
+	mut app := sem_cache_app()
+	uri := sem_cache_uri('stfast')
+	content := sem_cache_contents()
+	fingerprint := content.hash()
+	// Seed a pending, post-debounce sem-model job for this exact text so the fast
+	// path decides a worker is about to publish it. `paused` keeps the real worker
+	// from racing the publish this test performs below.
+	mut s := app.sem_model_scheduler or {
+		assert false, 'sem_cache_app must install a sem model scheduler'
+		return
+	}
+	s.paused = true
+	s.mutex.lock()
+	s.generations[uri] = 1
+	s.pending[uri] = SemModelRequest{
+		content:     content
+		fingerprint: fingerprint
+		generation:  1
+		ready_at:    time.now().unix_milli() - 1
+	}
+	s.mutex.unlock()
+	// `sem_model_will_publish` and `publish` take the scheduler mutex themselves,
+	// so they must be called outside the outer lock (V mutexes are not reentrant).
+	assert s.sem_model_will_publish(uri, fingerprint), 'a post-debounce pending job is reported as about to publish'
+	before := app.sem_request_path_builds
+	expected := build_stage_local(content)
+	out := chan StageLocal{cap: 1}
+	spawn st_fast_warm_test_worker(mut app, uri, content, out)
+	// Let the fast path park on the published channel, then publish the model it
+	// is waiting for exactly as the real worker would.
+	time.sleep(30 * time.millisecond)
+	s.publish(uri, fingerprint, 1, expected)
+	got := <-out or { StageLocal{} }
+	assert got.local.len == expected.local.len, 'the fast path reuses the worker publish'
+	assert got.local == expected.local, 'the fast path reuses the exact worker model'
+	assert app.sem_request_path_builds == before, 'reusing the in-flight publish must not run a request-path build'
+	app.cancel_all_scheduled_models()
+}

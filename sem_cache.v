@@ -2,6 +2,8 @@
 // Use of this source code is governed by a GPL license that can be found in the LICENSE file.
 module main
 
+import time
+
 // The per-document semantic-token cache. It stores each open document's parsed
 // facts and classified local tokens along with their final resolved byte tokens,
 // so an unchanged-text request answers straight from the cache. When only the
@@ -155,6 +157,62 @@ fn (mut app App) warm_or_build_local(uri string, content string) StageLocal {
 	app.sem_request_path_builds++
 	return build_stage_local(content)
 }
+
+// st_fast_warm_local is the Step-3 cache-miss fast path for semantic tokens.
+// `warm_or_build_local` consumes a warm model when one already exists, else
+// rebuilds on the request path. This variant additionally waits briefly for a
+// sem-model worker that is about to publish the *exact* model for this text
+// (a didChange already queued it, so the request and the worker are both about
+// to derive the same StageLocal): instead of redundantly building it, the
+// request path yields the few milliseconds the worker needs and reuses its
+// publish. It always returns a correct StageLocal; on timeout it falls back to
+// the synchronous build, so the happy path is a pure latency win and never a
+// correctness regression.
+//
+// While it waits it drops the live-request mark so the worker's idle gate does
+// not block it from publishing, and re-marks before returning (the dispatch
+// loop's own leave balances the outer enter). The wait is bounded by
+// sem_st_fast_wait_ms and re-checks the warmed map on every wake, so a publish
+// for some other uri, or a second worker publish, cannot hang or overshoot it.
+fn (mut app App) st_fast_warm_local(uri string, content string) StageLocal {
+	if local := app.sem_model_take(uri, content) {
+		return local
+	}
+	if mut s := app.sem_model_scheduler {
+		fingerprint := content.hash()
+		if s.sem_model_will_publish(uri, fingerprint) {
+			// A worker holds the exact job. Nudge it and drop the live-request
+			// mark so its idle gate clears, then wait for the publish.
+			s.wake.try_push(true)
+			app.request_in_flight_leave()
+			sw := time.new_stopwatch()
+			for {
+				if local := app.sem_model_take(uri, content) {
+					app.request_in_flight_enter()
+					return local
+				}
+				if sw.elapsed().milliseconds() >= sem_st_fast_wait_ms {
+					break
+				}
+				select {
+					_ := <-s.published {
+					}
+					sem_st_fast_poll_ms * time.millisecond {
+					}
+				}
+			}
+			app.request_in_flight_enter()
+		}
+	}
+	// No worker job in flight, or timed out: build synchronously.
+	app.sem_request_path_builds++
+	return build_stage_local(content)
+}
+
+// sem_st_fast_wait_ms bounds the Step-3 cache-miss wait on the worker's publish,
+// and sem_st_fast_poll_ms is the re-check cadence while waiting.
+const sem_st_fast_wait_ms = 40
+const sem_st_fast_poll_ms = 5
 
 // bindings_visible_at returns the FileFacts bindings visible at byte column
 // `byte_col` of `line` for the open buffer `content` of `uri`, as LocalBindings.
