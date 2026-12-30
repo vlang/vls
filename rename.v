@@ -332,10 +332,17 @@ fn (mut app App) collect_scoped_symbol_candidates(symbol string, scope IndexScop
 	}
 	positions := app.occurrences_for(anchor.uri)[symbol] or { return []Location{} }
 	content := app.open_files[anchor.uri] or {
-		os.read_file(uri_to_path(anchor.uri)) or { return app.collect_semantic_candidates(symbol, scope) }
+		os.read_file(uri_to_path(anchor.uri)) or { return positions.map(it.location(anchor.uri)) }
 	}
+	// The FileFacts model scopes a local to the anchor's function. When its
+	// cache is cold (or otherwise cannot answer) a local anchor must still never
+	// fall back to a blanket all-files scan: a local may only be referenced
+	// inside its own file, and scanning every file would pollute its reference
+	// set with same-named identifiers in unrelated files (and could trip the
+	// semantic verification budget). `positions` already holds this file's
+	// occurrences, so degrade to exactly those.
 	kept := app.scoped_candidates_from_facts(symbol, anchor.uri, content, positions, anchor) or {
-		return app.collect_semantic_candidates(symbol, scope)
+		return positions.map(it.location(anchor.uri))
 	}
 	return kept.map(it.location(anchor.uri))
 }
