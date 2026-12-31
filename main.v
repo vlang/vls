@@ -740,12 +740,12 @@ fn main() {
 		index_refresh:         new_index_refresh_scheduler()
 		v3_line_info_enabled:  true
 		requests_in_flight:    new_requests_in_flight()
+		sem_model_scheduler:   new_sem_model_scheduler()
+		sem_resolve_scheduler: new_sem_model_scheduler()
 		expression_type_memo:  map[string]ExpressionTypeMemo{}
 		sem_resolved_cache:    map[string]SemResolved{}
 		sem_resolve_requests:  map[string]SemResolveRequest{}
 	}
-	app.sem_model_scheduler = sem_model_schedulers_enabled()
-	app.sem_resolve_scheduler = sem_model_schedulers_enabled()
 	// Share the live-request gate with both schedulers so their background
 	// workers can yield to an active request (Step 2). The App always installs
 	// the gate (the field is set just above), so unwrap it once here.

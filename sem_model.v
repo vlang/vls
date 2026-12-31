@@ -2,7 +2,6 @@
 // Use of this source code is governed by a GPL license that can be found in the LICENSE file.
 module main
 
-import os
 import sync
 import time
 
@@ -105,22 +104,6 @@ fn new_sem_model_scheduler() &SemModelScheduler {
 		resolve_done:    map[string]SemResolved{}
 		inflight:        unsafe { nil } // wired by main to the App's shared gate
 	}
-}
-
-// sem_model_schedulers_enabled returns a fresh scheduler when the background
-// sem-model/resolve warmers are wanted, or none under the validation toggle
-// VLS_NO_SEM_MODEL_WARM=1. The toggle is the Step-0 benchmark baseline: it
-// disables both background workers and the synchronous cold-build path they
-// feed, so the resulting rows isolate the sem-tok refactor's own cost from the
-// scheduler interference the idle-gate (Step 2) and ST fast path (Step 3)
-// later remove. The scheduler call sites are already no-ops when the schedulers
-// are absent, so only the dispatch-loop cold build (`semantic_tokens_for`) still
-// runs under the toggle.
-fn sem_model_schedulers_enabled() ?&SemModelScheduler {
-	if os.getenv('VLS_NO_SEM_MODEL_WARM') == '1' {
-		return none
-	}
-	return new_sem_model_scheduler()
 }
 
 // RequestsInFlight is a tiny mutex-guarded count of how many LSP requests the
