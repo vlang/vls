@@ -1677,12 +1677,12 @@ struct IdleWakeReader {
 	lines chan string
 }
 
-fn (mut reader IdleWakeReader) read_line() !string {
+fn (reader IdleWakeReader) read_line() !string {
 	_ := <-reader.lines or { return io.Eof{} }
 	return ''
 }
 
-fn (mut reader IdleWakeReader) read(mut _buf []u8) !int {
+fn (reader IdleWakeReader) read(mut _buf []u8) !int {
 	return io.Eof{}
 }
 
