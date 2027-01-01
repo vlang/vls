@@ -20,8 +20,8 @@ const v_builtins = ['copy', 'eprintln', 'eprint', 'error', 'error_with_code', 'e
 // v_builtin_types are the types V builds in: `i128` and `u128` since V's #28877,
 // and no `byte` since #29141.
 const v_builtin_types = ['any', 'array', 'bool', 'byteptr', 'chan', 'char', 'charptr', 'f32', 'f64',
-	'i8', 'i16', 'i32', 'i64', 'i128', 'int', 'isize', 'IError', 'map', 'rune', 'string', 'thread',
-	'u8', 'u16', 'u32', 'u64', 'u128', 'usize', 'void', 'voidptr']!
+	'i8', 'i16', 'i32', 'i64', 'i128', 'int', 'uint', 'isize', 'IError', 'map', 'rune', 'string',
+	'thread', 'u8', 'u16', 'u32', 'u64', 'u128', 'usize', 'void', 'voidptr']!
 
 const completion_item_budget = 200
 
@@ -41,10 +41,10 @@ const definition_cache_max_entries = 512
 
 struct IndexedCompletionResult {
 	conditional_labels []GuardedCompletion
-	imports_pending bool
-	items           []Detail
-	use_compiler    bool
-	embedded_types  []string
+	imports_pending    bool
+	items              []Detail
+	use_compiler       bool
+	embedded_types     []string
 	// field_types holds each field's type as member lookup needs it, without
 	// `&`, `?` or `!`; field_declared_types keeps it as the source writes it.
 	field_types          map[string]string
@@ -60,8 +60,8 @@ struct IndexedMethodSymbolResult {
 
 struct IndexedModuleCompletionResult {
 	conditional_labels []GuardedCompletion
-	items        []Detail
-	use_compiler bool
+	items              []Detail
+	use_compiler       bool
 }
 
 // Keep only declaration data in the index. Expand optional LSP fields on demand.
@@ -87,7 +87,7 @@ fn (item IndexedCompletion) to_detail() Detail {
 }
 
 struct ParsedModuleCompletionIndex {
-	conditional_labels []GuardedCompletion
+	conditional_labels     []GuardedCompletion
 	items                  []IndexedCompletion
 	has_conditional        bool
 	has_conditional_public bool
@@ -649,7 +649,7 @@ fn (mut app App) source_hover_fallback(uri string, position Position) ?Hover {
 }
 
 // source_hover_fallback_indexed is the index-only half of
-// source_hover_fallback for the preflight phase: it never spawns the
+// source_hover_fallback as a lightweight pre-flight: it never spawns the
 // compiler. When the index cannot resolve the name, the caller defers to the
 // async worker instead of blocking the request loop and repeating the lookup
 // there.
@@ -861,6 +861,43 @@ fn (mut app App) written_binding_type(uri string, content string, lines []string
 	}
 	rhs := declaration_expression(lines, binding.line, lines[binding.line][declaration.assignment_end..])
 	return app.written_declaration_type(uri, content, rhs, position)
+}
+
+// anon_param_written_type returns the type written right after an anonymous
+// function literal's parameter `name` in its own signature (`fn (ptr &Point)`),
+// preserving sigils such as `&`, `?` and `!` that the bare FileFacts Binding.typ
+// drops (`&Point` reduces to `Point` in the model). The signature may span lines:
+// the continuation is joined until the parameter paren group or a `,`/`{` closes,
+// then the first full type after the name is read. '' when the type cannot be
+// told, so the caller falls back to the FileFacts bare type.
+fn anon_param_written_type(lines []string, decl_line int, decl_col int, name string) string {
+	if decl_line < 0 || decl_line >= lines.len {
+		return ''
+	}
+	after := decl_col + name.len
+	text := if after <= lines[decl_line].len {
+		lines[decl_line][after..].trim_space()
+	} else {
+		''
+	}
+	if text == '' {
+		return ''
+	}
+	mut cut := text.len
+	mut depth := 0
+	for i in 0 .. text.len {
+		c := text[i]
+		if c == `(` {
+			depth++
+		} else if c == `)` && depth > 0 {
+			depth--
+		} else if (c == `)` || c == `,` || c == `{`) && depth == 0 {
+			cut = i
+			break
+		}
+	}
+	typ, _ := type_at(text[..cut], 0)
+	return typ
 }
 
 // written_declaration_type returns the type that the right-hand side of a
@@ -1516,7 +1553,7 @@ fn (mut app App) source_signature_fallback(uri string, position Position) ?Signa
 }
 
 // source_signature_fallback_indexed is the index-only half of
-// source_signature_fallback for the preflight phase: it never spawns the
+// source_signature_fallback as a lightweight pre-flight: it never spawns the
 // compiler. Unresolved calls defer to the async worker instead of blocking
 // the request loop on a compiler lookup the worker would repeat.
 fn (mut app App) source_signature_fallback_indexed(uri string, position Position) ?SignatureHelp {
@@ -1559,8 +1596,8 @@ fn (mut app App) signature_for_indexed_location(location Location, name string, 
 // done reports whether the index fully answered the request; resp is only
 // meaningful when done is true.
 struct IndexedPhase {
-	done bool
-	resp Response
+	done       bool
+	resp       Response
 	completion ?PendingCompletion
 }
 
@@ -1776,7 +1813,6 @@ fn (mut app App) operation_at_pos_native(method Method, request Request) Respons
 		}
 	}
 
-
 	// Resolve declarations from VLS's authoritative source index before reaching
 	// for a compiler `-line-info` query. Free functions and top-level declarations
 	// do not require receiver type inference, so this path is both deterministic
@@ -1975,10 +2011,10 @@ fn (plan &PendingCompletion) response(id int, extra []Detail) Response {
 	matches := if plan.query == '' { items } else { completion_matches(items, plan.query) }
 	budgeted, truncated := apply_completion_budget(matches)
 	return Response{
-		id: id
+		id:     id
 		result: CompletionList{
 			is_incomplete: truncated || plan.imports_pending
-			items: completion_items_with_resolve_data(plan.uri, plan.position, budgeted)
+			items:         completion_items_with_resolve_data(plan.uri, plan.position, budgeted)
 		}
 	}
 }
@@ -2105,8 +2141,8 @@ fn (mut app App) indexed_completions(uri string, position Position, queries ...s
 						module_result := app.get_imported_module_member_completions(module_path, os.dir(uri_to_path(uri)))
 						return IndexedCompletionResult{
 							conditional_labels: module_result.conditional_labels
-							items:        module_result.items
-							use_compiler: module_result.use_compiler
+							items:              module_result.items
+							use_compiler:       module_result.use_compiler
 						}
 					}
 				}
@@ -2209,10 +2245,10 @@ fn (mut app App) indexed_completions(uri string, position Position, queries ...s
 		}
 	}
 	return IndexedCompletionResult{
-		items:           details
+		items:              details
 		conditional_labels: module_result.conditional_labels
-		use_compiler:    module_result.use_compiler
-		imports_pending: imports_pending
+		use_compiler:       module_result.use_compiler
+		imports_pending:    imports_pending
 	}
 }
 
@@ -3475,15 +3511,39 @@ fn (mut app App) infer_binding_type_at_position(uri string, content string, rece
 	if use_line < 0 || use_line >= lines.len || use_position.char < 0 {
 		return ''
 	}
+	// Read the innermost visible binding of `receiver` from FileFacts (column-aware
+	// scope resolution) instead of the text heuristics. facts_byte_col is the byte
+	// column the FileFacts decl columns are expressed in.
 	mut has_active_binding := false
 	mut active_binding := LocalBinding{}
-	bindings := app.local_scope_bindings_in_lines(lines, use_position)
-	for i := bindings.len - 1; i >= 0; i-- {
-		binding := bindings[i]
-		if binding.name == receiver {
-			has_active_binding = true
-			active_binding = binding
-			break
+	mut active_declaration_columns := map[int][]int{}
+	facts_byte_col := encoded_col_to_byte(lines[use_line], use_position.char, app.position_encoding)
+	// Cursor-local read (warm FileFacts or cheap text-scanner fallback) so a
+	// hover / type-inference request never forces a full-document build.
+	if b := app.cursor_binding_at(uri, content, receiver, use_line, facts_byte_col) {
+		has_active_binding = true
+		active_binding = LocalBinding{
+			name:   b.name
+			line:   b.decl_line
+			column: b.decl_col
+			// Only the anonymous parameters of a function literal (a closure's own
+			// `(x Listener)` signature) carry a type the textual written_binding_type
+			// could not read: it only scans a real function's header. Everything else
+			// (a real parameter, a receiver, a `:=` local) keeps the textual inference,
+			// so an inferred local like `value := missing_function(1)` never wins a
+			// wrong constructor type from the model. The closure's own written type
+			// keeps its sigils (`&`, `?`, `!`), which the bare FileFacts Binding.typ
+			// drops (`&Point` reduces to `Point`), so a `ptr &Point` hover stays
+			// `ptr &Point`; the bare type is only the fallback when none is written.
+			typ:    if b.anon {
+				a := anon_param_written_type(lines, b.decl_line, b.decl_col, b.name)
+				if a != '' { a } else { b.typ }
+			} else {
+				''
+			}
+		}
+		if b.decl_col >= 0 {
+			active_declaration_columns[b.decl_line] << b.decl_col
 		}
 	}
 	if !has_active_binding {
@@ -3500,10 +3560,16 @@ fn (mut app App) infer_binding_type_at_position(uri string, content string, rece
 	mut latest_declaration_line := -1
 	mut latest_binding_index := 0
 	mut latest_binding_count := 1
-	for i, raw_line in lines {
-		if i > use_line {
-			break
-		}
+	// The loop only ever sets `latest_*` on the active binding's own
+	// declaration line, and `header_start` is the enclosing function of that
+	// declaration. Bounding the scan to `active_binding.line` (instead of the
+	// far-ahead `use_line`) removes the O(use_line) sweep while keeping every
+	// result identical: no line after the declaration can change the binding's
+	// assignment, and the RHS continuation below starts a fresh scan state. A
+	// non-positive bound (binding declared before line 0) simply yields an empty
+	// scan, which is correct.
+	for i := 0; i <= active_binding.line; i++ {
+		raw_line := lines[i]
 		line := if i == use_line {
 			byte_col := encoded_col_to_byte(raw_line, use_position.char, app.position_encoding)
 			raw_line[..byte_col]
@@ -3731,8 +3797,26 @@ fn (mut app App) receiver_type_scope(uri string, content string, receiver_type s
 		// Nested-field inference stores the declaration file's full module path,
 		// which may not have an alias in the requesting file.
 		module_path := parse_import_aliases(content)[qualifier] or { qualifier }
-		dir := app.resolve_indexed_import_module_dir(module_path, os.dir(uri_to_path(uri)))
-		return dir, type_name, true, module_path.all_after_last('.')
+		work_dir := os.dir(uri_to_path(uri))
+		mut dir := app.resolve_indexed_import_module_dir(module_path, work_dir)
+		expected_module := module_path.all_after_last('.')
+		if dir == '' && work_dir != '' {
+			// No module directory: `import a` may be satisfied by a
+			// same-directory file whose name differs from its module name, so
+			// the module's types live in the current directory itself. Resolve
+			// to `work_dir` only when it holds an indexed file of that module;
+			// consumers later filter entries by `expected_module`. (The consumer
+			// that walks the directory shallow-indexes it, so an unindexed
+			// fresh-session sibling is still discovered.)
+			for indexed_uri in app.indexed_uris_in_dir(work_dir) {
+				entry := app.symbol_index[indexed_uri] or { continue }
+				if entry.module_name == expected_module || entry.module_name == module_path {
+					dir = work_dir
+					break
+				}
+			}
+		}
+		return dir, type_name, true, expected_module
 	}
 	return os.dir(uri_to_path(uri)), normalized_type, false, indexed_module_name(content)
 }
@@ -4116,6 +4200,15 @@ fn (mut app App) indexed_struct_field_completions_visited(uri string, content st
 					if detail.label !in seen_items {
 						items << detail
 						seen_items[detail.label] = true
+					}
+					// A field whose declared type is an anonymous inline
+					// struct/union body has no indexed top-level type; attribute
+					// its type to the body's module-qualified synthetic name so a
+					// USE in another file types `owner.field` back to the body.
+					if synth := entry.anon_field_types['${type_name}.${field.name}'] {
+						field_types[detail.label] = synth
+						field_declared_types[detail.label] = synth
+						continue
 					}
 					field_source_type := struct_field_source_type(code_lines[field.range.start.line], field.name)
 					field_type := canonical_field_receiver_type(receiver_type, field_source_type,
@@ -5013,9 +5106,9 @@ fn (mut app App) get_imported_module_member_completions(module_path string, work
 		}
 	}
 	return IndexedModuleCompletionResult{
-		items:        items
+		items:              items
 		conditional_labels: conditional_labels
-		use_compiler: conditional_labels.len > 0 || items.len == 0
+		use_compiler:       conditional_labels.len > 0 || items.len == 0
 	}
 }
 
@@ -5287,13 +5380,19 @@ fn parse_module_member_completions_from_lines(lines []string, conditional_lines 
 				in_global_block = false
 				continue
 			}
-			if global_expression_depth == 0 && !public_only {
-				name := first_word(trimmed)
-				if is_valid_v_identifier_name(name) {
-					items << IndexedCompletion{
-						kind:      6 // CompletionItemKind.Variable
-						label:     name
-						detail:    '__global'
+			if global_expression_depth == 0 {
+				mut gname := first_word(trimmed)
+				global_is_pub := gname == 'pub'
+				if global_is_pub {
+					gname = first_word((trimmed[3..]).trim_space())
+				}
+				if !public_only || global_is_pub {
+					if is_valid_v_identifier_name(gname) {
+						items << IndexedCompletion{
+							kind:   6 // CompletionItemKind.Variable
+							label:  gname
+							detail: '__global'
+						}
 					}
 				}
 			}
@@ -5427,7 +5526,7 @@ fn parse_module_member_completions_from_lines(lines []string, conditional_lines 
 		}
 	}
 	return ParsedModuleCompletionIndex{
-		conditional_labels: conditional_labels
+		conditional_labels:     conditional_labels
 		items:                  items
 		has_conditional:        has_conditional
 		has_conditional_public: has_conditional_public
@@ -5503,7 +5602,8 @@ fn (mut app App) on_did_close(request Request) {
 		app.bump_generation(uri)
 	}
 	app.inlay_hint_cache.delete(uri)
-	app.forget_semantic_tokens(uri)
+	app.semantic_token_snapshots.delete(uri)
+	app.drop_sem_cache(uri)
 	if uri in app.open_files_versions {
 		app.open_files_versions.delete(uri)
 	}
@@ -5706,6 +5806,12 @@ fn (mut app App) apply_document_changes(params DidChangeTextDocumentParams) ?Not
 	}
 	app.bump_generation(uri)
 	app.invalidate_index_uri(uri) // symbols re-parsed lazily on next query
+	// Maintain the document model off the request path. `content` is the
+	// post-edit buffer; schedule a debounced background lex+facts+classify so the
+	// next semantic-token/facts request reads a warm model instead of re-deriving
+	// it synchronously. It mirrors the diagnostics scheduler's scheduling (debounce
+	// + generation cancel) and is a no-op when no scheduler is installed.
+	app.schedule_sem_model(uri, content)
 	if app.finish_diagnostics_project_schedule(diagnostics_mutation, uri, content) {
 		return none
 	}
@@ -5965,7 +6071,7 @@ fn (mut app App) handle_workspace_symbol(request Request) Response {
 		if cached.generation == app.index_generation {
 			if matches := cached.refine(query) {
 				app.end_progress(token, '')
-				return Response{id: request.id, result: matches}
+				return Response{ id: request.id, result: matches }
 			}
 		}
 	}
@@ -7314,7 +7420,9 @@ fn (mut app App) find_indexed_source_definition(dir string, symbol string, activ
 	for open_uri, _ in app.open_files {
 		path := uri_to_path(open_uri)
 		if os.file_name(path) !in active_file_names
-			|| !same_index_dir(os.dir(path), lexical_index_path(dir), normalized_dir) { continue }
+			|| !same_index_dir(os.dir(path), lexical_index_path(dir), normalized_dir) {
+			continue
+		}
 		entry := app.symbol_index[open_uri] or { continue }
 		if entry.module_name != expected_module { continue }
 		for sym in entry.symbols() {
@@ -7459,7 +7567,7 @@ fn (mut app App) cached_definition_symbols(key string, dir string, expected_modu
 	}
 	app.evict_definition_cache()
 	app.definition_cache[key] = DefinitionCache{
-		open_uris: app.open_files.keys()
+		open_uris:  app.open_files.keys()
 		generation: generation
 		by_symbol:  by_symbol
 	}
@@ -7491,10 +7599,10 @@ fn (app &App) local_navigation_target(uri string, lines []string, position Posit
 		return none
 	}
 	return Location{
-		uri: uri
+		uri:   uri
 		range: LSPRange{
 			start: Position{binding.line, start_col}
-			end: Position{binding.line, end_col}
+			end:   Position{binding.line, end_col}
 		}
 	}
 }
@@ -9216,6 +9324,13 @@ fn scan_declarations(code_lines []string) []SourceDeclaration {
 			name := first_word(stripped[10..])
 			if name != '' {
 				symbols << SourceDeclaration{name, sym_kind_interface, i}
+				// Enter the interface body if the opening brace is on the same
+				// line, so its members are collected as fields like a struct's.
+				if line.contains('{') && !line.contains('}') {
+					in_struct = true
+					in_enum = false
+					in_struct_attribute = false
+				}
 			}
 		} else if stripped.starts_with('const ') {
 			name := extract_const_name(stripped[6..])
@@ -10181,8 +10296,8 @@ fn (mut app App) collect_module_completions(current_file_uri string, working_dir
 	}
 	result := IndexedModuleCompletionResult{
 		conditional_labels: conditional_labels
-		items:        items
-		use_compiler: has_conditional
+		items:              items
+		use_compiler:       has_conditional
 	}
 	app.evict_module_completions_cache()
 	app.module_completions_cache[cache_key] = ModuleCompletionsCache{

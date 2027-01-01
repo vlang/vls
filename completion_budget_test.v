@@ -89,7 +89,9 @@ fn test_optional_imports_return_after_local_completion() {
 fn test_compiler_completion_reuse_requires_same_position_and_revisions() {
 	uri := 'file:///example.v'
 	mut app := &App{
-		open_files: {uri: 'module main'}
+		open_files:               {
+			uri: 'module main'
+		}
 		last_compiler_completion: CompilerCompletion{
 			uri:       uri
 			line_info: '1:3'
@@ -121,7 +123,9 @@ fn test_conditional_completion_filters_before_truncating() {
 	uri := path_to_uri(path)
 	mut app := &App{
 		received_initialize: true
-		open_files:          {uri: content}
+		open_files:          {
+			uri: content
+		}
 	}
 	defer { app.stop_index_refresh() }
 	position := Position{ line: content.split_into_lines().index('\twant'), char: 5 }

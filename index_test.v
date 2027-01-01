@@ -918,6 +918,100 @@ fn test_extract_identifier_occurrences_skips_rune_literals() {
 	assert occ['ch'].len == 2
 }
 
+// test_extract_malformed_unterminated_never_panics (review C12) feeds inputs
+// whose lexical tokens can report a line index the split-into-lines view does
+// not contain (an unterminated construct straddling a trailing line). The
+// reference-index tokenizer must degrade gracefully -- skip that occurrence --
+// instead of indexing past `lines.len` and panicking the server. Every
+// returned occurrence must keep its line inside [0, split_into_lines().len);
+// that invariant is what the guards in index.v and rename.v protect.
+fn test_extract_identifier_occurrences_malformed_unterminated_degrades() {
+	mut app := index_test_app()
+	contents := [
+		'module main\n',
+		'module main',
+		'fn main() {\n',
+		"fn main() {\n\tx := 'unterminated\n}\n",
+		'/* unterminated\nfn x() {}\n',
+		'module main\nfn main() {\n\tprintln(',
+		'module main\n\nfn main() {\n\tprintln("\n\tprintln(\\")\n}\n',
+		'module main\n\n\n\n',
+		'@[broken',
+		"'a\n'b\n",
+	]
+	for content in contents {
+		lines := content.split_into_lines()
+		occ := extract_identifier_occurrences(content, .utf8)
+		for name, positions in occ {
+			for p in positions {
+				assert p.line >= 0 && p.line < lines.len, 'occurrence ${name} line ${p.line} outside [0, ${lines.len}) for malformed input: ${content}'
+			}
+		}
+		// The index occurrence-caching path must degrade the same way.
+		uri := 'file:///tmp/malformed_${content.hash()}.v'
+		app.open_files[uri] = content
+		cached := app.occurrences_for(uri)
+		for name, positions in cached {
+			for p in positions {
+				assert p.line >= 0 && p.line < lines.len, 'cached occurrence ${name} line ${p.line} outside [0, ${lines.len}) for malformed input: ${content}'
+			}
+		}
+	}
+}
+
+// test_scoped_candidates_from_facts_skips_out_of_range_occurrence (review C12)
+// drives the rename/occurrence consumer with an occurrence whose line is outside
+// [0, split_into_lines().len). A malformed tokenizer output must not let
+// `lines[p.line]` index past the end and panic; the consumer must instead
+// discard the out-of-range occurrence and keep only in-bounds ones.
+fn test_scoped_candidates_from_facts_skips_out_of_range_occurrence() {
+	// An operator-overload body has scopes and bindings but no `facts.functions`
+	// record (fn_name is empty), so `first` stays -1 and the positions loop is not
+	// shielded by function-extent narrowing: an out-of-range occurrence reaches
+	// `lines[p.line]` directly and must be discarded, not indexed past the end.
+	content := 'module main
+
+type Vec []int
+
+fn (a Vec) + (b Vec) Vec {
+	r := a
+	return r
+}
+'
+	lines := content.split_into_lines()
+	lexed, _ := lex_v_source(content)
+	facts := build_file_facts(lines, lexed)
+	mut app := App{
+		position_encoding: .utf8
+		open_files:        map[string]string{}
+		sem_doc_cache:     map[string]SemDocCache{}
+	}
+	uri := 'file:///tmp/rename_guard.v'
+	app.sem_doc_cache[uri] = SemDocCache{
+		fingerprint: content.hash()
+		local:       StageLocal{ lines: lines, facts: facts }
+	}
+	// Anchor at the `r` on its declaration line (byte column 1).
+	anchor := Location{
+		uri:   uri
+		range: LSPRange{
+			start: Position{ line: 5, char: 1 }
+			end:   Position{ line: 5, char: 2 }
+		}
+	}
+	positions := [
+		TokenOccurrence{ line: 999, start_char: 0, end_char: 1 }, // out of range
+		TokenOccurrence{ line: 6, start_char: 7, end_char: 8 }, // the `r` in `return r`
+	]
+	result := app.scoped_candidates_from_facts('r', uri, content, positions, anchor) or {
+		// Fallback / cold-facts path: the consumer degraded to none -- still graceful.
+		return
+	}
+	for oc in result {
+		assert oc.line >= 0 && oc.line < lines.len, 'rename consumer kept out-of-range occurrence line ${oc.line}'
+	}
+}
+
 fn test_occurrences_for_caches_by_fingerprint() {
 	mut app := index_test_app()
 	uri := 'file:///tmp/occ.v'

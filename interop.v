@@ -3544,10 +3544,10 @@ fn (mut app App) line_info_unavailable_result(method Method, path string, line_i
 // the loop never blocks on a compiler run.
 struct LineInfoJob {
 mut:
-	snapshot &App
-	method   Method
-	request  Request
-	cancel   &CancelFlag
+	snapshot   &App
+	method     Method
+	request    Request
+	cancel     &CancelFlag
 	completion ?PendingCompletion
 }
 
@@ -3666,6 +3666,10 @@ fn (mut app App) finish_line_info_request(method Method, request Request, comple
 fn run_async_line_info_job(job LineInfoJob) {
 	defer {
 		job.snapshot.line_info_workers.done()
+		// The handler ran on this worker for the whole goroutine's lifetime;
+		// release the live-request mark the dispatch loop handed to it (the
+		// shared &RequestsInFlight is copied by reference onto the snapshot).
+		job.snapshot.request_in_flight_leave()
 	}
 	mut snap := job.snapshot
 	trace := os.getenv('VLS_PERF_LOG') != ''
@@ -3691,8 +3695,8 @@ fn run_async_line_info_job(job LineInfoJob) {
 	snap.write_response(resp)
 	if trace {
 		elapsed_ms := time.now().unix_milli() - started_ms
-		snap.send_log_message('worker method=${job.method.str()} elapsed_ms=${elapsed_ms} '
-			+ 'id=${snap.current_request_raw_id}', 4)
+		snap.send_log_message('worker method=${job.method.str()} elapsed_ms=${elapsed_ms} ' +
+			'id=${snap.current_request_raw_id}', 4)
 	}
 }
 
@@ -3777,7 +3781,12 @@ fn (app &App) should_dispatch_async_line_info() bool {
 // pileup when many compiler runs hang at once.
 const max_async_line_info_workers = 8
 
-fn (mut app App) dispatch_async_line_info(method Method, request Request, completion ?PendingCompletion) {
+// dispatch_async_line_info runs a line-info request on a background worker. It
+// returns true when the handler was handed to the worker goroutine (and the
+// caller must defer its requests-in-flight leave to that goroutine's lifetime),
+// or false when it ran synchronously (worker cap reached) and the caller owns
+// the leave.
+fn (mut app App) dispatch_async_line_info(method Method, request Request, completion ?PendingCompletion) bool {
 	app.purge_finished_line_info()
 	mut in_flight := 0
 	for raw_id in app.line_info_cancels.keys() {
@@ -3789,7 +3798,7 @@ fn (mut app App) dispatch_async_line_info(method Method, request Request, comple
 	if in_flight >= max_async_line_info_workers {
 		resp := app.finish_line_info_request(method, request, completion)
 		app.write_response_or_cancelled(request.id, resp)
-		return
+		return false
 	}
 	flag := &CancelFlag{}
 	app.line_info_cancels[app.current_request_raw_id] = flag
@@ -3813,6 +3822,7 @@ fn (mut app App) dispatch_async_line_info(method Method, request Request, comple
 		cancel:     flag
 		completion: completion
 	})
+	return true
 }
 
 // compiler_hover is the hover that the compiler's hv^ mode printed as `output`,

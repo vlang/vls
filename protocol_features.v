@@ -86,6 +86,7 @@ fn (mut app App) handle_semantic_tokens_delta(request Request) Response {
 		return Response{ id: request.id, result: 'null' }
 	}
 	previous := app.semantic_token_snapshots[params.text_document.uri] or { SemanticTokenSnapshot{} }
+	app.ensure_index_scope_for_request(app.index_scope_for_uri(params.text_document.uri))
 	full := app.handle_semantic_tokens(Request{
 		id:     request.id
 		params: json2.encode(SemanticTokensParams{ text_document: params.text_document })

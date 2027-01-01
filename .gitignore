@@ -1,5 +1,7 @@
 #General
 vls
+*.exe
+*.exe.manifest
 
 #MacOS
 .DS_Store
@@ -17,4 +19,3 @@ vls
 **/out/
 **/*.tsbuildinfo
 **/*.vsix
-vls.exe

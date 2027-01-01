@@ -197,7 +197,7 @@ fn test_feature_config_semantic_handlers_apply_full_syntax_none_and_mode_change_
 	full_types := feature_config_test_token_types(full.data)
 	assert sem_tok_type in full_types
 	assert sem_tok_function in full_types
-	assert sem_tok_property in full_types
+	assert sem_tok_field in full_types
 	app.apply_editor_configuration('{"settings":{"semanticTokens":"syntax"}}')
 	syntax_delta_response := app.handle_semantic_tokens_delta(Request{
 		params: json2.encode(SemanticTokensDeltaParams{

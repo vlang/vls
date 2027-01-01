@@ -279,3 +279,71 @@ fn (app &App) completion_entries(uri string, entry IndexEntry) []IndexedCompleti
 	return parse_module_member_completions_from_lines(lines, conditional_lines_from_masked(lines),
 		false).items
 }
+
+// MemberFactsView is the field-mutability, anon-field-type, and symbol material
+// that member/interface resolution needs. It is populated for a full IndexEntry
+// directly and materialized from source for a compact outline entry, mirroring
+// completion_entries so a compact entry never drops these facts on the resolve
+// path.
+struct MemberFactsView {
+	member_mutability map[string]bool
+	anon_field_types  map[string]string
+	doc_symbols       []DocumentSymbol
+}
+
+// MemberFactsCacheEntry is one cached materialization of a compact entry's
+// member facts. The content fingerprint is stored alongside so member_facts
+// can serve a cached view only while the live index entry still matches it;
+// any file edit re-keys the cache and the view is rebuilt once.
+struct MemberFactsCacheEntry {
+	fingerprint int
+	view        MemberFactsView
+}
+
+// member_facts materializes the member facts an indexed entry holds. A compact
+// outline entry stores only the outline, so its member_mutability / anon map /
+// doc_symbols are rebuilt from source on demand (guarded by the fingerprint so
+// a changed file never shadows the entry). The compact rebuild is memoized per
+// (uri, fingerprint): building it does a full re-parse (lex, facts, anon index)
+// that `build_app_resolve_ctx` used to repeat for every sibling and imported
+// file on every request, so the same unchanged file no longer pays it more than
+// once per content fingerprint. A full entry is returned as-is.
+fn (mut app App) member_facts(uri string, entry IndexEntry) MemberFactsView {
+	if !entry.compact {
+		return MemberFactsView{
+			member_mutability: entry.member_mutability
+			anon_field_types:  entry.anon_field_types
+			doc_symbols:       entry.doc_symbols
+		}
+	}
+	if cached := app.member_facts_cache[uri] {
+		if cached.fingerprint == entry.fingerprint {
+			return cached.view
+		}
+	}
+	content := app.index_source_for(uri) or {
+		return MemberFactsView{}
+	}
+	if content.hash() != entry.fingerprint {
+		return MemberFactsView{}
+	}
+	lines := content.split_into_lines()
+	syms := entry.symbols()
+	mut member_mutability := build_member_mutability(lines, syms)
+	lexed, _ := lex_v_source(content)
+	facts := build_file_facts(lines, lexed)
+	anon := facts_anon_index(facts)
+	for k, v in anon.member_mut {
+		member_mutability[k] = v
+	}
+	view := MemberFactsView{
+		member_mutability: member_mutability
+		anon_field_types:  anon.field_type
+		doc_symbols:       syms
+	}
+	app.member_facts_cache[uri] = MemberFactsCacheEntry{
+		fingerprint: entry.fingerprint
+		view:        view
+	}
+	return view
+}
