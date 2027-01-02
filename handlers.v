@@ -5,6 +5,7 @@ module main
 import os
 import json2
 import time
+import term
 import v.pref
 
 const v_keywords = ['asm', 'as', 'assert', 'atomic', 'break', 'const', 'continue', 'defer', 'dump',
@@ -5502,6 +5503,7 @@ fn (mut app App) on_did_close(request Request) {
 		app.bump_generation(uri)
 	}
 	app.inlay_hint_cache.delete(uri)
+	app.format_failures.delete(uri)
 	app.forget_semantic_tokens(uri)
 	if uri in app.open_files_versions {
 		app.open_files_versions.delete(uri)
@@ -8219,14 +8221,51 @@ fn restore_line_endings(original string, formatted string) string {
 	return formatted.replace('\n', '\r\n')
 }
 
+// temp_path_spellings lists the ways `v fmt`, run in `work_dir`, may name `temp_file`,
+// longest first. Diagnostics name the resolved path, relative to the working
+// directory when the file is inside it.
+fn temp_path_spellings(temp_file string, work_dir string) []string {
+	resolved := os.real_path(temp_file)
+	// A root directory already ends with the separator.
+	work_prefix := work_dir.trim_right(os.path_separator) + os.path_separator
+	mut spellings := []string{}
+	for path in [resolved, temp_file, resolved.trim_string_left(work_prefix)] {
+		spellings << path
+		spellings << normalize_overlay_path(path)
+	}
+	return spellings
+}
+
+// format_failure_message describes a failed `v fmt` run on `temp_file` in terms of
+// the user's file, with the window/logMessage level to report it at: 3 (info) when
+// the source has a syntax error, 1 (error) when the formatter itself did not work.
+fn format_failure_message(result os.Result, temp_file string, user_path string) (string, int) {
+	if result.exit_code == compiler_exit_timeout {
+		return 'formatting failed: v fmt timed out after ${resolve_compiler_timeout_ms()}ms on ${user_path} (set VLS_TIMEOUT_MS to change the limit)', 1
+	}
+	mut output := term.strip_ansi(result.output).trim_space()
+	spellings := temp_path_spellings(temp_file, os.getwd())
+	rejected := parse_v_check_diagnostics(output, '').any(it.level == 'error'
+		&& it.path in spellings)
+	for path in spellings {
+		output = output.replace(path, user_path)
+	}
+	if rejected {
+		return 'formatting failed: ${output}', 3
+	}
+	return 'formatting failed: v fmt exited with code ${result.exit_code} on ${user_path}: ${output}', 1
+}
+
 fn (mut app App) formatted_source(uri string, content string) ?string {
 	compiler := compiler_fingerprint()
 	if cached := app.format_cache[uri] {
 		if cached.compiler == compiler && cached.input == content {
+			app.format_failures.delete(uri)
 			return cached.formatted
 		}
 	}
-	temp_file := make_unique_temp_path('vls_fmt', uri_to_path(uri))
+	real_path := uri_to_path(uri)
+	temp_file := make_unique_temp_path('vls_fmt', real_path)
 	os.write_file(temp_file, content) or {
 		log('Failed to write temp file for formatting: ${err}')
 		return none
@@ -8238,16 +8277,21 @@ fn (mut app App) formatted_source(uri string, content string) ?string {
 	// With -w flag, v fmt writes the formatted content back to the temp file.
 	// Read from there instead of relying on stdout capture, which is
 	// unreliable on Windows MSYS2.
-	result := run_v_fmt(temp_file)
+	result := run_v_argv(build_v_fmt_args(temp_file), '')
 
 	if result.exit_code != 0 {
-		msg := 'v fmt failed with code ${result.exit_code}: ${result.output}'
+		msg, level := format_failure_message(result, temp_file, real_path)
 		log(msg)
 		// A silent empty edit list is indistinguishable from "already formatted"
-		// to the client, so report the failure on the LSP log channel.
-		app.send_log_message('formatting failed: ${msg}', 1)
+		// to the client, so report the failure on the LSP log channel,
+		// once while repeated saves keep failing the same way.
+		if app.format_failures[uri] != msg {
+			app.format_failures[uri] = msg
+			app.send_log_message(msg, level)
+		}
 		return none
 	}
+	app.format_failures.delete(uri)
 
 	// `v fmt` always writes LF, including on Windows, so a CRLF document comes
 	// back with every CR stripped. Returning that verbatim would rewrite the whole

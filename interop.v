@@ -545,26 +545,7 @@ struct CompilerInlayHint {
 }
 
 fn build_v_fmt_args(temp_file string) []string {
-	return ['fmt', '-inprocess', '-w', temp_file]
-}
-
-// run_v_fmt prefers the lower-latency `-inprocess` formatter and falls back to
-// the standalone `v fmt -w` invocation when it fails (for example on older V
-// releases without `-inprocess`, or when its first-run compilation times out).
-// Both attempts' diagnostics are returned if the fallback also fails.
-fn run_v_fmt(temp_file string) os.Result {
-	inprocess := run_v_argv(build_v_fmt_args(temp_file), '')
-	if inprocess.exit_code == 0 {
-		return inprocess
-	}
-	fallback := run_v_argv(['fmt', '-w', temp_file], '')
-	if fallback.exit_code == 0 {
-		return fallback
-	}
-	return os.Result{
-		exit_code: fallback.exit_code
-		output:    'inprocess: ${inprocess.output}\nfallback: ${fallback.output}'
-	}
+	return ['fmt', '-w', temp_file]
 }
 
 // build_v_run_args builds the compiler arguments used by the Run Main code lens.

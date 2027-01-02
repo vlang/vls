@@ -204,6 +204,7 @@ mut:
 	module_completions_cache            map[string]ModuleCompletionsCache // merged per-directory module completions
 	definition_cache                    map[string]DefinitionCache        // symbol -> declarations, per scope
 	format_cache                        map[string]FormatCacheEntry       // formatter answer by source and compiler
+	format_failures                     map[string]string                 // last reported formatting failure per open document
 	fuzzy_symbols_cache                 FuzzySymbolsCache                 // prepared fuzzy keys per index generation
 	fuzzy_uri_cache                     map[string]FuzzyUriSymbols        // per-file prepared keys by content fingerprint
 	semantic_token_snapshots            map[string]SemanticTokenSnapshot
