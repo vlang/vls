@@ -627,7 +627,7 @@ fn test_build_v_check_args_single_no_shell_injection() {
 
 fn test_build_v_fmt_args_passes_temp_file_literally() {
 	args := build_v_fmt_args('/tmp/fmt file.v')
-	assert args == ['fmt', '-inprocess', '-w', '/tmp/fmt file.v']
+	assert args == ['fmt', '-w', '/tmp/fmt file.v']
 }
 
 fn test_build_v_run_args_targets_containing_module() {

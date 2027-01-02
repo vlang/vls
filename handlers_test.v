@@ -19461,6 +19461,167 @@ fn test_module_declaration_location_resolves_import_from_project_vlib() {
 	assert location.range.start.line == 0, 'the jump lands on the module line'
 }
 
+fn formatting_request(uri string) Request {
+	return Request{
+		id:      1
+		method:  'textDocument/formatting'
+		jsonrpc: '2.0'
+		params:  json2.encode(Params{
+			text_document: TextDocumentIdentifier{
+				uri: uri
+			}
+		},
+			escape_unicode: true
+		)
+	}
+}
+
+// formatting_log_messages returns the window/logMessage notifications sent so far.
+fn formatting_log_messages(app &App) []LogMessageParams {
+	mut messages := []LogMessageParams{}
+	for data in app.captured_output {
+		if !data.contains('"window/logMessage"') {
+			continue
+		}
+		params := data.all_after('"params":').all_before_last('}')
+		messages << json2.decode[LogMessageParams](params) or {
+			assert false, 'bad log message ${data}: ${err}'
+			continue
+		}
+	}
+	return messages
+}
+
+fn test_handle_formatting_reports_syntax_error_in_the_users_file() {
+	mut app := create_test_app()
+	app.capture_output = true
+	defer {
+		cleanup_test_app(app)
+	}
+	test_file := os.join_path(app.temp_dir, 'sample.v')
+	uri := path_to_uri(test_file)
+	broken := 'fn main() {\n\tx := \n}\n'
+	app.open_files[uri] = broken
+	// Saving the same broken source again must not repeat the message.
+	for _ in 0 .. 2 {
+		response := app.handle_formatting(formatting_request(uri))
+		assert response.result is []TextEdit
+		assert (response.result as []TextEdit).len == 0
+	}
+	messages := formatting_log_messages(app)
+	assert messages.len == 1, messages.str()
+	assert messages[0].type_ == 3, messages.str()
+	assert messages[0].message.contains('${uri_to_path(uri)}:3:1: error: '), messages.str()
+	assert !messages[0].message.contains('\x1b'), messages.str()
+	assert !messages[0].message.contains('vls_fmt_'), messages.str()
+
+	// Once the document formats again, the same failure is news again.
+	app.open_files[uri] = 'fn main() {\n}\n'
+	app.handle_formatting(formatting_request(uri))
+	assert app.format_failures.len == 0
+	app.open_files[uri] = broken
+	app.handle_formatting(formatting_request(uri))
+	assert formatting_log_messages(app).len == 2
+	app.on_did_close(Request{
+		method: 'textDocument/didClose'
+		params: json2.encode(DidCloseTextDocumentParams{
+			text_document: TextDocumentIdentifier{
+				uri: uri
+			}
+		},
+			escape_unicode: true
+		)
+	})
+	assert app.format_failures.len == 0
+}
+
+fn test_handle_formatting_reports_missing_compiler_as_error() {
+	previous := os.getenv('VLS_V_COMMAND')
+	mut app := create_test_app()
+	app.capture_output = true
+	os.setenv('VLS_V_COMMAND', os.join_path(app.temp_dir, 'no-such-v-compiler'), true)
+	defer {
+		if previous == '' {
+			os.unsetenv('VLS_V_COMMAND')
+		} else {
+			os.setenv('VLS_V_COMMAND', previous, true)
+		}
+		cleanup_test_app(app)
+	}
+	uri := path_to_uri(os.join_path(app.temp_dir, 'sample.v'))
+	app.open_files[uri] = 'fn main(){println(1)}'
+	response := app.handle_formatting(formatting_request(uri))
+	assert response.result is []TextEdit
+	assert (response.result as []TextEdit).len == 0
+	messages := formatting_log_messages(app)
+	assert messages.len == 1, messages.str()
+	assert messages[0].type_ == 1, messages.str()
+	assert messages[0].message.contains('formatting failed'), messages.str()
+	assert messages[0].message.contains('no-such-v-compiler'), messages.str()
+}
+
+fn test_format_failure_message_reports_timeout() {
+	msg, level := format_failure_message(os.Result{ exit_code: compiler_exit_timeout },
+		'/tmp/vls_fmt_1.v', '/work/a.v')
+	assert level == 1
+	assert msg.contains('timed out after ${resolve_compiler_timeout_ms()}ms'), msg
+	assert msg.contains('VLS_TIMEOUT_MS'), msg
+	assert msg.contains('/work/a.v'), msg
+}
+
+fn test_format_failure_message_replaces_relative_path() {
+	temp_file := os.join_path(os.real_path(os.getwd()), 'vls_fmt_1.v')
+	msg, level := format_failure_message(os.Result{
+		exit_code: 1
+		output:    'vls_fmt_1.v:3:1: error: unexpected token\n'
+	}, temp_file, '/work/a.v')
+	assert level == 3
+	assert msg == 'formatting failed: /work/a.v:3:1: error: unexpected token'
+}
+
+fn test_temp_path_spellings_cover_a_root_working_directory() {
+	temp_file := os.join_path(os.real_path(os.temp_dir()), 'vls_fmt_1.v')
+	root := temp_file.all_before(os.path_separator) + os.path_separator
+	relative := temp_file.all_after_first(os.path_separator)
+	assert relative in temp_path_spellings(temp_file, root)
+	work_dir := os.dir(temp_file)
+	assert 'vls_fmt_1.v' in temp_path_spellings(temp_file, work_dir)
+}
+
+fn test_handle_formatting_reports_syntax_error_in_an_untitled_buffer() {
+	mut app := create_test_app()
+	app.capture_output = true
+	defer {
+		cleanup_test_app(app)
+	}
+	uri := 'untitled:Untitled-1'
+	temp_file := os.join_path(os.temp_dir(), 'vls_fmt_1_Untitled-1.v')
+	msg, level := format_failure_message(os.Result{
+		exit_code: 1
+		output:    '${temp_file}:3:1: error: unexpected token\n'
+	}, temp_file, uri)
+	assert level == 3
+	assert msg == 'formatting failed: ${uri}:3:1: error: unexpected token'
+	$if !windows {
+		// The buffer's name holds a `:`, which a Windows temp file cannot.
+		app.open_files[uri] = 'fn main() {\n\tx := \n}\n'
+		app.handle_formatting(formatting_request(uri))
+		messages := formatting_log_messages(app)
+		assert messages.len == 1, messages.str()
+		assert messages[0].type_ == 3, messages.str()
+		assert messages[0].message.contains('${uri}:3:1: error: '), messages.str()
+		assert !messages[0].message.contains('vls_fmt_'), messages.str()
+	}
+}
+
+fn test_format_failure_message_keeps_formatter_crash_an_error() {
+	_, level := format_failure_message(os.Result{
+		exit_code: 1
+		output:    '/v/cmd/tools/vfmt.v:3:1: error: unknown module\n'
+	}, '/tmp/vls_fmt_1.v', '/work/a.v')
+	assert level == 1
+}
+
 fn test_struct_field_completion_inline_mut_modifier() {
 	mut app := create_test_app()
 	defer {
