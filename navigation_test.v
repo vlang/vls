@@ -172,6 +172,24 @@ fn test_implementation_checks_fields_and_mutability() {
 	assert locations[0].range.start.line == 5
 }
 
+fn test_implementation_reads_inline_field_modifiers() {
+	source := 'module main\ninterface Named {\nmut:\n\tname string\n\tage int\n}\nstruct Inline {\n\tmut name string\n\tpub mut age int\n}\nstruct LaterField {\n\tmut name string\n\tage int\n}\nstruct PublicOnly {\nmut:\n\tname string\n\tpub age int\n}\n'
+	mut app, dir := navigation_fixture({
+		'main.v': source
+	})
+	defer { os.rmdir_all(dir) or {} }
+	uri := path_to_uri(os.join_path(dir, 'main.v'))
+	position := navigation_test_position(source, 'Named', 2, app.position_encoding)
+	locations := app.implementation_locations_at(uri, position)
+	assert locations.map(it.range.start.line) == [6]
+	typ := app.navigation_named_type(uri, source, 'Inline') or { panic('missing struct') }
+	mut cache := map[string]NavigationShape{}
+	shape := app.navigation_shape(typ, mut cache, [])
+	assert !shape.members['name'].is_public
+	assert shape.members['age'].is_public
+	assert shape.members['age'].location.range.start == Position{ line: 8, char: 9 }
+}
+
 fn test_implementation_distinguishes_equal_type_names_in_other_modules() {
 	contracts := 'module contracts\npub struct Message {}\npub interface Consumer {\n\tconsume(message Message) int\n}\n'
 	implementations := 'module main\nimport contracts\nstruct Good {}\npub fn (g Good) consume(value contracts.Message) int { return 0 }\nstruct Message {}\nstruct Wrong {}\npub fn (w Wrong) consume(value Message) int { return 0 }\nfn use(value contracts.Consumer) {}\n'
