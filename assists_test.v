@@ -431,6 +431,29 @@ fn test_inline_variable_is_offered_as_a_quickfix_only() {
 	assert assists_test_action(mut app, uri, content, sel, ['refactor'], 'Inline variable') == none, 'a client asking only for refactors must not be sent a quick fix'
 }
 
+// AssistSsrProbe counts what a malformed-selection matrix offered and checked.
+struct AssistSsrProbe {
+mut:
+	offered int
+	checked int
+}
+
+// assists_test_check_ssr_action counts an offered SSR action and checks that
+// every edit it carries stays inside the document, whose last line is
+// `max_line`.
+fn assists_test_check_ssr_action(action CodeAction, uri string, max_line int, mut probe AssistSsrProbe) {
+	probe.offered++
+	edit := action.edit or { return }
+	edits := edit.changes[uri] or { return }
+	for e in edits {
+		probe.checked++
+		assert e.new_text != '', 'an edit must replace with something'
+		assert e.range.start.line >= 0 && e.range.end.line >= 0
+		assert e.range.start.char >= 0 && e.range.end.char >= 0
+		assert e.range.start.line <= max_line && e.range.end.line <= max_line, 'an edit must stay inside the document'
+	}
+}
+
 // The rule's own text matches its pattern, so a region searched from the
 // selection's start offers a rewrite of the comment that carries the rule and
 // destroys it. The region starts after the rule's line instead.
@@ -440,8 +463,8 @@ fn test_ssr_survives_malformed_selection_positions() {
 	// offered despite them must still stay inside the document.
 	content := 'module main\n\nfn main() {\n\tf(1) // f(\$a) ==>> g(\$a)\n\tf(2)\n}\n'
 	uri := 'file:///tmp/ssr_action/main.v'
-	mut offered := 0
-	mut checked := 0
+	max_line := content.split_into_lines().len - 1
+	mut probe := AssistSsrProbe{}
 	for enc in [PositionEncoding.utf8, PositionEncoding.utf16] {
 		for line in [-1, 0, 99] {
 			for chr in [-1, 0, 999] {
@@ -459,22 +482,32 @@ fn test_ssr_survives_malformed_selection_positions() {
 					}
 				}
 				if action := app.build_ssr_action(uri, content, sel, 'f(\$a) ==>> g(\$a)') {
-					offered++
-					edit := action.edit or { continue }
-					edits := edit.changes[uri] or { continue }
-					for e in edits {
-						checked++
-						assert e.new_text != '', 'an edit must replace with something'
-						assert e.range.start.line >= 0 && e.range.end.line >= 0
-						assert e.range.start.char >= 0 && e.range.end.char >= 0
-						assert e.range.start.line <= 5 && e.range.end.line <= 5, 'an edit must stay inside the document'
-					}
+					assists_test_check_ssr_action(action, uri, max_line, mut probe)
 				}
 			}
 		}
+		// A selection that starts in the document and ends past EOF is clamped
+		// to the document end, so it is the malformed range that still offers
+		// an action; its edits must stay inside too.
+		mut clamp_app := App{}
+		clamp_app.position_encoding = enc
+		clamp_app.open_files[uri] = content
+		clamped := LSPRange{
+			start: Position{
+				line: 0
+				char: 0
+			}
+			end:   Position{
+				line: 99
+				char: 0
+			}
+		}
+		if action := clamp_app.build_ssr_action(uri, content, clamped, 'f(\$a) ==>> g(\$a)') {
+			assists_test_check_ssr_action(action, uri, max_line, mut probe)
+		}
 	}
-	assert offered >= 1, 'the matrix offered nothing, so it tested nothing'
-	assert checked >= 1, 'no edit was inspected'
+	assert probe.offered >= 1, 'the matrix offered nothing, so it tested nothing'
+	assert probe.checked >= 1, 'no edit was inspected'
 }
 
 fn test_ssr_survives_an_inverted_selection() {
