@@ -44,11 +44,28 @@ fn (entry IndexEntry) condition_at(line int) CompileTimeCondition {
 	return entry.conditional_lines[line] or { CompileTimeCondition.none }
 }
 
-// V's string.is_ascii() rejects tabs and line breaks. These still use one
-// unit in every LSP encoding, as do all other seven-bit bytes.
+// source_has_single_unit_bytes reports whether every byte of `content` is
+// seven-bit, and so takes one unit in every LSP encoding. V's string.is_ascii()
+// does not fit: it rejects tabs and line breaks.
 fn source_has_single_unit_bytes(content string) bool {
-	for c in content {
-		if c >= 128 { return false }
+	// Eight bytes per step, one mask test for the high bit of every byte.
+	// A plain V loop, unlike the simd module, is fast with every C compiler
+	// (with tcc the simd module falls back to slower scalar code).
+	mut i := 0
+	for i + 8 <= content.len {
+		mut word := u64(0)
+		// The loop condition keeps all eight bytes inside `content`; copying
+		// them avoids an unaligned u64 read.
+		unsafe { vmemcpy(&word, content.str + i, 8) }
+		if word & u64(0x8080808080808080) != 0 {
+			return false
+		}
+		i += 8
+	}
+	for ; i < content.len; i++ {
+		if content[i] >= 128 {
+			return false
+		}
 	}
 	return true
 }

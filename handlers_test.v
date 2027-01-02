@@ -16060,6 +16060,11 @@ fn test_cov_line_offsets_and_position_mapping() {
 	assert line_start_offsets('a\nb\nc') == [0, 2, 4], 'lf offsets'
 	assert line_start_offsets('a\r\nb') == [0, 3], 'crlf offsets'
 	assert line_start_offsets('a\rb') == [0, 2], 'cr offsets'
+	assert line_start_offsets('') == [0], 'empty content'
+	assert line_start_offsets('abc') == [0], 'no terminator'
+	assert line_start_offsets('a\n') == [0, 2], 'trailing lf starts an empty last line'
+	assert line_start_offsets('\r\n\r\n') == [0, 2, 4], 'consecutive crlf'
+	assert line_start_offsets('\r\r\n\n') == [0, 1, 3, 4], 'mixed terminators'
 	starts := line_start_offsets('ab\ncd')
 	assert line_text_without_terminator('ab\ncd', starts, 0) == 'ab', 'first line text'
 	assert line_text_without_terminator('ab\ncd', starts, 1) == 'cd', 'last line text'

@@ -6019,28 +6019,39 @@ fn (mut app App) handle_workspace_symbol(request Request) Response {
 	}
 }
 
-// Helper to apply an incremental change to the document content
 // line_start_offsets returns the byte offset at which each line begins,
 // treating \n, \r\n, and \r as line terminators (LSP §3 treats all three as
 // valid). The returned slice always has at least one entry (offset 0).
+// The two memchr-backed searches are advanced incrementally: re-searching an
+// absent terminator from every line start would rescan the whole tail per line
+// and turn LF-only files quadratic.
 fn line_start_offsets(content string) []int {
 	mut offsets := [0]
 	mut i := 0
+	mut nl := content.index_after_('\n', 0)
+	mut cr := content.index_after_('\r', 0)
 	for i < content.len {
-		c := content[i]
-		if c == `\n` {
-			offsets << i + 1
-			i++
-		} else if c == `\r` {
-			if i + 1 < content.len && content[i + 1] == `\n` {
-				offsets << i + 2
-				i += 2
-			} else {
-				offsets << i + 1
-				i++
-			}
+		if nl >= 0 && nl < i {
+			nl = content.index_after_('\n', i)
+		}
+		if cr >= 0 && cr < i {
+			cr = content.index_after_('\r', i)
+		}
+		mut next := -1
+		if nl >= 0 && (cr < 0 || nl < cr) {
+			next = nl
+		} else if cr >= 0 {
+			next = cr
+		}
+		if next < 0 {
+			break
+		}
+		if content[next] == `\r` && next + 1 < content.len && content[next + 1] == `\n` {
+			offsets << next + 2
+			i = next + 2
 		} else {
-			i++
+			offsets << next + 1
+			i = next + 1
 		}
 	}
 	return offsets
