@@ -94,8 +94,7 @@ fn mcp_install_config() string {
 // App represents the context of the server during its lifetime.
 @[heap]
 pub struct App {
-	cur_mod string = 'main'
-	exit    bool   = os.args.contains('exit')
+	exit bool = os.args.contains('exit')
 mut:
 	text                                        string            // Current file content
 	open_files                                  map[string]string // Map of file URI to file content
@@ -106,8 +105,8 @@ mut:
 	capture_output                              bool              // Test hook: capture outbound transport messages instead of writing
 	captured_output                             []string          // Test hook buffer for outbound transport messages
 	suppress_lsp_output                         bool
-	supports_dynamic_watched_files_registration bool   // Client supports dynamic workspace watcher registration
-	supports_work_done_progress                 bool   // Client supports window/workDoneProgress + $/progress
+	supports_dynamic_watched_files_registration bool // Client supports dynamic workspace watcher registration
+	supports_work_done_progress                 bool // Client supports window/workDoneProgress + $/progress
 	supports_completion_snippets                bool
 	sent_watched_files_registration             bool   // client/registerCapability watcher registration was sent
 	watched_files_registration_id               string // Raw id of the watcher registration request, to match its response
@@ -204,6 +203,7 @@ mut:
 	module_completions_cache            map[string]ModuleCompletionsCache // merged per-directory module completions
 	definition_cache                    map[string]DefinitionCache        // symbol -> declarations, per scope
 	format_cache                        map[string]FormatCacheEntry       // formatter answer by source and compiler
+	format_failures                     map[string]string                 // last reported formatting failure per open document
 	fuzzy_symbols_cache                 FuzzySymbolsCache                 // prepared fuzzy keys per index generation
 	fuzzy_uri_cache                     map[string]FuzzyUriSymbols        // per-file prepared keys by content fingerprint
 	semantic_token_snapshots            map[string]SemanticTokenSnapshot
@@ -219,6 +219,7 @@ mut:
 	configuration_dirty                 bool
 	did_request_workspace_configuration bool
 	vdoc_index                          &VDocIndexCache = &VDocIndexCache{}
+	source_index_cache_stats            PerfCacheStats
 }
 
 // Active files with full entries also need a searchable outline.
@@ -1465,8 +1466,8 @@ fn (mut app App) handle_requests[T](mut reader T) {
 					elapsed_ms := time.now().unix_milli() - started_ms
 					queue_ms := started_ms - message.received_ms
 					path := if phased.done { 'index' } else { 'fallback' }
-					app.send_log_message('request loop method=${method.str()} elapsed_ms=${elapsed_ms} '
-						+ 'queue_ms=${queue_ms} path=${path} id=${message.raw_id}', 4)
+					app.send_log_message('request loop method=${method.str()} elapsed_ms=${elapsed_ms} ' +
+						'queue_ms=${queue_ms} path=${path} id=${message.raw_id}', 4)
 				}
 			}
 			.references {

@@ -70,6 +70,17 @@ fn source_index_parse(task SourceIndexParseTask) SourceIndexParseResult {
 	return SourceIndexParseResult{ uri: task.uri, record: SourceIndexDiskCache{ ...expected, entry: entry } }
 }
 
+fn source_index_parse_into(task SourceIndexParseTask, mut stats PerfCacheStats) SourceIndexParseResult {
+	fingerprint := task.content.hash()
+	expected := source_index_cache_record(task.root, task.path, task.content, task.encoding,
+		IndexEntry{ fingerprint: fingerprint }, task.parser_version)
+	if entry := source_index_cache_load_tracked(task.cache_directory, expected, mut stats) {
+		return SourceIndexParseResult{ uri: task.uri, record: SourceIndexDiskCache{ ...expected, entry: entry }, cache_hit: true }
+	}
+	entry := build_index_entry(task.content, task.encoding, fingerprint)
+	return SourceIndexParseResult{ uri: task.uri, record: SourceIndexDiskCache{ ...expected, entry: entry } }
+}
+
 fn source_index_state(record SourceIndexDiskCache) SourceIndexSourceState {
 	return SourceIndexSourceState{ path: record.source_path, hash: record.source_hash, size: record.source_size }
 }
@@ -161,13 +172,16 @@ fn run_source_index_pipeline(job IndexRefreshJob, files []string, mut result Ind
 		}
 	}
 	if pending.len > 0 { source_index_finish_batch(pool, pending, mut result, mut writer) }
+	writer_stats := writer.telemetry()
+	result.cache_stores += writer_stats.stores
+	result.cache_evictions += writer_stats.evictions
 }
 
 // Single-file and shallow-module refreshes can reuse the same persistent cache.
 // Open-buffer callers bypass this function before reaching disk-cache code.
-fn source_index_cached_disk_entry(path string, content string, encoding PositionEncoding) ?IndexEntry {
+fn source_index_cached_disk_entry_into(path string, content string, encoding PositionEncoding, mut stats PerfCacheStats) ?IndexEntry {
 	directory := source_index_cache_base_dir()
-	parsed := source_index_parse(SourceIndexParseTask{
+	parsed := source_index_parse_into(SourceIndexParseTask{
 		uri:             path_to_uri(path)
 		path:            normalized_index_path(path)
 		root:            source_index_root_for(path, '')
@@ -175,11 +189,14 @@ fn source_index_cached_disk_entry(path string, content string, encoding Position
 		encoding:        encoding
 		cache_directory: directory
 		parser_version:  source_index_parser_version()
-	})
+	}, mut stats)
 	if !source_index_state_is_current(source_index_state(parsed.record)) { return none }
 	if !parsed.cache_hit {
 		mut writer := source_index_cache_writer(directory)
 		writer.store(parsed.record)
+		writer_stats := writer.telemetry()
+		stats.stores += writer_stats.stores
+		stats.evictions += writer_stats.evictions
 		writer.close()
 	}
 	return parsed.record.entry

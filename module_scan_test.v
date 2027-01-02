@@ -99,6 +99,27 @@ fn test_outline_line_views_match_parser_line_endings_and_encodings() {
 	}
 }
 
+fn test_outline_source_lines_splits_every_terminator() {
+	for source, expected in {
+		'':                  []string{}
+		'\n':                ['']
+		'\r':                ['']
+		'\r\n':              ['']
+		'\n\r':              ['', '']
+		'\r\r\n\n':          ['', '', '']
+		'a':                 ['a']
+		'a\nb':              ['a', 'b']
+		'a\rb\r':            ['a', 'b']
+		'a\r\nb\r\n':        ['a', 'b']
+		'a\n\nb\n\n':        ['a', '', 'b', '']
+		'a\rb\r\nc\n\rd\ne': ['a', 'b', 'c', '', 'd', 'e']
+	} {
+		lines, ascii := outline_source_lines(source)
+		assert lines == expected, source.bytes().str()
+		assert ascii
+	}
+}
+
 fn test_workspace_letter_filter_preserves_parent_and_child_hits() {
 	source := 'module sample\nstruct RequestData {\n\tentry_id int\n}\nenum State {\n\tready\n}\nfn get_id() {}'
 	uri := 'file:///sample.v'
