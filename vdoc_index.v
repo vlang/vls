@@ -149,7 +149,7 @@ fn vdocindex_settings(raw string) ?VDocIndexOptions {
 	}
 }
 
-fn (mut app App) apply_vdocindex_settings(raw string) {
+fn (app App) apply_vdocindex_settings(raw string) {
 	mut cache := app.vdoc_index
 	cache.mu.lock()
 	defer { cache.mu.unlock() }

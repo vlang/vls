@@ -545,7 +545,7 @@ struct CompilerInlayHint {
 }
 
 fn build_v_fmt_args(temp_file string) []string {
-	return ['fmt', '-inprocess', '-w', temp_file]
+	return ['fmt', '-w', temp_file]
 }
 
 // build_v_run_args builds the compiler arguments used by the Run Main code lens.
@@ -3544,10 +3544,10 @@ fn (mut app App) line_info_unavailable_result(method Method, path string, line_i
 // the loop never blocks on a compiler run.
 struct LineInfoJob {
 mut:
-	snapshot &App
-	method   Method
-	request  Request
-	cancel   &CancelFlag
+	snapshot   &App
+	method     Method
+	request    Request
+	cancel     &CancelFlag
 	completion ?PendingCompletion
 }
 
@@ -3691,8 +3691,8 @@ fn run_async_line_info_job(job LineInfoJob) {
 	snap.write_response(resp)
 	if trace {
 		elapsed_ms := time.now().unix_milli() - started_ms
-		snap.send_log_message('worker method=${job.method.str()} elapsed_ms=${elapsed_ms} '
-			+ 'id=${snap.current_request_raw_id}', 4)
+		snap.send_log_message('worker method=${job.method.str()} elapsed_ms=${elapsed_ms} ' +
+			'id=${snap.current_request_raw_id}', 4)
 	}
 }
 

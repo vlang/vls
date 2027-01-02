@@ -117,23 +117,27 @@ fn outline_rows[T](symbols []DocumentSymbol, guards []CompileTimeCondition, coun
 	return rows
 }
 
-// These slices borrow the worker's immutable source only until file_outline
-// copies declaration names. Record ASCII while splitting so positions in
-// ordinary files need no second tree of re-encoded symbols.
+// outline_source_lines returns the lines of `content` without terminators, and
+// whether all of its bytes are seven-bit. An empty last line is not listed.
+// The slices borrow the worker's immutable source only until file_outline
+// copies declaration names. ASCII is recorded once for the whole source so
+// positions in ordinary files need no second tree of re-encoded symbols.
 fn outline_source_lines(content string) ([]string, bool) {
-	mut lines := []string{cap: content.len / 40 + 1}
-	mut ascii := true
-	mut start := 0
-	for i := 0; i < content.len; i++ {
-		c := content[i]
-		if c >= 128 { ascii = false }
-		if c != `\n` && c != `\r` { continue }
-		lines << content.substr_unsafe(start, i)
-		if c == `\r` && i + 1 < content.len && content[i + 1] == `\n` { i++ }
-		start = i + 1
+	starts := line_start_offsets(content)
+	mut lines := []string{cap: starts.len}
+	for n, start in starts {
+		mut end := content.len
+		if n + 1 < starts.len {
+			end = starts[n + 1] - 1
+			if content[end] == `\n` && end > start && content[end - 1] == `\r` {
+				end--
+			}
+		} else if start == content.len {
+			break
+		}
+		lines << content.substr_unsafe(start, end)
 	}
-	if start < content.len { lines << content.substr_unsafe(start, content.len) }
-	return lines, ascii
+	return lines, source_has_single_unit_bytes(content)
 }
 
 fn build_outline_entry(content string, enc PositionEncoding, fingerprint int) IndexEntry {
