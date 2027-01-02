@@ -1374,6 +1374,26 @@ fn test_index_encode_range_chars_converts_byte_cols_to_encoding() {
 	assert oob_got.end.char == 0, 'out-of-range end col measures against empty text'
 }
 
+fn test_source_has_single_unit_bytes_checks_every_position() {
+	assert source_has_single_unit_bytes('')
+	for len in 1 .. 18 {
+		for fill in [u8(`a`), `\t`, `\n`, `\r`, 0, 0x7f] {
+			mut bytes := []u8{len: len, init: fill}
+			assert source_has_single_unit_bytes(bytes.bytestr()), 'len ${len}, fill ${fill}'
+			for pos in 0 .. len {
+				for high in [u8(0x80), 0xff] {
+					bytes[pos] = high
+					assert !source_has_single_unit_bytes(bytes.bytestr()), 'len ${len}, pos ${pos}'
+				}
+				bytes[pos] = fill
+			}
+		}
+	}
+	// A view ends at its own length, not at the end of the text it borrows.
+	text := 'abcdefghé'
+	assert source_has_single_unit_bytes(unsafe { text.substr_unsafe(0, 8) })
+}
+
 fn test_index_ascii_fast_path_includes_source_whitespace() {
 	ascii := 'module probe\r\nstruct Alpha {\r\n\tvalue int\r\n}\r\n'
 	assert source_has_single_unit_bytes(ascii)
@@ -1677,12 +1697,12 @@ struct IdleWakeReader {
 	lines chan string
 }
 
-fn (mut reader IdleWakeReader) read_line() !string {
+fn (reader IdleWakeReader) read_line() !string {
 	_ := <-reader.lines or { return io.Eof{} }
 	return ''
 }
 
-fn (mut reader IdleWakeReader) read(mut _buf []u8) !int {
+fn (reader IdleWakeReader) read(mut _buf []u8) !int {
 	return io.Eof{}
 }
 

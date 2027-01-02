@@ -71,6 +71,18 @@ fn test_velvet_actions_constructor_preserves_fields_and_visibility() {
 	assert action.kind == code_action_kind_refactor
 }
 
+fn test_velvet_actions_read_inline_field_modifiers() {
+	content := 'module main\nstruct Point {\n\tmut x int\n\tpub mut label string\n}\n'
+	mut app := velvet_action_test_app(content)
+	constructor := velvet_action_test_find(mut app, content, 'struct Point',
+		'Generate constructor for Point') or { panic('constructor missing') }
+	assert velvet_action_test_apply(content, constructor).contains('fn new_point(x int, label string) Point {\n\treturn Point{\n\t\tx: x\n\t\tlabel: label\n')
+	str_action := velvet_action_test_find(mut app, content, 'struct Point',
+		'Generate str() for Point') or { panic('str action missing') }
+	assert velvet_action_test_apply(content, str_action).contains("return 'Point{x: $" +
+		'{value.x}, label: $' + "{value.label}}'")
+}
+
 fn test_velvet_actions_constructor_refuses_collision_and_embedding() {
 	content := 'module main\nstruct Point {\n\tx int\n}\nfn new_point() Point { return Point{} }\n'
 	mut app := velvet_action_test_app(content)

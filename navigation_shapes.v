@@ -162,10 +162,15 @@ fn (mut app App) navigation_shape(typ NavigationType, mut cache map[string]Navig
 					segment_offset += segment.len + 1
 					continue
 				}
+				mut modifier := ''
+				mut declaration := raw
+				if typ.kind == 'struct' { modifier, declaration = split_field_modifier(raw) }
 				mut name_end := 0
-				for name_end < raw.len && is_ident_char(raw[name_end]) { name_end++ }
-				name := raw[..name_end]
-				rest := raw[name_end..].trim_space()
+				for name_end < declaration.len && is_ident_char(declaration[name_end]) {
+					name_end++
+				}
+				name := declaration[..name_end]
+				rest := declaration[name_end..].trim_space()
 				if name == '' || name[0].is_capital() || rest.starts_with('.') {
 					embedded := app.navigation_named_type(typ.uri, typ.content, raw) or {
 						valid = false
@@ -198,13 +203,15 @@ fn (mut app App) navigation_shape(typ NavigationType, mut cache map[string]Navig
 					app.navigation_signature_type(typ.uri, typ.content, rest.all_before('=').all_before('@[')) or { '' }
 				}
 				if signature == '' { valid = false }
-				name_offset := segment_offset + segment.len - segment.trim_left(' \t\r').len
+				name_offset := segment_offset + segment.len - segment.trim_left(' \t\r').len +
+					raw.len - declaration.len
 				members[name] = NavigationMember{
 					name:       name
 					signature:  signature
 					is_method:  is_method
-					is_mutable: is_mutable
-					is_public:  is_public
+					// An inline modifier overrides the section for this member only.
+					is_mutable: if modifier == '' { is_mutable } else { modifier != 'pub' }
+					is_public:  if modifier == '' { is_public } else { modifier != 'mut' }
 					location:   Location{
 						uri:   typ.uri
 						range: LSPRange{

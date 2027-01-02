@@ -16060,6 +16060,11 @@ fn test_cov_line_offsets_and_position_mapping() {
 	assert line_start_offsets('a\nb\nc') == [0, 2, 4], 'lf offsets'
 	assert line_start_offsets('a\r\nb') == [0, 3], 'crlf offsets'
 	assert line_start_offsets('a\rb') == [0, 2], 'cr offsets'
+	assert line_start_offsets('') == [0], 'empty content'
+	assert line_start_offsets('abc') == [0], 'no terminator'
+	assert line_start_offsets('a\n') == [0, 2], 'trailing lf starts an empty last line'
+	assert line_start_offsets('\r\n\r\n') == [0, 2, 4], 'consecutive crlf'
+	assert line_start_offsets('\r\r\n\n') == [0, 1, 3, 4], 'mixed terminators'
 	starts := line_start_offsets('ab\ncd')
 	assert line_text_without_terminator('ab\ncd', starts, 0) == 'ab', 'first line text'
 	assert line_text_without_terminator('ab\ncd', starts, 1) == 'cd', 'last line text'
@@ -19615,4 +19620,90 @@ fn test_format_failure_message_keeps_formatter_crash_an_error() {
 		output:    '/v/cmd/tools/vfmt.v:3:1: error: unknown module\n'
 	}, '/tmp/vls_fmt_1.v', '/work/a.v')
 	assert level == 1
+}
+
+fn test_struct_field_completion_inline_mut_modifier() {
+	mut app := create_test_app()
+	defer {
+		cleanup_test_app(app)
+	}
+	test_dir := os.join_path(app.temp_dir, 'inline_mut_struct_field_completion')
+	must_mkdir_all(test_dir)
+	main_file := os.join_path(test_dir, 'main.v')
+	content := 'module test_module\n\nstruct MyStruct {\n\tmut     my_field int\n}\n\nfn my_method(s MyStruct) {\n\ts.\n}\n'
+	must_write_file(main_file, content)
+	uri := path_to_uri(main_file)
+	app.open_files[uri] = content
+	lines := content.split_into_lines()
+	completion_line := lines.index('\ts.')
+	assert completion_line >= 0
+	indexed := app.indexed_completions(uri, Position{
+		line: completion_line
+		char: lines[completion_line].len
+	})
+	labels := indexed.items.map(it.label)
+	assert 'my_field' in labels, labels.str()
+	assert 'mut' !in labels, labels.str()
+	decls := scan_declarations(source_code_lines(content))
+	assert decls.any(it.kind == sym_kind_field && it.name == 'my_field')
+	assert !decls.any(it.kind == sym_kind_field && it.name == 'mut')
+	assert struct_field_source_type('mut my_field int', 'my_field') == 'int'
+}
+
+fn test_struct_field_inline_modifiers_override_the_section_across_modules() {
+	mut app := create_test_app()
+	defer {
+		cleanup_test_app(app)
+	}
+	test_dir := os.join_path(app.temp_dir, 'inline_modifier_visibility')
+	must_mkdir_all(os.join_path(test_dir, 'lib'))
+	must_write_file(os.join_path(test_dir, 'v.mod'), "Module { name: 'inline_modifiers' }")
+	lib_file := os.join_path(test_dir, 'lib', 'lib.v')
+	main_file := os.join_path(test_dir, 'main.v')
+	lib_content := 'module lib\n\npub struct Foo {\npub:\n\topen int\n\tmut     secret int\n\tnext int\nmut:\n\thidden int\n\tpub     shown int\n\tpub mut both string\n\tplain int\n}\n'
+	content := 'module main\n\nimport lib\n\nfn f(s lib.Foo) {\n\ts.\n}\n'
+	must_write_file(lib_file, lib_content)
+	must_write_file(main_file, content)
+	uri := path_to_uri(main_file)
+	app.workspace_roots = [test_dir]
+	app.open_files[uri] = content
+	indexed := app.indexed_completions(uri, Position{ line: 5, char: 3 })
+	labels := indexed.items.filter(it.kind == 5).map(it.label)
+	assert labels.sorted() == ['both', 'next', 'open', 'shown'], labels.str()
+	declared := app.struct_declared_fields(uri, content, 'lib.Foo')
+	assert declared.map(it.name + ' ' + it.declared_type) == ['open int', 'next int', 'shown int',
+		'both string']
+	assert app.indexed_field_location(uri, content, 'lib.Foo', 'secret') == none
+	if location := app.indexed_field_location(uri, content, 'lib.Foo', 'both') {
+		assert location.range.start == Position{ line: 10, char: 9 }
+	} else {
+		assert false, 'both has no definition'
+	}
+}
+
+fn test_struct_field_inline_modifier_selects_the_field_name() {
+	mut app := create_test_app()
+	defer {
+		cleanup_test_app(app)
+	}
+	content := 'module main\n\nstruct Foo {\n\tmut     u int\n\tpub     b string\n\tpub mut t f64\n\tmut m map[string]int\n\tmut @[json: z] z int\n\tpub bool\n\tmut int = 3\n}\n'
+	test_dir := os.join_path(app.temp_dir, 'inline_modifier_selection')
+	must_mkdir_all(test_dir)
+	main_file := os.join_path(test_dir, 'main.v')
+	must_write_file(main_file, content)
+	uri := path_to_uri(main_file)
+	app.open_files[uri] = content
+	fields := parse_document_symbols(content)[0].children
+	// `pub bool` and `mut int = 3` declare fields named like the modifiers.
+	assert fields.map(it.name) == ['u', 'b', 't', 'm', 'z', 'pub', 'mut']
+	for i, column in [9, 9, 9, 5, 16, 1, 1] {
+		field := fields[i]
+		assert field.selection_range.start == Position{ line: 3 + i, char: column }, field.name
+		assert field.selection_range.end == Position{ line: 3 + i, char: column + field.name.len }, field.name
+		location := app.indexed_field_location(uri, content, 'Foo', field.name) or {
+			assert false, '${field.name} has no definition'
+			continue
+		}
+		assert location.range == field.selection_range, field.name
+	}
 }
