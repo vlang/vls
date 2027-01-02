@@ -97,9 +97,7 @@ fn source_mask(content string) string {
 		}
 		if c == `'` || c == `"` || c == `\`` {
 			quote = c
-			// Backtick strings are raw rune literals, like `r'...'`.
-			raw = c == 96
-				|| (i > 0 && content[i - 1] == `r` && (i < 2 || !is_ident_char(content[i - 2])))
+			raw = i > 0 && content[i - 1] == `r` && (i < 2 || !is_ident_char(content[i - 2]))
 			out[i] = ` `
 		}
 		i++

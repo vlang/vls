@@ -27,12 +27,18 @@ fn test_source_mask_nests_block_comments() {
 	assert !masked.contains('z'), 'the inner close does not end the outer comment'
 }
 
-fn test_source_mask_treats_backticks_as_raw() {
-	// A backslash in a backtick literal is not an escape: it must not eat the
-	// closing backtick and mask the rest of the line.
-	source := r'a := `\` b := 1'
-	masked := source_mask(source)
-	assert masked.contains('b := 1'), 'the string ends at its closing backtick'
+fn test_source_mask_reads_escapes_in_backtick_literals() {
+	// A backslash in a backtick literal escapes the next byte, so the literal
+	// ends at the backtick after it and the code that follows stays.
+	for literal in ['`\\``', '`\\\\`', "`\\'`"] {
+		blank := ' '.repeat(literal.len)
+		before := 'fn f() {\n\ta := '
+		after := ' b := T{}\n\tc := T{x: 1}\n}\n'
+		source := before + literal + after
+		masked := source_mask(source)
+		assert masked.len == source.len, literal
+		assert masked == before + blank + after, literal
+	}
 }
 
 fn test_source_mask_keeps_lifetimes_out_of_strings() {

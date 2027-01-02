@@ -874,7 +874,6 @@ fn (app &App) line_text(loc Location) ?string {
 	return lines[loc.range.start.line]
 }
 
-
 // check_new_name refuses a name that V would not accept in place of `old`: not
 // an identifier, a keyword, or a name whose case does not fit what `old` is,
 // since types are capitalized and everything else is lowercase.

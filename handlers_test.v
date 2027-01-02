@@ -13268,6 +13268,21 @@ fn test_rename_keeps_unrelated_fields_in_other_platform_files() {
 	assert rename_edits_in(files, 'main.v:4:2') == ['main.v:4:2', 'main.v:8:11', 'main.v:9:12']
 }
 
+// A field that a literal sets in a file of another platform is found by reading
+// the source back to the brace of the literal. An escaped backtick, backslash or
+// quote in a rune before it must not hide that brace.
+fn test_rename_finds_a_literal_field_after_an_escaped_rune_in_another_platform_file() {
+	foreign := $if windows { 'w_linux.v' } $else { 'w_windows.v' }
+	for literal in ['`q`', '`\\``', '`\\\\`', "`\\'`"] {
+		files := {
+			'main.v': 'module main\n\nstruct Point {\n\tx int\n}\n\nfn main() {\n\tp := Point{\n\t\tx: 1\n\t}\n\tprintln(p.x)\n}\n'
+			foreign:  'module main\n\nfn sep() u8 {\n\treturn ${literal}\n}\n\nfn w() Point {\n\treturn Point{\n\t\tx: 2\n\t}\n}\n'
+		}
+		assert rename_edits_in(files, 'main.v:4:2') == ['main.v:11:12', 'main.v:4:2', 'main.v:9:3',
+			'${foreign}:9:3'], literal
+	}
+}
+
 // A use in an excluded file may resolve only after the rename, to a local of
 // the new name. That is a capture even though its original binding was unknown.
 fn test_rename_refuses_a_capture_in_an_inactive_platform_file() {
