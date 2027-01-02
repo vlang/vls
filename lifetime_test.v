@@ -213,7 +213,7 @@ fn test_review_strings_stay_masked() {
 // a string opener, hiding the code after it on the line.
 fn test_lifetime_audit_second_wave() {
 	// rename's brace mask: `&'a T` must not blank the braces around it.
-	masked := code_only("module main\n\nfn f(x &'a Foo) Bar {\n\ty := 'str'\n}\n")
+	masked := source_mask("module main\n\nfn f(x &'a Foo) Bar {\n\ty := 'str'\n}\n")
 	assert masked.count('{') == 1 && masked.count('}') == 1, 'brace lost to lifetime: ${masked}'
 	assert !masked.contains('str'), 'string content leaked: ${masked}'
 
