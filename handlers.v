@@ -3932,26 +3932,47 @@ fn struct_field_is_public(lines []string, struct_symbol DocumentSymbol, field_sy
 			is_public = false
 		}
 	}
+	// An inline modifier overrides the section for its own line only.
+	modifier, _ := split_field_modifier(lines[end_line])
+	if modifier != '' {
+		return modifier != 'mut'
+	}
 	return is_public
 }
 
-// struct_field_name_from_line strips inline field modifiers (`mut`, `pub`,
-// `pub mut`) and leading attributes before reading the field identifier.
-fn struct_field_name_from_line(line string) string {
-	mut rest := line.trim_space()
+// split_field_modifier splits a field line into its inline access modifier
+// (`mut`, `pub`, `pub mut` or '') and the text that starts at the field name,
+// skipping attributes before and after the modifier. `mut int` has no modifier:
+// it declares a field named `mut`.
+fn split_field_modifier(line string) (string, string) {
+	mut modifier := ''
+	mut rest := line.trim_left(' \t\r')
 	for {
 		if rest.starts_with('@[') {
-			close_idx := rest.index(']') or { return '' }
-			rest = rest[close_idx + 1..].trim_space()
+			close_idx := rest.index(']') or { return modifier, '' }
+			rest = rest[close_idx + 1..].trim_left(' \t\r')
 			continue
 		}
 		word := first_word(rest)
-		if word in ['mut', 'pub'] {
-			rest = rest[word.len..].trim_space()
-			continue
+		if (modifier == '' && word in ['mut', 'pub']) || (modifier == 'pub' && word == 'mut') {
+			after := rest[word.len..].trim_left(' \t\r')
+			typ := after[first_word(after).len..].trim_left(' \t\r')
+			if after.starts_with('@[') || (typ != '' && typ[0] !in [`=`, `@`]) {
+				modifier = if modifier == '' { word } else { 'pub mut' }
+				rest = after
+				continue
+			}
 		}
-		return word
+		return modifier, rest
 	}
+	return modifier, rest
+}
+
+// struct_field_name_from_line returns the field identifier after any inline
+// access modifier and attributes.
+fn struct_field_name_from_line(line string) string {
+	_, rest := split_field_modifier(line)
+	return first_word(rest)
 }
 
 fn field_completion_from_symbol(lines []string, code_lines []string, symbol DocumentSymbol) ?Detail {
@@ -3998,11 +4019,11 @@ fn qualify_embedded_receiver_type(receiver_type string, embedded_type string) st
 }
 
 fn struct_field_source_type(code_line string, field_name string) string {
-	code := code_line.trim_space()
-	if field_name == '' || struct_field_name_from_line(code) != field_name {
+	_, declaration := split_field_modifier(code_line)
+	if field_name == '' || first_word(declaration) != field_name {
 		return ''
 	}
-	return type_after_identifier(code, field_name)
+	return type_after_identifier(declaration, field_name)
 }
 
 // canonical_field_receiver_type translates a field's source type into a type
@@ -9263,7 +9284,14 @@ fn make_symbol(name string, kind int, line_idx int, raw_line string) DocumentSym
 		name.all_before('[')
 	}
 	mut col_start := raw_line.index(selection_name) or { 0 }
-	if kind == sym_kind_method {
+	if kind == sym_kind_field {
+		// A modifier, attribute or type can contain the field name.
+		_, declaration := split_field_modifier(raw_line)
+		name_idx := identifier_index(declaration, selection_name)
+		if name_idx >= 0 {
+			col_start = raw_line.len - declaration.len + name_idx
+		}
+	} else if kind == sym_kind_method {
 		// A receiver type can contain the method name as an identifier. Search
 		// after the receiver so selectionRange points at the declared method.
 		if receiver_end := raw_line.index(')') {

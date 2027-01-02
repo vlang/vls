@@ -149,7 +149,7 @@ fn velvet_struct_fields(content string, st ImplStruct) ?[]VelvetField {
 			}
 			continue
 		}
-		name := first_word(raw)
+		name := struct_field_name_from_line(raw)
 		if !is_valid_v_identifier_name(name) || name == '_' || name[0].is_capital()
 			|| name in seen || embedded_struct_type(raw) != '' {
 			return none
