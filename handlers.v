@@ -5979,14 +5979,12 @@ fn (mut app App) handle_workspace_symbol(request Request) Response {
 	}
 }
 
-// Helper to apply an incremental change to the document content
 // line_start_offsets returns the byte offset at which each line begins,
 // treating \n, \r\n, and \r as line terminators (LSP §3 treats all three as
 // valid). The returned slice always has at least one entry (offset 0).
-// line_start_offsets lists the byte offset where each line starts. Searching
-// for the terminators with memchr beats a per-byte loop, and each search is
-// advanced incrementally: re-searching an absent byte from every line start
-// would rescan the whole tail per line and turn LF-only files quadratic.
+// The two memchr-backed searches are advanced incrementally: re-searching an
+// absent terminator from every line start would rescan the whole tail per line
+// and turn LF-only files quadratic.
 fn line_start_offsets(content string) []int {
 	mut offsets := [0]
 	mut i := 0

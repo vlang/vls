@@ -117,47 +117,27 @@ fn outline_rows[T](symbols []DocumentSymbol, guards []CompileTimeCondition, coun
 	return rows
 }
 
-// These slices borrow the worker's immutable source only until file_outline
+// outline_source_lines returns the lines of `content` without terminators, and
+// whether all of its bytes are seven-bit. An empty last line is not listed.
+// The slices borrow the worker's immutable source only until file_outline
 // copies declaration names. ASCII is recorded once for the whole source so
 // positions in ordinary files need no second tree of re-encoded symbols.
-//
-// The terminator searches are memchr-backed and advanced incrementally: a
-// per-byte loop costs ~46 MB/s, and re-searching an absent terminator from
-// every line start would rescan the tail and turn LF-only files quadratic.
 fn outline_source_lines(content string) ([]string, bool) {
-	mut lines := []string{cap: content.len / 40 + 1}
-	ascii := source_has_single_unit_bytes(content)
-	mut start := 0
-	mut i := 0
-	mut nl := content.index_after_('\n', 0)
-	mut cr := content.index_after_('\r', 0)
-	for i < content.len {
-		if nl >= 0 && nl < i {
-			nl = content.index_after_('\n', i)
-		}
-		if cr >= 0 && cr < i {
-			cr = content.index_after_('\r', i)
-		}
-		mut next := -1
-		if nl >= 0 && (cr < 0 || nl < cr) {
-			next = nl
-		} else if cr >= 0 {
-			next = cr
-		}
-		if next < 0 {
+	starts := line_start_offsets(content)
+	mut lines := []string{cap: starts.len}
+	for n, start in starts {
+		mut end := content.len
+		if n + 1 < starts.len {
+			end = starts[n + 1] - 1
+			if content[end] == `\n` && end > start && content[end - 1] == `\r` {
+				end--
+			}
+		} else if start == content.len {
 			break
 		}
-		lines << content.substr_unsafe(start, next)
-		i = next + 1
-		if content[next] == `\r` && i < content.len && content[i] == `\n` {
-			i++
-		}
-		start = i
+		lines << content.substr_unsafe(start, end)
 	}
-	if start < content.len {
-		lines << content.substr_unsafe(start, content.len)
-	}
-	return lines, ascii
+	return lines, source_has_single_unit_bytes(content)
 }
 
 fn build_outline_entry(content string, enc PositionEncoding, fingerprint int) IndexEntry {
